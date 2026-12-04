@@ -34,6 +34,7 @@ add_executable(dosbox_tests
     support_tests.cpp
     unicode_tests.cpp
     webserver_auth_tests.cpp
+    webserver_instance_files_tests.cpp
     webserver_openapi_tests.cpp
     webserver_scope_tests.cpp
     osd_tests.cpp

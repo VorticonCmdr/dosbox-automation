@@ -18,6 +18,7 @@
 #include "private/disassemble.h"
 #include "private/dos.h"
 #include "private/freeze.h"
+#include "private/instance_files.h"
 #include "private/io_port.h"
 #include "private/memory.h"
 #include "private/memory_snapshot.h"
@@ -38,7 +39,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -642,7 +642,11 @@ static std::string generate_instance_id()
 	return to_hex(buf, sizeof(buf));
 }
 
+// Written on the server thread once the port is bound, read on the
+// main thread at shutdown.
+static std::mutex token_file_mutex;
 static std::filesystem::path token_file_path = {};
+static std::string token_file_token          = {};
 
 static std::filesystem::path get_token_file_dir()
 {
@@ -651,62 +655,28 @@ static std::filesystem::path get_token_file_dir()
 
 static bool write_token_file(const std::string& token)
 {
-	namespace fs = std::filesystem;
-
-	const auto dir  = get_token_file_dir();
-	const auto path = dir / "api_token";
-
-	std::error_code ec;
-	fs::create_directories(dir, ec);
-	if (ec) {
-		LOG_WARNING("WEBSERVER: Cannot create token dir '%s': %s",
-		            dir.string().c_str(),
-		            ec.message().c_str());
+	const auto path = WriteTokenFile(get_token_file_dir(), token);
+	if (!path) {
 		return false;
 	}
-
-	const auto tmp = dir / "api_token.tmp";
-
-	{
-		auto out = std::ofstream(tmp, std::ios::binary | std::ios::trunc);
-		if (!out.is_open()) {
-			LOG_WARNING("WEBSERVER: Cannot write token file '%s'",
-			            tmp.string().c_str());
-			return false;
-		}
-		out << token;
-	}
-
-#if !defined(WIN32)
-	fs::permissions(tmp, fs::perms::owner_read | fs::perms::owner_write, ec);
-	if (ec) {
-		LOG_WARNING("WEBSERVER: Cannot set permissions on '%s'",
-		            tmp.string().c_str());
-		fs::remove(tmp, ec);
-		return false;
-	}
-#endif
-
-	fs::rename(tmp, path, ec);
-	if (ec) {
-		LOG_WARNING("WEBSERVER: Cannot rename token file: %s",
-		            ec.message().c_str());
-		fs::remove(tmp, ec);
-		return false;
-	}
-
-	token_file_path = path;
+	const std::lock_guard lock(token_file_mutex);
+	token_file_path  = *path;
+	token_file_token = token;
 	return true;
 }
 
 static void remove_token_file()
 {
+	const std::lock_guard lock(token_file_mutex);
 	if (token_file_path.empty()) {
 		return;
 	}
-	std::error_code ec;
-	std::filesystem::remove(token_file_path, ec);
+	if (!RemoveTokenFileIfOwned(token_file_path, token_file_token)) {
+		LOG_MSG("WEBSERVER: Leaving %s in place, it no longer holds this instance's token",
+		        token_file_path.string().c_str());
+	}
 	token_file_path.clear();
+	token_file_token.clear();
 }
 
 static bool is_valid_hex_token(const std::string& s)
@@ -932,12 +902,22 @@ static void run(const std::string addr, const int port,
 		           send_json(res, j);
 	           });
 
+	// Bind before publishing the token: an instance that loses the port
+	// to another one must not overwrite that one's token file.
+	server.set_socket_options(ExclusiveListenSocketOptions);
+	if (!server.bind_to_port(addr, port)) {
+		LOG_WARNING("WEBSERVER: Failed to bind to %s:%d, is another instance using that port?",
+		            addr.c_str(),
+		            port);
+		return;
+	}
+
 	// Channel B: write the auto-generated token to a file so launchers
 	// can read it without scraping stderr.
 	if (use_token_file && !token_from_env) {
 		if (write_token_file(api_token)) {
 			LOG_MSG("WEBSERVER: Token written to %s",
-			        token_file_path.string().c_str());
+			        (get_token_file_dir() / "api_token").string().c_str());
 		} else {
 			LOG_MSG("WEBSERVER: API token: %.8s...", api_token.c_str());
 		}
@@ -951,9 +931,8 @@ static void run(const std::string addr, const int port,
 	         addr.c_str(),
 	         port);
 
-	auto ok = server.listen(addr, port);
-	if (!ok) {
-		LOG_WARNING("WEBSERVER: Failed to bind to %s:%d", addr.c_str(), port);
+	if (!server.listen_after_bind()) {
+		LOG_WARNING("WEBSERVER: Stopped listening on %s:%d", addr.c_str(), port);
 	}
 }
 
@@ -1006,9 +985,12 @@ static void init_config_settings(SectionProp& section)
 	token_file->SetHelp(
 	        "Write the full API token to a file (enabled by default); the log\n"
 	        "only ever gets a short preview. The file is written to the webserver\n"
-	        "config directory with restricted permissions (0600) and removed on\n"
-	        "clean shutdown. Launchers and tools can read the token from this\n"
-	        "file instead of scraping log output. Set to false to suppress the\n"
+	        "config directory with restricted permissions (0600) once the port is\n"
+	        "bound, and removed on clean shutdown unless a later instance using the\n"
+	        "same config directory has replaced it. Launchers and tools can read\n"
+	        "the token from this file instead of scraping log output. Instances\n"
+	        "sharing a config directory share this one file, so give each its own\n"
+	        "directory or use DOSBOX_API_TOKEN. Set to false to suppress the\n"
 	        "file and rely on DOSBOX_API_TOKEN instead - with both off, the full\n"
 	        "token is not obtainable. Has no effect when DOSBOX_API_TOKEN is set\n"
 	        "via environment variable.");

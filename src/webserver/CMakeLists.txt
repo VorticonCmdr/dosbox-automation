@@ -14,6 +14,7 @@ target_sources(dosboxcommon PRIVATE
   drive.cpp
   freeze.cpp
   input.cpp
+  instance_files.cpp
   frame_tap.cpp
   io_port.cpp
   memory.cpp
