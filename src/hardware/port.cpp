@@ -162,11 +162,60 @@ static inline void note_debug_call_port([[maybe_unused]] const io_port_t port,
 #endif
 }
 
-void IO_WriteB(io_port_t port, uint8_t val)
+void IO_WriteByteUntrapped(io_port_t port, uint8_t val)
 {
 	note_debug_call_port(port, true);
 	log_io(io_width_t::byte, true, port, val);
+	IO_USEC_write_delay();
+	write_byte_to_port(port, val);
+}
+
+void IO_WriteWordUntrapped(io_port_t port, uint16_t val)
+{
+	note_debug_call_port(port, true);
+	log_io(io_width_t::word, true, port, val);
+	IO_USEC_write_delay();
+	write_word_to_port(port, val);
+}
+
+void IO_WriteDwordUntrapped(io_port_t port, uint32_t val)
+{
+	note_debug_call_port(port, true);
+	log_io(io_width_t::dword, true, port, val);
+	write_dword_to_port(port, val);
+}
+
+uint8_t IO_ReadByteUntrapped(io_port_t port)
+{
+	note_debug_call_port(port, false);
+	IO_USEC_read_delay();
+	const uint8_t retval = read_byte_from_port(port);
+	log_io(io_width_t::byte, false, port, retval);
+	return retval;
+}
+
+uint16_t IO_ReadWordUntrapped(io_port_t port)
+{
+	note_debug_call_port(port, false);
+	IO_USEC_read_delay();
+	const uint16_t retval = read_word_from_port(port);
+	log_io(io_width_t::word, false, port, retval);
+	return retval;
+}
+
+uint32_t IO_ReadDwordUntrapped(io_port_t port)
+{
+	note_debug_call_port(port, false);
+	const uint32_t retval = read_dword_from_port(port);
+	log_io(io_width_t::dword, false, port, retval);
+	return retval;
+}
+
+void IO_WriteB(io_port_t port, uint8_t val)
+{
 	if (GETFLAG(VM) && (CPU_IO_Exception(port, 1))) {
+		note_debug_call_port(port, true);
+		log_io(io_width_t::byte, true, port, val);
 		const auto old_lflags = lflags;
 		const auto old_cpudecoder=cpudecoder;
 		cpudecoder=&IOFaultCore;
@@ -192,16 +241,15 @@ void IO_WriteB(io_port_t port, uint8_t val)
 		lflags = old_lflags;
 		cpudecoder=old_cpudecoder;
 	} else {
-		IO_USEC_write_delay();
-		write_byte_to_port(port, val);
+		IO_WriteByteUntrapped(port, val);
 	}
 }
 
 void IO_WriteW(io_port_t port, uint16_t val)
 {
-	note_debug_call_port(port, true);
-	log_io(io_width_t::word, true, port, val);
 	if (GETFLAG(VM) && (CPU_IO_Exception(port, 2))) {
+		note_debug_call_port(port, true);
+		log_io(io_width_t::word, true, port, val);
 		const auto old_lflags = lflags;
 		const auto old_cpudecoder=cpudecoder;
 		cpudecoder=&IOFaultCore;
@@ -227,16 +275,15 @@ void IO_WriteW(io_port_t port, uint16_t val)
 		lflags = old_lflags;
 		cpudecoder=old_cpudecoder;
 	} else {
-		IO_USEC_write_delay();
-		write_word_to_port(port, val);
+		IO_WriteWordUntrapped(port, val);
 	}
 }
 
 void IO_WriteD(io_port_t port, uint32_t val)
 {
-	note_debug_call_port(port, true);
-	log_io(io_width_t::dword, true, port, val);
 	if (GETFLAG(VM) && (CPU_IO_Exception(port, 4))) {
+		note_debug_call_port(port, true);
+		log_io(io_width_t::dword, true, port, val);
 		const auto old_lflags = lflags;
 		const auto old_cpudecoder=cpudecoder;
 		cpudecoder=&IOFaultCore;
@@ -262,15 +309,14 @@ void IO_WriteD(io_port_t port, uint32_t val)
 		lflags = old_lflags;
 		cpudecoder=old_cpudecoder;
 	} else {
-		write_dword_to_port(port, val);
+		IO_WriteDwordUntrapped(port, val);
 	}
 }
 
 uint8_t IO_ReadB(io_port_t port)
 {
-	note_debug_call_port(port, false);
-	uint8_t retval;
 	if (GETFLAG(VM) && (CPU_IO_Exception(port, 1))) {
+		note_debug_call_port(port, false);
 		const auto old_lflags = lflags;
 		const auto old_cpudecoder=cpudecoder;
 		cpudecoder=&IOFaultCore;
@@ -290,25 +336,20 @@ uint8_t IO_ReadB(io_port_t port)
 		DOSBOX_RunMachine();
 		iof_queue.used--;
 
-		retval = reg_al;
+		const uint8_t retval = reg_al;
 		reg_al = old_al;
 		reg_dx = old_dx;
 		lflags = old_lflags;
 		cpudecoder=old_cpudecoder;
 		return retval;
-	} else {
-		IO_USEC_read_delay();
-		retval = read_byte_from_port(port);
 	}
-	log_io(io_width_t::byte, false, port, retval);
-	return retval;
+	return IO_ReadByteUntrapped(port);
 }
 
 uint16_t IO_ReadW(io_port_t port)
 {
-	note_debug_call_port(port, false);
-	uint16_t retval;
 	if (GETFLAG(VM) && (CPU_IO_Exception(port, 2))) {
+		note_debug_call_port(port, false);
 		const auto old_lflags = lflags;
 		const auto old_cpudecoder=cpudecoder;
 		cpudecoder=&IOFaultCore;
@@ -328,24 +369,21 @@ uint16_t IO_ReadW(io_port_t port)
 		DOSBOX_RunMachine();
 		iof_queue.used--;
 
-		retval = reg_ax;
+		const uint16_t retval = reg_ax;
 		reg_ax = old_ax;
 		reg_dx = old_dx;
 		lflags = old_lflags;
 		cpudecoder=old_cpudecoder;
-	} else {
-		IO_USEC_read_delay();
-		retval = read_word_from_port(port);
+		log_io(io_width_t::word, false, port, retval);
+		return retval;
 	}
-	log_io(io_width_t::word, false, port, retval);
-	return retval;
+	return IO_ReadWordUntrapped(port);
 }
 
 uint32_t IO_ReadD(io_port_t port)
 {
-	note_debug_call_port(port, false);
-	uint32_t retval;
 	if (GETFLAG(VM) && (CPU_IO_Exception(port, 4))) {
+		note_debug_call_port(port, false);
 		const auto old_lflags = lflags;
 		const auto old_cpudecoder=cpudecoder;
 		cpudecoder=&IOFaultCore;
@@ -365,17 +403,15 @@ uint32_t IO_ReadD(io_port_t port)
 		DOSBOX_RunMachine();
 		iof_queue.used--;
 
-		retval = reg_eax;
+		const uint32_t retval = reg_eax;
 		reg_eax = old_eax;
 		reg_dx = old_dx;
 		lflags = old_lflags;
 		cpudecoder=old_cpudecoder;
-	} else {
-		retval = read_dword_from_port(port);
+		log_io(io_width_t::dword, false, port, retval);
+		return retval;
 	}
-
-	log_io(io_width_t::dword, false, port, retval);
-	return retval;
+	return IO_ReadDwordUntrapped(port);
 }
 
 class IO {

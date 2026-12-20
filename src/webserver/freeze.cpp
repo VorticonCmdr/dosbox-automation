@@ -3,11 +3,15 @@
 //
 
 #include "private/freeze.h"
+#include "guest_memory.h"
 #include "webserver.h"
 
 #include "hardware/memory.h"
 
 #include "json/json.h"
+
+#include <array>
+#include <span>
 
 using json = nlohmann::json;
 using httplib::Request, httplib::Response;
@@ -80,11 +84,18 @@ void ApplyFreezes()
 	auto& reg          = FreezeRegistry::Instance();
 	const auto entries = reg.List();
 	for (const auto& e : entries) {
-		uint8_t buf[4] = {};
+		std::array<uint8_t, 4> buf = {};
 		for (int i = 0; i < e.width; ++i) {
-			buf[i] = static_cast<uint8_t>((e.value >> (8 * i)) & 0xFF);
+			buf[static_cast<size_t>(i)] = static_cast<uint8_t>(
+			        (e.value >> (8 * i)) & 0xFF);
 		}
-		MEM_BlockWrite(e.address, buf, e.width);
+		// A freeze on a page the guest has paged out is skipped for this
+		// frame and picked up again once the page is back. The entry
+		// stays registered either way.
+		GuestMemory::Write(e.address,
+		                   std::span<const uint8_t>(buf.data(),
+		                                            static_cast<size_t>(
+		                                                    e.width)));
 	}
 }
 

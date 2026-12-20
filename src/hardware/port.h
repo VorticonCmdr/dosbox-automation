@@ -23,6 +23,19 @@ uint8_t IO_ReadB(io_port_t port);
 uint16_t IO_ReadW(io_port_t port);
 uint32_t IO_ReadD(io_port_t port);
 
+// Port access on behalf of the host (REST API, scripts) rather than the
+// guest CPU. In V86 mode the variants above honour the monitor's I/O
+// permission bitmap and, for a trapped port, inject a fault into the guest
+// and run it nested. That is wrong for an access the guest never made, so
+// these go straight to the port handlers.
+void IO_WriteByteUntrapped(io_port_t port, uint8_t val);
+void IO_WriteWordUntrapped(io_port_t port, uint16_t val);
+void IO_WriteDwordUntrapped(io_port_t port, uint32_t val);
+
+uint8_t IO_ReadByteUntrapped(io_port_t port);
+uint16_t IO_ReadWordUntrapped(io_port_t port);
+uint32_t IO_ReadDwordUntrapped(io_port_t port);
+
 // type-sized IO handler API
 enum class io_width_t : uint8_t {
 	byte = 1, // bytes

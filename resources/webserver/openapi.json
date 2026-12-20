@@ -685,6 +685,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "$ref": "#/components/responses/PageNotPresent"
           }
         }
       }
@@ -736,6 +739,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "$ref": "#/components/responses/PageNotPresent"
           }
         }
       }
@@ -787,6 +793,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "$ref": "#/components/responses/PageNotPresent"
           },
           "412": {
             "description": "If-Match precondition failed."
@@ -843,6 +852,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "$ref": "#/components/responses/PageNotPresent"
           },
           "412": {
             "description": "If-Match precondition failed."
@@ -2219,6 +2231,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "$ref": "#/components/responses/PageNotPresent"
           }
         }
       }
@@ -2286,6 +2301,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "$ref": "#/components/responses/PageNotPresent"
           }
         }
       }
@@ -2349,6 +2367,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "$ref": "#/components/responses/PageNotPresent"
           }
         }
       }
@@ -2431,6 +2452,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "$ref": "#/components/responses/PageNotPresent"
           },
           "404": {
             "description": "No snapshot with that handle (never existed, evicted, or already narrowed to zero candidates)."
@@ -3751,7 +3775,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Decoded instructions. truncated is true when count instructions would have read past the end of emulated memory.",
+            "description": "Decoded instructions. truncated is true when count instructions would have read past the end of emulated memory, or into a page the guest has not mapped.",
             "content": {
               "application/json": {
                 "example": {
@@ -3776,6 +3800,9 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "$ref": "#/components/responses/PageNotPresent"
           }
         }
       }
@@ -4488,6 +4515,21 @@
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "PageNotPresent": {
+        "description": "The guest has paging enabled and part of the address range is not mapped in its page tables. Nothing was read or written and the guest was not disturbed. error_code is page_not_present.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": "address range 0x400000 + 16 touches a page the guest has not mapped (page not present)",
+              "error_code": "page_not_present",
+              "retryable": false
             }
           }
         }
@@ -5571,7 +5613,7 @@
               "continue"
             ],
             "default": "abort",
-            "description": "'abort' (default) stops applying further ops once one fails (mem_cas conflict, freeze_set registry full, freeze_clear not found, or an out-of-range register-relative address) - the ops after it are reported 'skipped', not attempted. 'continue' applies every op regardless."
+            "description": "'abort' (default) stops applying further ops once one fails (mem_cas conflict, freeze_set registry full, freeze_clear not found, an out-of-range register-relative address, or a mem_* range the guest's page tables do not map) - the ops after it are reported 'skipped', not attempted. 'continue' applies every op regardless."
           }
         }
       },
@@ -5589,6 +5631,7 @@
               "not_found",
               "registry_full",
               "out_of_range",
+              "page_not_present",
               "skipped"
             ]
           },
@@ -5618,7 +5661,7 @@
           },
           "message": {
             "type": "string",
-            "description": "Present only for status out_of_range."
+            "description": "Present only for status out_of_range and page_not_present."
           }
         }
       },

@@ -3,6 +3,7 @@
 //
 
 #include "wait.h"
+#include "guest_memory.h"
 #include "input.h"
 #include "video.h"
 #include "webserver.h"
@@ -384,21 +385,25 @@ void WaitRegistry::Tick(const bool frames_flowing)
 				w->done = true;
 				break;
 			}
-			uint64_t current = 0;
+			std::optional<uint32_t> read = {};
 			switch (w->spec.mem_width) {
 			case 1:
-				current = mem_readb<MemOpMode::SkipBreakpoints>(
-				        w->spec.mem_addr);
+				read = GuestMemory::ReadByte(w->spec.mem_addr);
 				break;
 			case 2:
-				current = mem_readw<MemOpMode::SkipBreakpoints>(
-				        w->spec.mem_addr);
+				read = GuestMemory::ReadWord(w->spec.mem_addr);
 				break;
 			case 4:
-				current = mem_readd<MemOpMode::SkipBreakpoints>(
-				        w->spec.mem_addr);
+				read = GuestMemory::ReadDword(w->spec.mem_addr);
 				break;
 			}
+			if (!read) {
+				// Not an error like the range check above: a page
+				// the guest has paged out can come back, so the
+				// condition just isn't met on this tick.
+				break;
+			}
+			const uint64_t current = *read;
 			if (CompareMemoryValue(current,
 			                       w->spec.mem_value,
 			                       w->spec.mem_op)) {

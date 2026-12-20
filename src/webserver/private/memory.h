@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -63,6 +64,11 @@ constexpr size_t MaxScanPatternBytes = 256;
 // keeping worst case comfortably under the 2000ms Bridge timeout.
 constexpr uint64_t MaxScanWorstCaseOps = 1'000'000'000;
 
+// 409 with error_code page_not_present: the request was well formed, but
+// the guest has paging on and part of the range is not mapped right now.
+// Shared by every route that reads or writes guest memory by address.
+void SendPageNotPresent(httplib::Response& res, const std::string& message);
+
 class ReadMemoryCommand : public Command {
 public:
 	ReadMemoryCommand(const Segment base, const uint32_t offset, const uint32_t len)
@@ -73,6 +79,13 @@ public:
 
 	void Execute() override;
 	static void Get(const httplib::Request& req, httplib::Response& res);
+
+	// The range was inside emulated memory but touched a page the guest's
+	// page tables do not map; nothing was read or written.
+	bool PageNotPresent() const
+	{
+		return page_not_present;
+	}
 
 private:
 	// Request
@@ -85,6 +98,7 @@ private:
 	std::string memory      = {};
 	uint32_t effective_addr = {};
 	Registers regs          = {};
+	bool page_not_present   = false;
 };
 
 class WriteMemoryCommand : public Command {
@@ -100,6 +114,13 @@ public:
 	void Execute() override;
 	static void Put(const httplib::Request& req, httplib::Response& res);
 
+	// The range was inside emulated memory but touched a page the guest's
+	// page tables do not map; nothing was read or written.
+	bool PageNotPresent() const
+	{
+		return page_not_present;
+	}
+
 private:
 	// Request
 	Segment base     = {};
@@ -113,6 +134,7 @@ private:
 	uint32_t effective_addr = {};
 	// Only filled if expected_data was set and didn't match.
 	std::string conflict_data = {};
+	bool page_not_present     = false;
 };
 
 // Scan a byte buffer for little-endian matches of `value` at `width`
@@ -152,6 +174,13 @@ public:
 		return total;
 	}
 
+	// The range was inside emulated memory but touched a page the guest's
+	// page tables do not map; nothing was read or written.
+	bool PageNotPresent() const
+	{
+		return page_not_present;
+	}
+
 private:
 	uint32_t start = 0;
 	uint32_t end   = 0;
@@ -161,6 +190,7 @@ private:
 
 	std::vector<uint32_t> matches = {};
 	uint64_t total                = 0;
+	bool page_not_present         = false;
 };
 
 // One pattern byte for a masked signature scan: a fixed value to match,
@@ -224,6 +254,13 @@ public:
 		return total;
 	}
 
+	// The range was inside emulated memory but touched a page the guest's
+	// page tables do not map; nothing was read or written.
+	bool PageNotPresent() const
+	{
+		return page_not_present;
+	}
+
 private:
 	uint32_t start      = 0;
 	uint32_t end        = 0;
@@ -232,6 +269,7 @@ private:
 
 	std::vector<uint32_t> matches = {};
 	uint64_t total                = 0;
+	bool page_not_present         = false;
 };
 
 } // namespace Webserver

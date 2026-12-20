@@ -3,6 +3,7 @@
 //
 
 #include "private/memory_snapshot.h"
+#include "guest_memory.h"
 #include "webserver.h"
 
 #include "private/memory.h"
@@ -11,6 +12,9 @@
 #include "hardware/memory.h"
 
 #include "json/json.h"
+
+#include <array>
+#include <span>
 
 using json = nlohmann::json;
 using httplib::Request, httplib::Response;
@@ -284,6 +288,12 @@ void SnapshotRangeReadCommand::Execute()
 		return;
 	}
 	bytes.resize(end - start);
+	if (!GuestMemory::Read(start, bytes)) {
+		bytes.clear();
+		page_not_present = true;
+		error = GuestMemory::PageNotPresentMessage(start, end - start);
+		return;
+	}
 
 	// Active execute breakpoints on a non-heavy-debugger build patch a
 	// 0xCC trap byte into guest memory (CBreakpoint::Activate); read
@@ -295,14 +305,8 @@ void SnapshotRangeReadCommand::Execute()
 	const auto breakpoint_bytes = DEBUG_GetOriginalBytesInRange(
 	        static_cast<PhysPt>(start), static_cast<PhysPt>(end));
 
-	for (uint32_t i = 0; i < bytes.size(); ++i) {
-		const auto addr = static_cast<PhysPt>(start + i);
-		if (auto it = breakpoint_bytes.find(addr);
-		    it != breakpoint_bytes.end()) {
-			bytes[i] = it->second;
-		} else {
-			bytes[i] = mem_readb<MemOpMode::SkipBreakpoints>(addr);
-		}
+	for (const auto& [addr, original] : breakpoint_bytes) {
+		bytes[addr - start] = original;
 	}
 }
 
@@ -327,16 +331,22 @@ void SnapshotSparseReadCommand::Execute()
 			values[i] = std::nullopt;
 			continue;
 		}
+		// A candidate on a page the guest has since unmapped can't be
+		// read without faulting the guest; it drops out like one that
+		// no longer fits in memory.
+		std::array<uint8_t, 4> raw = {};
+		const std::span<uint8_t> cell(raw.data(), static_cast<size_t>(width));
+		if (!GuestMemory::Read(static_cast<uint32_t>(addr64), cell)) {
+			values[i] = std::nullopt;
+			continue;
+		}
 		uint32_t v = 0;
 		for (int b = 0; b < width; ++b) {
 			const auto byte_addr = static_cast<PhysPt>(addr64 + b);
-			uint8_t byte_val     = 0;
+			uint8_t byte_val     = raw[static_cast<size_t>(b)];
 			if (auto it = breakpoint_bytes.find(byte_addr);
 			    it != breakpoint_bytes.end()) {
 				byte_val = it->second;
-			} else {
-				byte_val = mem_readb<MemOpMode::SkipBreakpoints>(
-				        byte_addr);
 			}
 			v |= static_cast<uint32_t>(byte_val) << (8 * b);
 		}
@@ -406,6 +416,10 @@ void MemorySnapshotHandlers::Post(const Request& req, Response& res)
 
 	SnapshotRangeReadCommand cmd(start, end);
 	cmd.WaitForCompletion(2000);
+	if (cmd.PageNotPresent()) {
+		SendPageNotPresent(res, cmd.error);
+		return;
+	}
 	if (!cmd.error.empty()) {
 		throw std::out_of_range(cmd.error);
 	}
@@ -449,6 +463,10 @@ void MemoryDiffHandlers::Post(const Request& req, Response& res)
 
 		SnapshotRangeReadCommand cmd(plan->start, plan->end);
 		cmd.WaitForCompletion(2000);
+		if (cmd.PageNotPresent()) {
+			SendPageNotPresent(res, cmd.error);
+			return;
+		}
 		if (!cmd.error.empty()) {
 			throw std::out_of_range(cmd.error);
 		}

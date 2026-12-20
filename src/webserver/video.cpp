@@ -3,6 +3,7 @@
 //
 
 #include "video.h"
+#include "guest_memory.h"
 #include "webserver.h"
 
 #include "webserver/private/frame_tap.h"
@@ -640,9 +641,21 @@ void ScreenTextCommand::Execute()
 	// video mode, and moves independently of the character grid - read
 	// it unconditionally so it's available even when text_dos otherwise
 	// stays empty below.
-	page       = real_readb(BIOSMEM_SEG, BIOSMEM_CURRENT_PAGE);
-	cursor_row = CURSOR_POS_ROW(static_cast<uint8_t>(page));
-	cursor_col = CURSOR_POS_COL(static_cast<uint8_t>(page));
+	//
+	// Not real_readb()/CURSOR_POS_ROW(): despite the names those go
+	// through the paged accessors and can fault the guest. A BIOS data
+	// area the guest has unmapped reads as zeros here.
+	const uint32_t bios_data  = PhysicalMake(BIOSMEM_SEG, 0);
+	const auto read_bios_byte = [bios_data](const uint32_t bios_offset) {
+		return static_cast<int>(
+		        GuestMemory::ReadByte(bios_data + bios_offset).value_or(0));
+	};
+	page = read_bios_byte(BIOSMEM_CURRENT_PAGE);
+	// Column then row, one pair per page, as CURSOR_POS_COL/ROW read it.
+	const uint32_t cursor_slot = BIOSMEM_CURSOR_POS +
+	                             static_cast<uint32_t>(page) * 2;
+	cursor_col                 = read_bios_byte(cursor_slot);
+	cursor_row                 = read_bios_byte(cursor_slot + 1);
 
 	if (!is_text_mode) {
 		return;
@@ -650,7 +663,7 @@ void ScreenTextCommand::Execute()
 
 	// Same live BIOS-data-area reads ReadScreenText uses, so the
 	// reported geometry matches the buffer it actually walked.
-	columns  = real_readw(BIOSMEM_SEG, BIOSMEM_NB_COLS);
+	columns = GuestMemory::ReadWord(bios_data + BIOSMEM_NB_COLS).value_or(0);
 	rows     = CurMode->theight;
 	text_dos = Lua::ReadScreenText();
 }

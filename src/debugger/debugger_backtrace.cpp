@@ -9,8 +9,10 @@
 #include "cpu/cpu.h"
 #include "cpu/paging.h"
 #include "hardware/memory.h"
+#include "webserver/guest_memory.h"
 
 #include <cstring>
+#include <optional>
 
 namespace {
 
@@ -23,6 +25,10 @@ namespace {
 // (this is where 2.7's "max_frames * 4 DasmI386 calls" budget comes
 // from), not an attempt to enumerate every legal CALL encoding.
 constexpr uint32_t ProbeLengths[] = {2, 3, 5, 7};
+
+// The most guest bytes one DasmI386 call can read: debugger_disasm.cpp's
+// MaxInstructionBytes, which is file-local there. Keep the two in step.
+constexpr uint32_t DecodeWindowBytes = 32;
 
 uint64_t MemTotalBytes()
 {
@@ -78,6 +84,17 @@ bool ConfirmNearCallSite(uint16_t segment, uint32_t return_offset, bool bit32,
 		if (candidate_phys >= mem_total) {
 			continue;
 		}
+
+		// The decoder reads through the plain accessors and can run
+		// well past the probe length on garbage bytes, so everything
+		// it might touch has to be mapped or it would fault the guest.
+		const auto window_start = static_cast<uint32_t>(candidate_phys);
+		if (!Webserver::GuestMemory::IsMapped(window_start,
+		                                      DecodeWindowBytes)) {
+			continue;
+		}
+		const Webserver::GuestMemory::AccessScope access(window_start,
+		                                                 DecodeWindowBytes);
 
 		char text[256];
 		const Bitu length = DasmI386(text,
@@ -178,24 +195,22 @@ DebugBacktrace DEBUG_Backtrace(uint32_t max_frames)
 
 		uint32_t saved_bp  = 0;
 		uint32_t return_ip = 0;
-		bool fault         = false;
-		if (width == 4) {
-			uint32_t v = 0;
-			fault |= mem_readd_checked(static_cast<PhysPt>(saved_bp_phys),
-			                           &v);
-			saved_bp = v;
-			fault |= mem_readd_checked(static_cast<PhysPt>(return_ip_phys),
-			                           &v);
-			return_ip = v;
-		} else {
-			uint16_t v = 0;
-			fault |= mem_readw_checked(static_cast<PhysPt>(saved_bp_phys),
-			                           &v);
-			saved_bp = v;
-			fault |= mem_readw_checked(static_cast<PhysPt>(return_ip_phys),
-			                           &v);
-			return_ip = v;
-		}
+		// Not the mem_read*_checked accessors: those judge the access
+		// by the guest's current CPL and leave CR2 and the pending
+		// exception state modified when they report a fault.
+		const auto read_slot =
+		        [width](const uint64_t phys) -> std::optional<uint32_t> {
+			const auto addr = static_cast<uint32_t>(phys);
+			if (width == 4) {
+				return Webserver::GuestMemory::ReadDword(addr);
+			}
+			return Webserver::GuestMemory::ReadWord(addr);
+		};
+		const auto saved_bp_slot  = read_slot(saved_bp_phys);
+		const auto return_ip_slot = read_slot(return_ip_phys);
+		const bool fault          = !saved_bp_slot || !return_ip_slot;
+		saved_bp                  = saved_bp_slot.value_or(0);
+		return_ip                 = return_ip_slot.value_or(0);
 		if (fault) {
 			result.stop_reason = DebugBacktraceStopReason::StackReadFault;
 			break;

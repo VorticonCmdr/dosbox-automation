@@ -20,6 +20,10 @@ namespace Webserver {
 // request is bounded and cheap regardless.
 constexpr uint32_t MaxDisassembleCount = 256;
 
+// The most guest bytes one DasmI386 call can read: debugger_disasm.cpp's
+// MaxInstructionBytes, which is file-local there. Keep the two in step.
+constexpr uint32_t DecodeWindowBytes = 32;
+
 struct DisassembledInstruction {
 	uint32_t offset = 0; // physical offset from the request's segment:offset
 	uint32_t length  = 0;  // bytes this instruction occupies
@@ -56,6 +60,11 @@ public:
 	// inherited Command::error, set instead when segment:offset itself
 	// is already outside emulated memory - a real client error.
 	bool truncated = false;
+	// segment:offset is inside emulated memory, but the guest has paging
+	// on and the first instruction's bytes are not mapped. Reported as
+	// page_not_present rather than the out-of-range error. Hitting an
+	// unmapped page later on only sets truncated.
+	bool page_not_present = false;
 
 private:
 	uint16_t segment = 0;

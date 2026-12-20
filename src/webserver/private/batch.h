@@ -115,15 +115,19 @@ enum class BatchOpStatus {
 	// via Command::error, so it behaves like every other per-op failure
 	// under on_error.
 	OutOfRange,
+	// mem_read/mem_write/mem_cas: the range is inside emulated memory
+	// but the guest has paging on and part of it is not mapped. Nothing
+	// was read or written.
+	PageNotPresent,
 	Skipped, // never attempted - an earlier op aborted the batch
 };
 
 struct BatchOpResult {
 	BatchOpType type     = BatchOpType::MemRead;
 	BatchOpStatus status = BatchOpStatus::Skipped;
-	// Populated only for OutOfRange - every other non-Ok status is
-	// already fully described by its own fields (conflict_data,
-	// freeze_address, ...) with no free-text needed.
+	// Populated only for OutOfRange and PageNotPresent - every other
+	// non-Ok status is already fully described by its own fields
+	// (conflict_data, freeze_address, ...) with no free-text needed.
 	std::string message = {};
 
 	// mem_read: the bytes read. mem_write/mem_cas (Ok only): the

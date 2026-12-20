@@ -16,6 +16,7 @@ target_sources(dosboxcommon PRIVATE
   input.cpp
   instance_files.cpp
   frame_tap.cpp
+  guest_memory.cpp
   io_port.cpp
   memory.cpp
   memory_snapshot.cpp

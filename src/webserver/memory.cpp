@@ -4,6 +4,7 @@
 
 #include "private/memory.h"
 #include "bridge.h"
+#include "guest_memory.h"
 #include "webserver.h"
 
 #include "base64/base64.h"
@@ -88,6 +89,16 @@ static void parse_mem_addr(const httplib::Request& req, Segment& segment,
 	}
 }
 
+void SendPageNotPresent(Response& res, const std::string& message)
+{
+	res.status = httplib::StatusCode::Conflict_409;
+	json err;
+	err["error"]      = message;
+	err["error_code"] = std::string(GuestMemory::PageNotPresentCode);
+	err["retryable"]  = false;
+	send_json(res, err);
+}
+
 void ReadMemoryCommand::Execute()
 {
 	regs.load();
@@ -119,7 +130,11 @@ void ReadMemoryCommand::Execute()
 	effective_addr = static_cast<uint32_t>(addr64);
 
 	memory.resize(len);
-	MEM_BlockRead(effective_addr, memory.data(), len);
+	if (!GuestMemory::Read(effective_addr, memory)) {
+		memory.clear();
+		page_not_present = true;
+		error = GuestMemory::PageNotPresentMessage(effective_addr, len);
+	}
 }
 
 void ReadMemoryCommand::Get(const Request& req, Response& res)
@@ -140,6 +155,11 @@ void ReadMemoryCommand::Get(const Request& req, Response& res)
 
 	ReadMemoryCommand cmd(segment, offset, num_bytes);
 	cmd.WaitForCompletion();
+
+	if (cmd.page_not_present) {
+		SendPageNotPresent(res, cmd.error);
+		return;
+	}
 
 	if (!cmd.error.empty()) {
 		throw std::out_of_range(cmd.error);
@@ -189,6 +209,16 @@ void WriteMemoryCommand::Execute()
 
 	effective_addr = static_cast<uint32_t>(addr64);
 
+	// Checked for the write range up front, before the compare below can
+	// succeed, so a CAS never passes its comparison and then fails to
+	// write.
+	if (!GuestMemory::IsMapped(effective_addr, data.size())) {
+		page_not_present = true;
+		error = GuestMemory::PageNotPresentMessage(effective_addr,
+		                                           data.size());
+		return;
+	}
+
 	if (!expected_data.empty()) {
 		// Separate bound: the CAS comparison reads expected_data.size()
 		// bytes, a different length than the write payload just
@@ -207,9 +237,13 @@ void WriteMemoryCommand::Execute()
 
 		conflict_data.resize(expected_data.size());
 
-		MEM_BlockRead(effective_addr,
-		              conflict_data.data(),
-		              conflict_data.size());
+		if (!GuestMemory::Read(effective_addr, conflict_data)) {
+			conflict_data.clear();
+			page_not_present = true;
+			error = GuestMemory::PageNotPresentMessage(
+			        effective_addr, expected_data.size());
+			return;
+		}
 
 		if (expected_data != conflict_data) {
 			return;
@@ -218,7 +252,11 @@ void WriteMemoryCommand::Execute()
 		conflict_data.clear();
 	}
 
-	MEM_BlockWrite(effective_addr, data.data(), data.size());
+	if (!GuestMemory::Write(effective_addr, data)) {
+		page_not_present = true;
+		error = GuestMemory::PageNotPresentMessage(effective_addr,
+		                                           data.size());
+	}
 }
 
 void WriteMemoryCommand::Put(const httplib::Request& req, httplib::Response& res)
@@ -263,6 +301,11 @@ void WriteMemoryCommand::Put(const httplib::Request& req, httplib::Response& res
 
 	WriteMemoryCommand cmd(segment, offset, std::move(data), std::move(expected_data));
 	cmd.WaitForCompletion();
+
+	if (cmd.page_not_present) {
+		SendPageNotPresent(res, cmd.error);
+		return;
+	}
 
 	if (!cmd.error.empty()) {
 		throw std::out_of_range(cmd.error);
@@ -319,7 +362,11 @@ void SearchMemoryCommand::Execute()
 	}
 	const auto len = end - start;
 	std::vector<uint8_t> buf(len);
-	MEM_BlockRead(start, buf.data(), len);
+	if (!GuestMemory::Read(start, buf)) {
+		page_not_present = true;
+		error = GuestMemory::PageNotPresentMessage(start, len);
+		return;
+	}
 
 	size_t total_count = 0;
 	matches = ScanBufferForValue(buf, value, width, limit, &total_count);
@@ -357,6 +404,10 @@ void SearchMemoryCommand::Post(const Request& req, Response& res)
 
 	SearchMemoryCommand cmd(start, end, value, width, limit);
 	cmd.WaitForCompletion(2000);
+	if (cmd.page_not_present) {
+		SendPageNotPresent(res, cmd.error);
+		return;
+	}
 	if (!cmd.error.empty()) {
 		throw std::out_of_range(cmd.error);
 	}
@@ -495,6 +546,11 @@ void ScanMemoryCommand::Execute()
 
 	const auto len = end - start;
 	std::vector<uint8_t> buf(len);
+	if (!GuestMemory::Read(start, buf)) {
+		page_not_present = true;
+		error = GuestMemory::PageNotPresentMessage(start, len);
+		return;
+	}
 
 	// Active execute breakpoints on a non-heavy-debugger build patch a
 	// 0xCC trap byte into guest memory (CBreakpoint::Activate); read
@@ -510,14 +566,8 @@ void ScanMemoryCommand::Execute()
 	const auto breakpoint_bytes = DEBUG_GetOriginalBytesInRange(
 	        static_cast<PhysPt>(start), static_cast<PhysPt>(end));
 
-	for (uint32_t i = 0; i < len; ++i) {
-		const auto addr = static_cast<PhysPt>(start + i);
-		if (auto it = breakpoint_bytes.find(addr);
-		    it != breakpoint_bytes.end()) {
-			buf[i] = it->second;
-		} else {
-			buf[i] = mem_readb<MemOpMode::SkipBreakpoints>(addr);
-		}
+	for (const auto& [addr, original] : breakpoint_bytes) {
+		buf[addr - start] = original;
 	}
 
 	size_t total_count = 0;
@@ -590,6 +640,10 @@ void ScanMemoryCommand::Post(const Request& req, Response& res)
 
 	ScanMemoryCommand cmd(start, end, std::move(pattern), limit);
 	cmd.WaitForCompletion(2000);
+	if (cmd.page_not_present) {
+		SendPageNotPresent(res, cmd.error);
+		return;
+	}
 	if (!cmd.error.empty()) {
 		throw std::out_of_range(cmd.error);
 	}

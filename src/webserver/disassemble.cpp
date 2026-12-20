@@ -3,6 +3,8 @@
 //
 
 #include "private/disassemble.h"
+#include "guest_memory.h"
+#include "private/memory.h"
 #include "webserver.h"
 
 #include "debugger/debugger_disasm.h"
@@ -53,6 +55,26 @@ void DisassembleCommand::Execute()
 			break;
 		}
 
+		// DasmI386's byte fetcher uses the plain accessors and reads
+		// as far as the opcode tables take it, so the whole window it
+		// may touch has to be mapped before it runs, not just the
+		// bytes the instruction turns out to need. The price is that
+		// an instruction within DecodeWindowBytes of an unmapped page
+		// is not decoded even when it would have fit.
+		const auto window_start = static_cast<uint32_t>(physical);
+		if (!GuestMemory::IsMapped(window_start, DecodeWindowBytes)) {
+			if (instructions.empty()) {
+				page_not_present = true;
+				error = GuestMemory::PageNotPresentMessage(
+				        window_start, DecodeWindowBytes);
+			} else {
+				truncated = true;
+			}
+			break;
+		}
+		const GuestMemory::AccessScope access(window_start,
+		                                      DecodeWindowBytes);
+
 		char text[256];
 		// bit32 comes from the live CS's current operand-size default,
 		// same as every interactive-debugger call site - there's no
@@ -92,9 +114,9 @@ void DisassembleCommand::Execute()
 		// (checked above), so no separate per-byte bound is needed here.
 		std::string raw_bytes;
 		raw_bytes.resize(length);
-		for (Bitu b = 0; b < length; ++b) {
-			raw_bytes[b] = static_cast<char>(mem_readb<MemOpMode::SkipBreakpoints>(
-			        static_cast<PhysPt>(physical + b)));
+		if (!GuestMemory::Read(window_start, raw_bytes)) {
+			truncated = true;
+			break;
 		}
 		inst.bytes_b64 = base64::to_base64(raw_bytes);
 
@@ -117,6 +139,11 @@ void DisassembleCommand::Get(const Request& req, Response& res)
 	// own raised-deadline precedent for a bounded, non-trivial worst
 	// case under the held Bridge mutex.
 	cmd.WaitForCompletion(2000);
+
+	if (cmd.page_not_present) {
+		SendPageNotPresent(res, cmd.error);
+		return;
+	}
 
 	if (!cmd.error.empty()) {
 		throw std::out_of_range(cmd.error);

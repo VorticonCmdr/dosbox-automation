@@ -3,6 +3,7 @@
 //
 
 #include "private/batch.h"
+#include "guest_memory.h"
 #include "private/freeze.h"
 #include "private/io_port.h"
 #include "webserver.h"
@@ -280,7 +281,8 @@ static bool IsSoftFailure(const BatchOpStatus status)
 	return status == BatchOpStatus::Conflict ||
 	       status == BatchOpStatus::NotFound ||
 	       status == BatchOpStatus::RegistryFull ||
-	       status == BatchOpStatus::OutOfRange;
+	       status == BatchOpStatus::OutOfRange ||
+	       status == BatchOpStatus::PageNotPresent;
 }
 
 void BatchCommand::Execute()
@@ -307,7 +309,13 @@ void BatchCommand::Execute()
 			}
 			result.addr = static_cast<uint32_t>(addr64);
 			result.data.resize(op.length);
-			MEM_BlockRead(result.addr, result.data.data(), op.length);
+			if (!GuestMemory::Read(result.addr, result.data)) {
+				result.data.clear();
+				result.status = BatchOpStatus::PageNotPresent;
+				result.message = GuestMemory::PageNotPresentMessage(
+				        result.addr, op.length);
+				break;
+			}
 			result.status = BatchOpStatus::Ok;
 			break;
 		}
@@ -323,7 +331,12 @@ void BatchCommand::Execute()
 				break;
 			}
 			result.addr = static_cast<uint32_t>(addr64);
-			MEM_BlockWrite(result.addr, op.data.data(), op.data.size());
+			if (!GuestMemory::Write(result.addr, op.data)) {
+				result.status = BatchOpStatus::PageNotPresent;
+				result.message = GuestMemory::PageNotPresentMessage(
+				        result.addr, op.data.size());
+				break;
+			}
 			result.status = BatchOpStatus::Ok;
 			break;
 		}
@@ -350,14 +363,29 @@ void BatchCommand::Execute()
 				break;
 			}
 			result.addr = static_cast<uint32_t>(addr64);
+			// Both ranges are checked before the compare, so a CAS
+			// never passes its comparison and then fails to write.
+			const size_t touched_len = std::max(op.expected.size(),
+			                                    op.data.size());
 			std::string current(op.expected.size(), '\0');
-			MEM_BlockRead(result.addr, current.data(), current.size());
+			if (!GuestMemory::IsMapped(result.addr, touched_len) ||
+			    !GuestMemory::Read(result.addr, current)) {
+				result.status = BatchOpStatus::PageNotPresent;
+				result.message = GuestMemory::PageNotPresentMessage(
+				        result.addr, touched_len);
+				break;
+			}
 			if (current != op.expected) {
 				result.status        = BatchOpStatus::Conflict;
 				result.conflict_data = std::move(current);
 				break;
 			}
-			MEM_BlockWrite(result.addr, op.data.data(), op.data.size());
+			if (!GuestMemory::Write(result.addr, op.data)) {
+				result.status = BatchOpStatus::PageNotPresent;
+				result.message = GuestMemory::PageNotPresentMessage(
+				        result.addr, op.data.size());
+				break;
+			}
 			result.status = BatchOpStatus::Ok;
 			break;
 		}
@@ -374,19 +402,19 @@ void BatchCommand::Execute()
 		}
 		case BatchOpType::PortRead: {
 			result.value = (op.port_width == 2)
-			                     ? IO_ReadW(static_cast<io_port_t>(op.port))
-			                     : IO_ReadB(static_cast<io_port_t>(
+			                     ? IO_ReadWordUntrapped(static_cast<io_port_t>(op.port))
+			                     : IO_ReadByteUntrapped(static_cast<io_port_t>(
 			                               op.port));
 			result.status = BatchOpStatus::Ok;
 			break;
 		}
 		case BatchOpType::PortWrite: {
 			if (op.port_width == 2) {
-				IO_WriteW(static_cast<io_port_t>(op.port),
-				          static_cast<io_val_t>(op.port_value));
+				IO_WriteWordUntrapped(static_cast<io_port_t>(op.port),
+				          static_cast<uint16_t>(op.port_value));
 			} else {
-				IO_WriteB(static_cast<io_port_t>(op.port),
-				          static_cast<io_val_t>(op.port_value));
+				IO_WriteByteUntrapped(static_cast<io_port_t>(op.port),
+				          static_cast<uint8_t>(op.port_value));
 			}
 			result.value  = op.port_value;
 			result.status = BatchOpStatus::Ok;
@@ -480,6 +508,7 @@ static const char* OpStatusName(const BatchOpStatus status)
 	case BatchOpStatus::NotFound: return "not_found";
 	case BatchOpStatus::RegistryFull: return "registry_full";
 	case BatchOpStatus::OutOfRange: return "out_of_range";
+	case BatchOpStatus::PageNotPresent: return "page_not_present";
 	case BatchOpStatus::Skipped: return "skipped";
 	}
 	return "unknown";

@@ -211,18 +211,27 @@ public:
 		return bytes;
 	}
 
+	// The range touched a page the guest's page tables do not map;
+	// Bytes() is empty.
+	bool PageNotPresent() const
+	{
+		return page_not_present;
+	}
+
 private:
 	uint32_t start = 0;
 	uint32_t end   = 0;
 
 	std::vector<uint8_t> bytes = {};
+	bool page_not_present      = false;
 };
 
 // Reads `width` bytes at each of `addresses` individually, all inside
 // one Execute() call so refining a candidate set costs one Bridge
 // round-trip regardless of how many addresses it holds. An address
 // that no longer fits in emulated memory (re-validated here, not
-// trusted from whenever it was first recorded) yields nullopt at its
+// trusted from whenever it was first recorded), or that sits on a page
+// the guest has unmapped since, yields nullopt at its
 // position rather than failing the whole batch - it can no longer be
 // tracked as a candidate, which is exactly what "dropped" means to the
 // caller.

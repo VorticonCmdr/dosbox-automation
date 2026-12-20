@@ -27,9 +27,9 @@ void ValidatePortRequest(const uint32_t port, const int width)
 void PortReadCommand::Execute()
 {
 	if (width == 2) {
-		value = IO_ReadW(static_cast<io_port_t>(port));
+		value = IO_ReadWordUntrapped(static_cast<io_port_t>(port));
 	} else {
-		value = IO_ReadB(static_cast<io_port_t>(port));
+		value = IO_ReadByteUntrapped(static_cast<io_port_t>(port));
 	}
 }
 
@@ -61,9 +61,9 @@ void PortReadCommand::Get(const Request& req, Response& res)
 void PortWriteCommand::Execute()
 {
 	if (width == 2) {
-		IO_WriteW(static_cast<io_port_t>(port), static_cast<io_val_t>(value));
+		IO_WriteWordUntrapped(static_cast<io_port_t>(port), static_cast<uint16_t>(value));
 	} else {
-		IO_WriteB(static_cast<io_port_t>(port), static_cast<io_val_t>(value));
+		IO_WriteByteUntrapped(static_cast<io_port_t>(port), static_cast<uint8_t>(value));
 	}
 }
 

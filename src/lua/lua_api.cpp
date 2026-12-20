@@ -17,6 +17,7 @@
 #include "hardware/memory.h"
 #include "ints/int10.h"
 #include "misc/logging.h"
+#include "webserver/guest_memory.h"
 #include "webserver/webserver.h"
 
 extern "C" {
@@ -26,7 +27,9 @@ extern "C" {
 
 #include <algorithm>
 #include <cctype>
+#include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -315,6 +318,20 @@ static uint32_t ResolveAddress(lua_State* L, int seg_idx, int off_idx)
 	return PhysicalMake(seg, off);
 }
 
+// Raised when the range is inside emulated memory but the guest's page
+// tables do not map it. Call with no C++ object that needs its destructor
+// still alive: luaL_error does not return.
+static int RaisePageNotPresent(lua_State* L, const char* function_name,
+                               uint32_t addr, size_t len)
+{
+	// lua_pushfstring has no %x; %I takes a lua_Integer.
+	return luaL_error(L,
+	                  "%s: page not present: address %I, length %I",
+	                  function_name,
+	                  static_cast<lua_Integer>(addr),
+	                  static_cast<lua_Integer>(len));
+}
+
 static void ValidateMemRange(lua_State* L, uint32_t addr, size_t len)
 {
 	const uint64_t mem_total = static_cast<uint64_t>(MEM_TotalPages()) *
@@ -322,9 +339,9 @@ static void ValidateMemRange(lua_State* L, uint32_t addr, size_t len)
 	const uint64_t end       = static_cast<uint64_t>(addr) + len;
 	if (end > mem_total) {
 		luaL_error(L,
-		           "memory access out of range: 0x%x + %d",
-		           addr,
-		           static_cast<int>(len));
+		           "memory access out of range: address %I, length %I",
+		           static_cast<lua_Integer>(addr),
+		           static_cast<lua_Integer>(len));
 	}
 }
 
@@ -341,10 +358,15 @@ static int LuaMemRead(lua_State* L)
 
 	ValidateMemRange(L, addr, len);
 
-	std::string buf(len, '\0');
-	MEM_BlockRead(addr, buf.data(), len);
-
-	lua_pushlstring(L, buf.data(), buf.size());
+	// Read straight into a Lua buffer rather than a std::string, so
+	// nothing with a destructor is alive if the error below is raised.
+	luaL_Buffer buffer;
+	char* dest = luaL_buffinitsize(L, &buffer, len);
+	if (!Webserver::GuestMemory::Read(
+	            addr, std::span<uint8_t>(reinterpret_cast<uint8_t*>(dest), len))) {
+		return RaisePageNotPresent(L, "mem_read", addr, len);
+	}
+	luaL_pushresultsize(&buffer, len);
 
 	auto* dl = GetDebugLog(L);
 	if (dl && dl->IsOpen()) {
@@ -372,7 +394,9 @@ static int LuaMemWrite(lua_State* L)
 
 	ValidateMemRange(L, addr, len);
 
-	MEM_BlockWrite(addr, data, len);
+	if (!Webserver::GuestMemory::Write(addr, std::string_view(data, len))) {
+		return RaisePageNotPresent(L, "mem_write", addr, len);
+	}
 
 	auto* dl = GetDebugLog(L);
 	if (dl && dl->IsOpen()) {
@@ -392,7 +416,11 @@ static int LuaMemReadByte(lua_State* L)
 	RequireScope(L, Webserver::TokenScope::Read, "mem_read_byte");
 	const auto addr = ResolveAddress(L, 1, 2);
 	ValidateMemRange(L, addr, 1);
-	lua_pushinteger(L, mem_readb(addr));
+	const auto value = Webserver::GuestMemory::ReadByte(addr);
+	if (!value) {
+		return RaisePageNotPresent(L, "mem_read_byte", addr, 1);
+	}
+	lua_pushinteger(L, *value);
 	return 1;
 }
 
@@ -402,7 +430,11 @@ static int LuaMemReadWord(lua_State* L)
 	RequireScope(L, Webserver::TokenScope::Read, "mem_read_word");
 	const auto addr = ResolveAddress(L, 1, 2);
 	ValidateMemRange(L, addr, 2);
-	lua_pushinteger(L, mem_readw(addr));
+	const auto value = Webserver::GuestMemory::ReadWord(addr);
+	if (!value) {
+		return RaisePageNotPresent(L, "mem_read_word", addr, 2);
+	}
+	lua_pushinteger(L, *value);
 	return 1;
 }
 
@@ -424,27 +456,45 @@ std::string ReadScreenText()
 	// Live BIOS data area, not mode-table defaults: the guest can flip
 	// display page or change column count at runtime.
 	// Mirrors ReadCharAttr M_TEXT case (src/ints/int10_char.cpp).
-	const int cols = real_readw(BIOSMEM_SEG, BIOSMEM_NB_COLS);
+	//
+	// Not real_readw(): despite the name it goes through the paged
+	// accessors and can fault the guest like any other linear read.
+	const uint32_t bios_data = PhysicalMake(BIOSMEM_SEG, 0);
+	const auto cols_raw = Webserver::GuestMemory::ReadWord(bios_data +
+	                                                       BIOSMEM_NB_COLS);
+	const auto page = Webserver::GuestMemory::ReadByte(bios_data +
+	                                                   BIOSMEM_CURRENT_PAGE);
+	const auto page_size = Webserver::GuestMemory::ReadWord(
+	        bios_data + BIOSMEM_PAGE_SIZE);
+	if (!cols_raw || !page || !page_size) {
+		return {};
+	}
+
+	const int cols = *cols_raw;
 	const int rows = CurMode->theight;
 	if (cols <= 0 || rows <= 0) {
 		return {};
 	}
 
-	const uint8_t page     = real_readb(BIOSMEM_SEG, BIOSMEM_CURRENT_PAGE);
-	const auto page_size   = real_readw(BIOSMEM_SEG, BIOSMEM_PAGE_SIZE);
 	const PhysPt page_base = CurMode->pstart +
-	                         static_cast<uint32_t>(page) * page_size;
+	                         static_cast<uint32_t>(*page) * *page_size;
+
+	// Character/attribute pairs, fetched in one go. The text buffer is a
+	// linear address like any other: a guest with paging on can leave it
+	// unmapped, and then there is no text to report.
+	const auto cell_count = static_cast<size_t>(cols) * static_cast<size_t>(rows);
+	std::vector<uint8_t> cells(cell_count * 2);
+	if (!Webserver::GuestMemory::Read(page_base, cells)) {
+		return {};
+	}
 
 	std::string result;
 	result.reserve(static_cast<size_t>((cols + 1) * rows));
 
 	for (int row = 0; row < rows; ++row) {
 		for (int col = 0; col < cols; ++col) {
-			const PhysPt addr = page_base +
-			                    static_cast<uint32_t>(
-			                            (row * cols + col) * 2);
-			const uint8_t ch  = mem_readb(addr);
-			result += static_cast<char>(ch);
+			const auto cell = static_cast<size_t>(row * cols + col);
+			result += static_cast<char>(cells[cell * 2]);
 		}
 		result += '\n';
 	}

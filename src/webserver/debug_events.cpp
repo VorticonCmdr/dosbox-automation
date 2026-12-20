@@ -4,6 +4,7 @@
 
 #include "debug_events.h"
 
+#include "guest_memory.h"
 #include "wait.h"
 
 #include "cpu/cpu.h"
@@ -44,9 +45,13 @@ uint64_t PublishDebugStop(const std::string& reason, const bool debugging,
 	                           MemPageSize;
 	for (size_t i = 0; i < info.code_bytes.size(); ++i) {
 		const uint64_t addr = static_cast<uint64_t>(info.linear_eip) + i;
+		// Per byte, so a stop a few bytes short of an unmapped page
+		// still reports the bytes that are there. Unreadable ones are
+		// zero, like those past the end of memory.
 		info.code_bytes[i] = addr < mem_total
-		                            ? mem_readb<MemOpMode::SkipBreakpoints>(
-		                                      static_cast<PhysPt>(addr))
+		                            ? GuestMemory::ReadByte(
+		                                              static_cast<uint32_t>(addr))
+		                                      .value_or(0)
 		                            : 0;
 	}
 
