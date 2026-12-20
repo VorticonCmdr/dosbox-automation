@@ -839,4 +839,308 @@ TEST(LuaEngine, SeedRandomProducesDeterministicOutput)
 	EXPECT_NE(seq1, seq3);
 }
 
+// -- Pattern cost accounts for the start position --
+
+// An unanchored search retries the pattern at every start position, so
+// one lazy quantifier is already quadratic. On 64 KB that is 2e9 steps
+// in a single C call no hook can interrupt.
+TEST(LuaEngine, PatternRejectsUnanchoredQuantifierOnLargeSubject)
+{
+	auto engine = Lua::LuaEngine();
+	const auto result = engine.RunScript("return string.find(string.rep('a', 65536), '.-b')\n",
+	                                     "quadratic-find");
+	EXPECT_FALSE(result.ok);
+	EXPECT_NE(result.error.find("too complex"), std::string::npos)
+	        << result.error;
+}
+
+TEST(LuaEngine, PatternAllowsUnanchoredQuantifierOnScreenSizedSubject)
+{
+	// 132 columns by 60 rows plus newlines, the largest text screen.
+	auto engine       = Lua::LuaEngine();
+	const auto result = engine.RunScript(
+	        "local s = string.rep('x', 7979) .. '7'\n"
+	        "assert(string.match(s, '(%d+)$') == '7')\n",
+	        "screen-sized");
+	EXPECT_TRUE(result.ok) << result.error;
+}
+
+TEST(LuaEngine, PatternAnchoredSearchIsCheaperThanUnanchored)
+{
+	auto engine = Lua::LuaEngine();
+
+	auto result = engine.RunScript("return string.find(string.rep('a', 60000), '^a-b')\n",
+	                               "anchored");
+	EXPECT_TRUE(result.ok) << result.error;
+
+	result = engine.RunScript("return string.find(string.rep('a', 60000), 'a-b')\n",
+	                          "unanchored");
+	EXPECT_FALSE(result.ok);
+	EXPECT_NE(result.error.find("too complex"), std::string::npos)
+	        << result.error;
+}
+
+// gmatch has no anchor: a leading ^ is an ordinary character there and
+// the iteration still rescans from every position.
+TEST(LuaEngine, PatternGmatchCaretDoesNotAnchor)
+{
+	auto engine       = Lua::LuaEngine();
+	const auto result = engine.RunScript(
+	        "for _ in string.gmatch(string.rep('a', 60000), '^a-b') do end\n",
+	        "gmatch-caret");
+	EXPECT_FALSE(result.ok);
+	EXPECT_NE(result.error.find("too complex"), std::string::npos)
+	        << result.error;
+}
+
+TEST(LuaEngine, PatternGsubRescansLikeAnUnanchoredSearch)
+{
+	auto engine = Lua::LuaEngine();
+	const auto result = engine.RunScript("return string.gsub(string.rep(' ', 60000), '%s+$', '')\n",
+	                                     "gsub-trim");
+	EXPECT_FALSE(result.ok);
+	EXPECT_NE(result.error.find("too complex"), std::string::npos)
+	        << result.error;
+}
+
+// A quantifier on the last pattern item cannot backtrack, so the common
+// "collapse whitespace" call stays usable on large strings.
+TEST(LuaEngine, PatternAllowsTrailingQuantifierOnLargeSubject)
+{
+	auto engine       = Lua::LuaEngine();
+	const auto result = engine.RunScript(
+	        "local s = string.rep('a  ', 20000)\n"
+	        "local out, n = string.gsub(s, '%s+', ' ')\n"
+	        "assert(n == 20000 and #out == 40000)\n"
+	        "assert(string.find(s, '(a+)') == 1)\n",
+	        "trailing-quantifier");
+	EXPECT_TRUE(result.ok) << result.error;
+}
+
+// Every optional item doubles the paths: 40 of them is 2^40.
+TEST(LuaEngine, PatternRejectsManyOptionalItems)
+{
+	auto engine       = Lua::LuaEngine();
+	const auto result = engine.RunScript(
+	        "local s = string.rep('a', 40)\n"
+	        "return string.find(s, string.rep('a?', 40) .. 'b')\n",
+	        "optional-blowup");
+	EXPECT_FALSE(result.ok);
+	EXPECT_NE(result.error.find("too complex"), std::string::npos)
+	        << result.error;
+}
+
+// %b scans to the end of the subject from every start position.
+TEST(LuaEngine, PatternCountsBalancedMatchAsQuantifier)
+{
+	auto engine = Lua::LuaEngine();
+	const auto result = engine.RunScript("return string.find(string.rep('(', 60000), '%b()')\n",
+	                                     "balanced");
+	EXPECT_FALSE(result.ok);
+	EXPECT_NE(result.error.find("too complex"), std::string::npos)
+	        << result.error;
+}
+
+// After a quantifier, - is a plain character: '%d+-%d+' has one
+// quantifier that can backtrack, not three.
+TEST(LuaEngine, PatternLiteralMinusAfterQuantifierIsNotCounted)
+{
+	auto engine       = Lua::LuaEngine();
+	const auto result = engine.RunScript(
+	        "local s = string.rep('x', 5000) .. '10-20'\n"
+	        "assert(string.match(s, '%d+-%d+') == '10-20')\n",
+	        "literal-minus");
+	EXPECT_TRUE(result.ok) << result.error;
+}
+
+TEST(LuaEngine, PatternPlainFindIgnoresPatternCharacters)
+{
+	auto engine       = Lua::LuaEngine();
+	const auto result = engine.RunScript(
+	        "local s = string.rep('a', 60000) .. '.-.-.-b'\n"
+	        "assert(string.find(s, '.-.-.-b', 1, true) == 60001)\n",
+	        "plain-find");
+	EXPECT_TRUE(result.ok) << result.error;
+}
+
+TEST(LuaEngine, PatternMalformedPatternsStillReachTheMatcherSafely)
+{
+	auto engine = Lua::LuaEngine();
+	for (const char* pattern :
+	     {"'%'", "'['", "'[^'", "'[%'", "'%b'", "'%bx'", "'%f'", "'(('", "'a*+-?'", "'[a-'", "'%f['"}) {
+		const auto result = engine.RunScript(
+		        std::string("return pcall(string.find, 'abc', ") +
+		                pattern + ")",
+		        "malformed");
+		EXPECT_TRUE(result.ok) << pattern << ": " << result.error;
+	}
+}
+
+// With the instruction hook off, only the check in the guard itself can
+// stop a loop of matcher calls.
+TEST(LuaEngine, PatternCallLoopStopsAtWallClockLimit)
+{
+	auto engine = Lua::LuaEngine();
+	engine.SetInstructionLimit(0);
+	engine.SetWallClockLimit(50);
+
+	const auto result = engine.RunScript(
+	        "local s = string.rep('a', 2000)\n"
+	        "for i = 1, 100000 do string.find(s, '.-b') end\n",
+	        "matcher-loop");
+	EXPECT_FALSE(result.ok);
+	EXPECT_NE(result.error.find("wall-clock"), std::string::npos) << result.error;
+}
+
+// -- Error messages are bounded and never allocate --
+
+TEST(LuaEngine, HugeErrorMessageIsTruncated)
+{
+	auto engine = Lua::LuaEngine();
+	const auto result = engine.RunScript("error(string.rep('x', 4 * 1024 * 1024))",
+	                                     "huge-error");
+	EXPECT_FALSE(result.ok);
+	EXPECT_LE(result.error.size(), Lua::MaxErrorMessageBytes + 32);
+	EXPECT_NE(result.error.find("(truncated)"), std::string::npos);
+}
+
+TEST(LuaEngine, NumericErrorObjectsAreReported)
+{
+	auto engine = Lua::LuaEngine();
+
+	auto result = engine.RunScript("error(42)", "int-error");
+	EXPECT_FALSE(result.ok);
+	EXPECT_EQ(result.error, "42");
+
+	result = engine.RunScript("error(1.5)", "float-error");
+	EXPECT_FALSE(result.ok);
+	EXPECT_EQ(result.error, "1.5");
+}
+
+TEST(LuaEngine, TruncateMessageKeepsShortTextAndMarksLongText)
+{
+	EXPECT_EQ(Lua::TruncateMessage("short", 16), "short");
+	const auto cut = Lua::TruncateMessage(std::string(100, 'x'), 16);
+	EXPECT_EQ(cut.substr(0, 16), std::string(16, 'x'));
+	EXPECT_NE(cut.find("(truncated)"), std::string::npos);
+}
+
+// -- Host-side calls survive an exhausted memory cap --
+
+// Each cap leaves the host a different amount of room, so the sweep
+// makes the allocation fail at every step of state setup, compile and
+// seeding in turn. None of them may reach the panic handler and abort.
+TEST(LuaEngine, HostCallsNeverAbortWhenMemoryRunsOut)
+{
+	int usable = 0;
+	for (size_t cap = 0; cap <= 64 * 1024; cap += 256) {
+		Lua::LuaEngine engine(cap);
+
+		const auto loaded = engine.LoadScript(
+		        "local t = {} for i = 1, 100 do t[i] = tostring(i) end",
+		        "sweep");
+		if (!loaded.ok) {
+			EXPECT_FALSE(loaded.error.empty());
+			continue;
+		}
+
+		const auto seeded = engine.SeedRandom(1234);
+		EXPECT_TRUE(seeded.ok || !seeded.error.empty());
+		EXPECT_EQ(lua_gettop(engine.GetState()), 0);
+
+		const auto replaced = engine.ReplaceScript("return 1", "sweep-2");
+		EXPECT_TRUE(replaced.ok || !replaced.error.empty());
+		++usable;
+	}
+	EXPECT_GT(usable, 0);
+}
+
+TEST(LuaEngine, EngineWithoutRoomForAStateReportsErrors)
+{
+	Lua::LuaEngine engine(16);
+	EXPECT_EQ(engine.GetState(), nullptr);
+
+	EXPECT_FALSE(engine.LoadScript("return 1", "no-state").ok);
+	EXPECT_FALSE(engine.RunScript("return 1", "no-state").ok);
+	EXPECT_FALSE(engine.ReplaceScript("return 1", "no-state").ok);
+	EXPECT_FALSE(engine.SeedRandom(1).ok);
+	engine.Reset();
+	EXPECT_EQ(engine.GetState(), nullptr);
+}
+
+TEST(LuaEngine, SeedRandomFailureLeavesTheStackBalanced)
+{
+	auto engine = Lua::LuaEngine();
+	ASSERT_TRUE(engine.RunScript("math.randomseed = nil", "break-math").ok);
+
+	const auto seeded = engine.SeedRandom(7);
+	EXPECT_FALSE(seeded.ok);
+	EXPECT_EQ(lua_gettop(engine.GetState()), 0);
+
+	ASSERT_TRUE(engine.RunScript("math = nil", "remove-math").ok);
+	EXPECT_TRUE(engine.SeedRandom(7).ok);
+	EXPECT_EQ(lua_gettop(engine.GetState()), 0);
+}
+
+// -- Replacing and reloading the script --
+
+TEST(LuaEngine, ReplaceScriptKeepsTheOldScriptWhenTheNewOneDoesNotCompile)
+{
+	auto engine = Lua::LuaEngine();
+	ASSERT_TRUE(engine.ReplaceScript("kept = true", "first").ok);
+	const auto generation = engine.StateGeneration();
+	auto* state           = engine.GetState();
+
+	const auto result = engine.ReplaceScript("this is not lua (((", "second");
+	EXPECT_FALSE(result.ok);
+	EXPECT_FALSE(result.error.empty());
+
+	EXPECT_TRUE(engine.HasLoadedScript());
+	EXPECT_EQ(engine.StateGeneration(), generation);
+	EXPECT_EQ(engine.GetState(), state);
+}
+
+TEST(LuaEngine, ReplaceScriptStartsFromACleanState)
+{
+	auto engine = Lua::LuaEngine();
+	ASSERT_TRUE(engine.RunScript("leaked = 1 string.rep = nil", "dirty").ok);
+	EXPECT_TRUE(engine.StateIsUsed());
+	const auto generation = engine.StateGeneration();
+
+	ASSERT_TRUE(engine.ReplaceScript("return 1", "clean").ok);
+	EXPECT_FALSE(engine.StateIsUsed());
+	EXPECT_NE(engine.StateGeneration(), generation);
+
+	auto* L = engine.GetState();
+	EXPECT_EQ(lua_getglobal(L, "leaked"), LUA_TNIL);
+	lua_pop(L, 1);
+	lua_getglobal(L, "string");
+	EXPECT_EQ(lua_getfield(L, -1, "rep"), LUA_TFUNCTION);
+	lua_pop(L, 2);
+}
+
+TEST(LuaEngine, ReloadScriptNeedsALoadedScript)
+{
+	auto engine = Lua::LuaEngine();
+	EXPECT_FALSE(engine.ReloadScript().ok);
+
+	ASSERT_TRUE(engine.LoadScript("return 1", "loaded").ok);
+	EXPECT_TRUE(engine.ReloadScript().ok);
+	EXPECT_TRUE(engine.HasLoadedScript());
+
+	engine.Reset();
+	EXPECT_FALSE(engine.ReloadScript().ok);
+}
+
+TEST(LuaEngine, InstructionLimitSurvivesAStateReplacement)
+{
+	auto engine = Lua::LuaEngine();
+	engine.SetInstructionLimit(5000);
+	ASSERT_TRUE(engine.ReplaceScript("return 1", "replaced").ok);
+
+	const auto result = engine.RunScript("while true do end", "loop");
+	EXPECT_FALSE(result.ok);
+	EXPECT_NE(result.error.find("instruction"), std::string::npos);
+}
+
 } // namespace

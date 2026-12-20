@@ -11,13 +11,19 @@
 
 #include "hardware/input/keyboard.h"
 
+#include <cstdint>
 #include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
+
+extern "C" {
+#include <lua.h>
+}
 
 namespace {
 
@@ -87,6 +93,22 @@ protected:
 			}
 		}
 		return state;
+	}
+
+	// dosbox.output[name] of the script that just ran, or -1 when it is
+	// not an integer.
+	int64_t OutputInteger(const char* name)
+	{
+		auto* L        = engine.GetState();
+		int64_t result = -1;
+		lua_getglobal(L, "dosbox");
+		lua_getfield(L, -1, "output");
+		lua_getfield(L, -1, name);
+		if (lua_isinteger(L, -1)) {
+			result = lua_tointeger(L, -1);
+		}
+		lua_pop(L, 3);
+		return result;
 	}
 
 	// The keys pressed (press events only), in order, from the capture hook.
@@ -518,6 +540,294 @@ TEST_F(LuaApiScopeTest, EverythingAllowedWhenUnrestricted)
 			        << script << ": " << coroutine.ErrorMessage();
 		}
 	}
+}
+
+// -- type(): length-aware, capped, reports skipped characters --
+
+TEST_F(LuaApiTest, TypeReturnsTheNumberOfSkippedCharacters)
+{
+	// 0x01 and the NUL have no key. Before, the text ended at the NUL
+	// and nothing said that characters were dropped.
+	auto state = RunTypeDraining(
+	        "dosbox.output.skipped = dosbox.type('a\\1b\\0c')\n");
+	EXPECT_EQ(state, Lua::ScriptState::Completed) << coroutine.ErrorMessage();
+
+	const std::vector<int> expected = {KBD_a, KBD_b, KBD_c};
+	EXPECT_EQ(PressedKeys(), expected);
+	EXPECT_EQ(OutputInteger("skipped"), 2);
+}
+
+TEST_F(LuaApiTest, TypeReturnsZeroWhenEverythingWasTyped)
+{
+	auto state = RunTypeDraining("dosbox.output.skipped = dosbox.type('ok')\n");
+	EXPECT_EQ(state, Lua::ScriptState::Completed) << coroutine.ErrorMessage();
+	EXPECT_EQ(OutputInteger("skipped"), 0);
+}
+
+TEST_F(LuaApiTest, TypeOfOnlyUnmappableTextReturnsWithoutWaiting)
+{
+	LoadAndStart("dosbox.output.skipped = dosbox.type('\\1\\2\\0')\n");
+	EXPECT_EQ(coroutine.DispatchFrame(1), Lua::ScriptState::Completed)
+	        << coroutine.ErrorMessage();
+	EXPECT_TRUE(PressedKeys().empty());
+	EXPECT_EQ(OutputInteger("skipped"), 3);
+}
+
+TEST_F(LuaApiTest, TypeAcceptsTextAtTheRestLimit)
+{
+	LoadAndStart("dosbox.type(string.rep('a', " +
+	             std::to_string(Webserver::MaxTypedTextChars) + "))\n");
+	EXPECT_EQ(coroutine.DispatchFrame(1), Lua::ScriptState::Yielded)
+	        << coroutine.ErrorMessage();
+}
+
+TEST_F(LuaApiTest, TypeRejectsTextOverTheRestLimit)
+{
+	auto state = RunToCompletion(
+	        "dosbox.type(string.rep('a', " +
+	        std::to_string(Webserver::MaxTypedTextChars + 1) + "))\n");
+	EXPECT_EQ(state, Lua::ScriptState::Error);
+	EXPECT_NE(coroutine.ErrorMessage().find("too long"), std::string::npos)
+	        << coroutine.ErrorMessage();
+	EXPECT_TRUE(PressedKeys().empty());
+}
+
+TEST_F(LuaApiTest, TypeInsideScriptCoroutineInjectsNothing)
+{
+	auto state = RunToCompletion(
+	        "local ok, err = pcall(coroutine.wrap(function() dosbox.type('abc') end))\n"
+	        "assert(not ok and err:find('inside a coroutine', 1, true), err)\n"
+	        "dosbox.wait_frames(3)\n");
+	EXPECT_EQ(state, Lua::ScriptState::Completed) << coroutine.ErrorMessage();
+	EXPECT_TRUE(captured_keys.empty());
+}
+
+TEST_F(LuaApiTest, TypeInsideGsubCallbackIsAnError)
+{
+	auto state = RunToCompletion(
+	        "string.gsub('x', '.', function() dosbox.type('abc') end)\n");
+	EXPECT_EQ(state, Lua::ScriptState::Error);
+	EXPECT_NE(coroutine.ErrorMessage().find("type: cannot be called from a callback"),
+	          std::string::npos)
+	        << coroutine.ErrorMessage();
+	EXPECT_TRUE(captured_keys.empty());
+}
+
+// -- key() and mouse_click(): oversized names --
+
+TEST_F(LuaApiTest, KeyNameWithEmbeddedNulIsNotAKnownKey)
+{
+	auto state = RunToCompletion("dosbox.key('KBD_a\\0junk', true)");
+	EXPECT_EQ(state, Lua::ScriptState::Error);
+	EXPECT_NE(coroutine.ErrorMessage().find("unknown key name"),
+	          std::string::npos);
+	EXPECT_TRUE(captured_keys.empty());
+}
+
+TEST_F(LuaApiTest, HugeKeyAndButtonNamesAreRejected)
+{
+	auto state = RunToCompletion("dosbox.key(string.rep('K', 1000000), true)");
+	EXPECT_EQ(state, Lua::ScriptState::Error);
+	EXPECT_LE(coroutine.ErrorMessage().size(), Lua::MaxErrorMessageBytes + 32);
+
+	state = RunToCompletion("dosbox.mouse_click(string.rep('l', 1000000))");
+	EXPECT_EQ(state, Lua::ScriptState::Error);
+	EXPECT_NE(coroutine.ErrorMessage().find("unknown mouse button"),
+	          std::string::npos);
+}
+
+// -- mouse_move(): finite and bounded --
+
+TEST_F(LuaApiTest, MouseMoveRejectsNonFiniteAndHugeDeltas)
+{
+	for (const char* call : {"dosbox.mouse_move(0/0, 0)",
+	                         "dosbox.mouse_move(0, 0/0)",
+	                         "dosbox.mouse_move(math.huge, 0)",
+	                         "dosbox.mouse_move(0, -math.huge)",
+	                         "dosbox.mouse_move(1e30, 0)",
+	                         "dosbox.mouse_move(0, -32768)",
+	                         "dosbox.mouse_move(32767.5, 0)"}) {
+		auto state = RunToCompletion(call);
+		EXPECT_EQ(state, Lua::ScriptState::Error) << call;
+		EXPECT_NE(coroutine.ErrorMessage().find("mouse_move: dx and dy"),
+		          std::string::npos)
+		        << call << ": " << coroutine.ErrorMessage();
+	}
+}
+
+TEST_F(LuaApiTest, MouseMoveAcceptsTheLargestDelta)
+{
+	EXPECT_EQ(RunToCompletion("dosbox.mouse_move(32767, -32767)"),
+	          Lua::ScriptState::Completed)
+	        << coroutine.ErrorMessage();
+}
+
+// -- Memory addresses: no silent 16-bit wrap --
+
+TEST_F(LuaApiTest, MemFunctionsRejectOutOfRangeAddressParts)
+{
+	// 0x10040:0 used to wrap to 0040:0 and read the BIOS data area.
+	for (const char* call : {"dosbox.mem_read_byte(0x10040, 0)",
+	                         "dosbox.mem_read_byte(0, 0x10000)",
+	                         "dosbox.mem_read_byte(-1, 0)",
+	                         "dosbox.mem_read_word(0, -1)",
+	                         "dosbox.mem_read(65536, 0, 1)",
+	                         "dosbox.mem_read(0, math.maxinteger, 1)",
+	                         "dosbox.mem_write(math.mininteger, 0, 'x')",
+	                         "dosbox.mem_write(0, 65536, 'x')"}) {
+		auto state = RunToCompletion(call);
+		EXPECT_EQ(state, Lua::ScriptState::Error) << call;
+		EXPECT_NE(coroutine.ErrorMessage().find("out of range"),
+		          std::string::npos)
+		        << call << ": " << coroutine.ErrorMessage();
+	}
+}
+
+TEST_F(LuaApiTest, MemReadRejectsNegativeLength)
+{
+	for (const char* call : {"dosbox.mem_read(0, 0, -1)",
+	                         "dosbox.mem_read(0, 0, math.mininteger)"}) {
+		auto state = RunToCompletion(call);
+		EXPECT_EQ(state, Lua::ScriptState::Error) << call;
+		EXPECT_NE(coroutine.ErrorMessage().find("length must be"),
+		          std::string::npos)
+		        << call << ": " << coroutine.ErrorMessage();
+	}
+}
+
+// -- Screen text bounds --
+
+TEST_F(LuaApiTest, ClampTextGeometryBoundsGuestControlledValues)
+{
+	auto geometry = Lua::ClampTextGeometry(80, 25);
+	EXPECT_EQ(geometry.columns, 80);
+	EXPECT_EQ(geometry.rows, 25);
+
+	geometry = Lua::ClampTextGeometry(132, 60);
+	EXPECT_EQ(geometry.columns, 132);
+	EXPECT_EQ(geometry.rows, 60);
+
+	// BIOSMEM_NB_COLS is a guest-writable word, the row count a byte.
+	geometry = Lua::ClampTextGeometry(65535, 256);
+	EXPECT_EQ(geometry.columns, Lua::MaxTextColumns);
+	EXPECT_EQ(geometry.rows, Lua::MaxTextRows);
+
+	geometry = Lua::ClampTextGeometry(-5, -1);
+	EXPECT_EQ(geometry.columns, 0);
+	EXPECT_EQ(geometry.rows, 0);
+}
+
+TEST_F(LuaApiTest, ScreenTextNeverExceedsTheLargestTextScreen)
+{
+	const auto screen = Lua::ReadTextScreen();
+	EXPECT_LE(screen.text.size(), Lua::MaxScreenTextBytes);
+	EXPECT_LE(screen.geometry.columns, Lua::MaxTextColumns);
+	EXPECT_LE(screen.geometry.rows, Lua::MaxTextRows);
+	if (!screen.text.empty()) {
+		EXPECT_EQ(screen.text.size(),
+		          static_cast<size_t>(screen.geometry.columns + 1) *
+		                  static_cast<size_t>(screen.geometry.rows));
+	}
+	EXPECT_EQ(Lua::ReadScreenText(), screen.text);
+}
+
+TEST_F(LuaApiTest, ScreenPatternLongerThanTheScreenIsAnError)
+{
+	const auto too_long = std::to_string(Lua::MaxScreenTextBytes + 1);
+
+	auto state = RunToCompletion("dosbox.screen_match(string.rep('x', " +
+	                             too_long + "))");
+	EXPECT_EQ(state, Lua::ScriptState::Error);
+	EXPECT_NE(coroutine.ErrorMessage().find("longer than the screen"),
+	          std::string::npos)
+	        << coroutine.ErrorMessage();
+
+	state = RunToCompletion("dosbox.wait_for_text(string.rep('x', " +
+	                        too_long + "), 10)");
+	EXPECT_EQ(state, Lua::ScriptState::Error);
+	EXPECT_NE(coroutine.ErrorMessage().find("longer than the screen"),
+	          std::string::npos)
+	        << coroutine.ErrorMessage();
+}
+
+TEST_F(LuaApiTest, ScreenMatchHandlesPatternsWithEmbeddedNul)
+{
+	auto state = RunToCompletion(
+	        "assert(dosbox.screen_match('never\\0there') == false)\n"
+	        "assert(dosbox.screen_match('never\\0there', {ignorecase = true}) == false)\n");
+	EXPECT_EQ(state, Lua::ScriptState::Completed) << coroutine.ErrorMessage();
+}
+
+// -- wait_for_text: nothing is armed unless the script really waits --
+
+TEST_F(LuaApiTest, WaitForTextInsideGsubCallbackIsAnError)
+{
+	auto state = RunToCompletion(
+	        "string.gsub('x', '.', function() dosbox.wait_for_text('NEVER', 5) end)\n");
+	EXPECT_EQ(state, Lua::ScriptState::Error);
+	EXPECT_NE(coroutine.ErrorMessage().find(
+	                  "wait_for_text: cannot be called from a callback"),
+	          std::string::npos)
+	        << coroutine.ErrorMessage();
+}
+
+TEST_F(LuaApiTest, RefusedWaitForTextDoesNotCutALaterWaitShort)
+{
+	LoadAndStart(
+	        "pcall(coroutine.wrap(function() dosbox.wait_for_text('NEVER', 1) end))\n"
+	        "pcall(dosbox.wait_for_text, 'NEVER', -1)\n"
+	        "dosbox.wait_frames(5)\n");
+
+	for (uint64_t frame = 1; frame <= 5; ++frame) {
+		EXPECT_EQ(coroutine.DispatchFrame(frame), Lua::ScriptState::Yielded)
+		        << "frame " << frame;
+	}
+	EXPECT_EQ(coroutine.DispatchFrame(6), Lua::ScriptState::Completed)
+	        << coroutine.ErrorMessage();
+}
+
+// -- osd(), log(), debugmsg(), abort(): hostile arguments --
+
+TEST_F(LuaApiTest, OsdAcceptsHugeTextAndOddOptions)
+{
+	auto state = RunToCompletion(
+	        "dosbox.osd(string.rep('x', 1000000), {\n"
+	        "  color = 5, size = {}, x = math.maxinteger, y = math.mininteger,\n"
+	        "  duration = math.maxinteger })\n"
+	        "dosbox.osd('a\\0b', {color = 'red', size = 'large', y = 'top', duration = 1})\n"
+	        "dosbox.osd('plain', {color = 'nope', size = 'nope', y = 'nope'})\n"
+	        "dosbox.osd_clear()\n");
+	EXPECT_EQ(state, Lua::ScriptState::Completed) << coroutine.ErrorMessage();
+}
+
+TEST_F(LuaApiTest, LogAcceptsHugeAndMultiLineMessages)
+{
+	auto state = RunToCompletion(
+	        "dosbox.log(string.rep('x', 1000000) .. '\\nLUA: forged line')\n"
+	        "dosbox.log('a\\0b\\r\\n\\27[2J')\n"
+	        "dosbox.debugmsg(string.rep('y', 1000000))\n");
+	EXPECT_EQ(state, Lua::ScriptState::Completed) << coroutine.ErrorMessage();
+}
+
+TEST_F(LuaApiTest, AbortMessageIsTruncatedInTheStoredError)
+{
+	auto state = RunToCompletion("dosbox.abort(string.rep('z', 1000000))");
+	EXPECT_EQ(state, Lua::ScriptState::Error);
+	EXPECT_LE(coroutine.ErrorMessage().size(), Lua::MaxErrorMessageBytes + 32);
+	EXPECT_NE(coroutine.ErrorMessage().find("(truncated)"), std::string::npos);
+}
+
+TEST(LuaLogEscaping, ControlCharactersCannotStartANewLine)
+{
+	EXPECT_EQ(Lua::EscapeControlChars("plain text"), "plain text");
+	EXPECT_EQ(Lua::EscapeControlChars("a\nb\r\tc"), "a\\nb\\r\\tc");
+	EXPECT_EQ(Lua::EscapeControlChars(std::string_view("\0\x01\x1b\x7f", 4)),
+	          "\\x00\\x01\\x1b\\x7f");
+	// Bytes above ASCII are left alone: code page 437 and UTF-8 text.
+	EXPECT_EQ(Lua::EscapeControlChars("\xC3\xA4\x81"), "\xC3\xA4\x81");
+
+	const auto escaped = Lua::EscapeControlChars("x\nLUA: forged line");
+	EXPECT_EQ(escaped.find('\n'), std::string::npos);
 }
 
 // --- InputType expansion tests ---

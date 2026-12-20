@@ -205,23 +205,123 @@ def test_script_log_survives_after_the_script_completes(dosbox):
     assert "completed" in r.json()["content"]
 
 
-def test_script_log_dropped_after_a_failed_debug_reload(dosbox):
-    # Regression: a reload that fails to compile used to leave
-    # mgr.Params().debug true (committed before LoadScript is even
-    # attempted) with mgr.Log() still pointing at the PREVIOUS
-    # successful debug run, so script/log kept serving a completely
-    # unrelated script's stale content as if it belonged to the failed
-    # reload.
+def test_failed_reload_keeps_the_loaded_script_and_its_log(dosbox):
+    # A script that does not compile must not destroy the loaded one.
+    # The load used to reset the engine and commit the new parameters
+    # before compiling.
     time.sleep(2.1)
-    dosbox.script_load("dosbox.output.a = 1", name="first", debug=True)
-    dosbox.script_start()
-    dosbox.wait_script_done()
+    dosbox.script_load("dosbox.output.which = 'first'", name="first",
+                       debug=True)
     assert dosbox.script_log().status_code == 200
 
     time.sleep(2.1)
-    r = dosbox.script_load("this is not valid lua (((", name="second",
-                           debug=True)
+    r = dosbox.script_load("this is not valid lua (((", name="second")
     assert r.status_code == 400
 
-    assert dosbox.script_log().status_code == 400
-    assert "log_path" not in dosbox.script_status().json()
+    status = dosbox.script_status().json()
+    assert status["name"] == "first"
+    assert status["state"] == "loaded"
+    assert "log_path" in status
+    assert "first" in dosbox.script_log().json()["content"]
+
+    assert dosbox.script_start().status_code == 200
+    data = dosbox.wait_script_done()
+    assert data["state"] == "completed"
+    assert data["output"]["which"] == "first"
+
+
+def test_status_reports_loaded_and_drops_the_previous_error(dosbox):
+    # Status used to keep the previous script's error and terminal
+    # state under the new script's name until the start.
+    time.sleep(2.1)
+    dosbox.script_load("error('old failure')", name="old")
+    dosbox.script_start()
+    assert dosbox.wait_script_done()["state"] == "error"
+
+    time.sleep(2.1)
+    dosbox.script_load("dosbox.output.ok = true", name="new")
+    status = dosbox.script_status().json()
+    assert status["state"] == "loaded"
+    assert status["name"] == "new"
+    assert "error" not in status
+    assert "output" not in status
+
+
+def test_second_start_runs_in_a_clean_state(dosbox):
+    # Without a load in between, the second start used to see the
+    # globals and the modified library tables of the first run.
+    time.sleep(2.1)
+    dosbox.script_load(
+        "assert(leaked == nil, 'globals of the previous run are visible')\n"
+        "assert(string.rep and math.floor, 'library tables not restored')\n"
+        "leaked = true\n"
+        "string.rep = nil\n"
+        "math.floor = nil\n"
+        "dosbox.output.ok = true\n",
+        name="rerun",
+    )
+    for _ in range(2):
+        assert dosbox.script_start().status_code == 200
+        data = dosbox.wait_script_done()
+        assert data["state"] == "completed", data.get("error", "")
+
+
+def test_second_start_of_a_debug_script_gets_its_own_log(dosbox):
+    time.sleep(2.1)
+    dosbox.script_load("dosbox.debugmsg('run marker')", name="relog",
+                       debug=True)
+    dosbox.script_start()
+    dosbox.wait_script_done()
+
+    # Log names carry a timestamp with one second resolution.
+    time.sleep(1.1)
+    dosbox.script_start()
+    dosbox.wait_script_done()
+
+    content = dosbox.script_log().json()["content"]
+    assert content.count("run marker") == 1
+    assert "completed" in content
+
+
+def test_huge_error_message_is_capped_in_status(dosbox):
+    time.sleep(2.1)
+    dosbox.script_load("error(string.rep('x', 4 * 1024 * 1024))",
+                       name="huge-error")
+    dosbox.script_start()
+    data = dosbox.wait_script_done()
+    assert data["state"] == "error"
+    assert len(data["error"]) < 8192
+    assert "truncated" in data["error"]
+
+
+def test_script_load_accepts_utf8_text(dosbox):
+    # Every byte >= 0x80 used to count as binary, so a comment in any
+    # language but English failed the 1% threshold.
+    time.sleep(2.1)
+    source = (
+        "-- Gr\u00fc\u00dfe, \u65e5\u672c\u8a9e, "
+        "\u0440\u0443\u0441\u0441\u043a\u0438\u0439\n"
+        "dosbox.output.len = #'\u00e4\u00f6\u00fc'\n"
+    )
+    r = dosbox._post(
+        "/api/v1/script/load",
+        params={"name": "utf8"},
+        data=source.encode("utf-8"),
+        headers={"Content-Type": "text/plain; charset=utf-8"},
+    )
+    assert r.status_code == 200, r.text
+    dosbox.script_start()
+    data = dosbox.wait_script_done()
+    assert data["state"] == "completed"
+    assert data["output"]["len"] == 6
+
+
+def test_script_load_rejects_malformed_utf8(dosbox):
+    time.sleep(2.1)
+    r = dosbox._post(
+        "/api/v1/script/load",
+        params={"name": "bad-utf8"},
+        data=b"x = 1 " + b"\xc0\xaf\xed\xa0\x80" * 20,
+        headers={"Content-Type": "text/plain"},
+    )
+    assert r.status_code == 400

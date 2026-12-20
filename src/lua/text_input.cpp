@@ -75,17 +75,24 @@ KeyStroke CharToKey(const char c)
 	}
 }
 
-std::vector<KeyStroke> TextToStrokes(const std::string_view text)
+TextTranslation TranslateText(const std::string_view text)
 {
-	std::vector<KeyStroke> strokes;
-	strokes.reserve(text.size());
+	TextTranslation result;
+	result.strokes.reserve(text.size());
 	for (const char c : text) {
 		const auto mapping = CharToKey(c);
 		if (mapping.key != KBD_NONE) {
-			strokes.push_back(mapping);
+			result.strokes.push_back(mapping);
+		} else {
+			++result.skipped;
 		}
 	}
-	return strokes;
+	return result;
+}
+
+std::vector<KeyStroke> TextToStrokes(const std::string_view text)
+{
+	return TranslateText(text).strokes;
 }
 
 } // namespace Lua

@@ -12,12 +12,14 @@
 #include "gui/osd/osd.h"
 
 #include "dos/programs/mount_policy.h"
+#include "dosbox.h"
 #include "hardware/input/keyboard.h"
 #include "hardware/input/mouse.h"
 #include "hardware/memory.h"
 #include "ints/int10.h"
 #include "misc/logging.h"
 #include "webserver/guest_memory.h"
+#include "webserver/input.h"
 #include "webserver/webserver.h"
 
 extern "C" {
@@ -26,7 +28,9 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <array>
 #include <cctype>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -59,27 +63,6 @@ static uint64_t CurrentFrame(lua_State* L)
 {
 	auto* co = GetCoroutine(L);
 	return co ? co->CurrentFrame() : 0;
-}
-
-// A running script never passes through the webserver's pre-routing
-// handler - script/load and script/start are REST routes gated on the
-// 'script' scope like any other, but once running, dosbox.* calls
-// reach memory/input/capture directly on the emulation thread. Every
-// function below that reaches guest state or captured output calls
-// this first with the same scope an equivalent REST route would
-// require (RequiredScopeFor in webserver.cpp), so 'script' alone is
-// not a blanket grant of everything else. Host-only functions (osd,
-// log, debugmsg, abort) are deliberately never gated - they never
-// reach the guest or return guest data.
-static void RequireScope(lua_State* L, const Webserver::TokenScope scope,
-                         const char* fn_name)
-{
-	if (!Webserver::ScopeAllowed(scope)) {
-		luaL_error(L,
-		           "%s: token lacks the '%s' scope",
-		           fn_name,
-		           Webserver::TokenScopeName(scope).c_str());
-	}
 }
 
 // -- Key name map (shared with webserver/input.cpp) --
@@ -199,6 +182,84 @@ static const std::unordered_map<std::string, MouseButtonId> button_name_map = {
         {"middle", MouseButtonId::Middle},
 };
 
+// Longer than any name in key_name_map or button_name_map. A longer
+// argument cannot name anything and is not worth copying for the lookup.
+constexpr size_t MaxNameLen = 32;
+
+// OsdManager cuts overlay text to 256 bytes itself. Cutting here as well
+// keeps a multi-megabyte script string from being copied first.
+constexpr size_t MaxOsdTextBytes = 256;
+
+// The helpers below own every C++ object the API functions need. Lua is
+// built as C, so luaL_error, lua_yield and any allocation failure leave a
+// lua_CFunction by longjmp without running destructors. The functions
+// called by Lua therefore keep only plain values in scope and do their
+// argument checks and Lua allocations before or after a helper, never
+// while one of its objects is alive.
+
+static std::optional<KBD_KEYS> FindKey(const std::string_view name)
+{
+	if (name.size() > MaxNameLen) {
+		return std::nullopt;
+	}
+	const auto it = key_name_map.find(std::string(name));
+	if (it == key_name_map.end()) {
+		return std::nullopt;
+	}
+	return it->second;
+}
+
+static std::optional<MouseButtonId> FindButton(const std::string_view name)
+{
+	if (name.size() > MaxNameLen) {
+		return std::nullopt;
+	}
+	const auto it = button_name_map.find(std::string(name));
+	if (it == button_name_map.end()) {
+		return std::nullopt;
+	}
+	return it->second;
+}
+
+static void ShowCommand(const std::string_view label,
+                        const std::string_view detail, const uint64_t frame)
+{
+	std::string command(label);
+	command += detail.substr(0, MaxOsdTextBytes);
+	OSD_ShowCommand(command, frame);
+}
+
+// Length for a "%.*s" trace argument.
+static int TraceLength(const std::string_view text)
+{
+	return static_cast<int>(std::min(text.size(), DebugLog::MaxLineBytes));
+}
+
+// A running script never passes through the webserver's pre-routing
+// handler - script/load and script/start are REST routes gated on the
+// 'script' scope like any other, but once running, dosbox.* calls
+// reach memory/input/capture directly on the emulation thread. Every
+// function below that reaches guest state or captured output calls
+// this first with the same scope an equivalent REST route would
+// require (RequiredScopeFor in webserver.cpp), so 'script' alone is
+// not a blanket grant of everything else. Host-only functions (osd,
+// log, debugmsg, abort) are deliberately never gated - they never
+// reach the guest or return guest data.
+static void RequireScope(lua_State* L, const Webserver::TokenScope scope,
+                         const char* fn_name)
+{
+	if (Webserver::ScopeAllowed(scope)) {
+		return;
+	}
+
+	char scope_name[32] = {};
+	{
+		const auto name = Webserver::TokenScopeName(scope);
+		name.copy(scope_name, sizeof(scope_name) - 1);
+	}
+	luaL_error(L, "%s: token lacks the '%s' scope", fn_name, scope_name);
+}
+
 // ================================================================
 // Input functions
 // ================================================================
@@ -207,61 +268,97 @@ static const std::unordered_map<std::string, MouseButtonId> button_name_map = {
 static int LuaKey(lua_State* L)
 {
 	RequireScope(L, Webserver::TokenScope::Input, "key");
-	const char* name = luaL_checkstring(L, 1);
+	size_t name_len  = 0;
+	const char* name = luaL_checklstring(L, 1, &name_len);
 	luaL_checktype(L, 2, LUA_TBOOLEAN);
 	const bool pressed = lua_toboolean(L, 2);
 
-	auto it = key_name_map.find(name);
-	if (it == key_name_map.end()) {
+	const std::string_view name_view(name, name_len);
+	const auto key = FindKey(name_view);
+	if (!key) {
 		return luaL_error(L, "unknown key name: %s", name);
 	}
 
+	const auto frame = CurrentFrame(L);
+	auto* dl         = GetDebugLog(L);
+
 	if (pressed) {
-		OSD_ShowCommand(std::string("key: ") + name, CurrentFrame(L));
+		ShowCommand("key: ", name_view, frame);
 	}
 
-	KEYBOARD_AddKey(it->second, pressed);
+	KEYBOARD_AddKey(*key, pressed);
 
-	auto* dl = GetDebugLog(L);
 	if (dl && dl->IsOpen()) {
-		dl->Trace(CurrentFrame(L),
-		          "dosbox.key(%s, %s)",
-		          name,
-		          pressed ? "true" : "false");
+		dl->Trace(frame, "dosbox.key(%s, %s)", name, pressed ? "true" : "false");
 	}
 
 	return 0;
 }
 
-// dosbox.type(text)
+// Translates text and hands the strokes to the coroutine. Returns the
+// number of strokes queued.
+static size_t QueueTyping(LuaCoroutine& co, const std::string_view text,
+                          const uint64_t frame, DebugLog* dl, int& skipped)
+{
+	ShowCommand("type: ", text, frame);
+
+	if (dl && dl->IsOpen()) {
+		dl->Trace(frame, "dosbox.type(\"%.*s\")", TraceLength(text), text.data());
+	}
+
+	auto translation = TranslateText(text);
+	skipped          = translation.skipped;
+
+	const auto queued = translation.strokes.size();
+	if (queued > 0) {
+		co.QueueTypeInput(std::move(translation.strokes), skipped);
+	}
+	return queued;
+}
+
+// dosbox.type(text) -> integer
 // Async: queues paced keystrokes and yields. Keys drain across frames,
-// gated on i8042 buffer headroom. Call wait_for_text after.
+// gated on i8042 buffer headroom. Call wait_for_text after. Returns the
+// number of characters that have no key on the US layout and were
+// skipped.
 static int LuaType(lua_State* L)
 {
 	RequireScope(L, Webserver::TokenScope::Input, "type");
-	const char* text = luaL_checkstring(L, 1);
+	size_t text_len  = 0;
+	const char* text = luaL_checklstring(L, 1, &text_len);
 
-	OSD_ShowCommand(std::string("type: ") + text, CurrentFrame(L));
-
-	auto* dl = GetDebugLog(L);
-	if (dl && dl->IsOpen()) {
-		dl->Trace(CurrentFrame(L), "dosbox.type(\"%s\")", text);
+	// Same cap as /api/v1/input/type.
+	if (text_len > Webserver::MaxTypedTextChars) {
+		return luaL_error(L,
+		                  "type: text too long (%I bytes, limit %I)",
+		                  static_cast<lua_Integer>(text_len),
+		                  static_cast<lua_Integer>(
+		                          Webserver::MaxTypedTextChars));
 	}
 
 	auto* co = GetCoroutine(L);
 	if (!co) {
 		return luaL_error(L, "type: no coroutine context");
 	}
+	if (const auto* refusal = co->YieldRefusal(L)) {
+		return luaL_error(L, "type: %s", refusal);
+	}
 
-	auto strokes = Lua::TextToStrokes(text);
+	int skipped       = 0;
+	const auto queued = QueueTyping(*co,
+	                                std::string_view(text, text_len),
+	                                co->CurrentFrame(),
+	                                GetDebugLog(L),
+	                                skipped);
 
 	// Nothing mappable to send: return without yielding so an empty or
 	// all-unsupported string is a no-op rather than a stalled wait.
-	if (strokes.empty()) {
-		return 0;
+	if (queued == 0) {
+		lua_pushinteger(L, skipped);
+		return 1;
 	}
 
-	co->QueueTypeInput(std::move(strokes));
+	// The coroutine resumes this call with the skipped count as result.
 	return lua_yield(L, 0);
 }
 
@@ -269,17 +366,26 @@ static int LuaType(lua_State* L)
 static int LuaMouseMove(lua_State* L)
 {
 	RequireScope(L, Webserver::TokenScope::Input, "mouse_move");
-	const auto dx = static_cast<float>(luaL_checknumber(L, 1));
-	const auto dy = static_cast<float>(luaL_checknumber(L, 2));
+	const auto dx = luaL_checknumber(L, 1);
+	const auto dy = luaL_checknumber(L, 2);
 
-	MOUSE_InjectMoved(dx, dy);
+	// Same bound as relative moves in /api/v1/input/sequence. The
+	// comparisons are false for NaN, which rejects it as well.
+	const auto in_range = [](const lua_Number delta) {
+		return delta >= -Webserver::MaxMouseDelta &&
+		       delta <= Webserver::MaxMouseDelta;
+	};
+	if (!in_range(dx) || !in_range(dy)) {
+		return luaL_error(L,
+		                  "mouse_move: dx and dy must be numbers within +-%d",
+		                  static_cast<int>(Webserver::MaxMouseDelta));
+	}
+
+	MOUSE_InjectMoved(static_cast<float>(dx), static_cast<float>(dy));
 
 	auto* dl = GetDebugLog(L);
 	if (dl && dl->IsOpen()) {
-		dl->Trace(CurrentFrame(L),
-		          "dosbox.mouse_move(%.1f, %.1f)",
-		          static_cast<double>(dx),
-		          static_cast<double>(dy));
+		dl->Trace(CurrentFrame(L), "dosbox.mouse_move(%.1f, %.1f)", dx, dy);
 	}
 
 	return 0;
@@ -289,15 +395,16 @@ static int LuaMouseMove(lua_State* L)
 static int LuaMouseClick(lua_State* L)
 {
 	RequireScope(L, Webserver::TokenScope::Input, "mouse_click");
-	const char* name = luaL_checkstring(L, 1);
+	size_t name_len  = 0;
+	const char* name = luaL_checklstring(L, 1, &name_len);
 
-	auto it = button_name_map.find(name);
-	if (it == button_name_map.end()) {
+	const auto button = FindButton(std::string_view(name, name_len));
+	if (!button) {
 		return luaL_error(L, "unknown mouse button: %s", name);
 	}
 
-	MOUSE_InjectButton(it->second, true);
-	MOUSE_InjectButton(it->second, false);
+	MOUSE_InjectButton(*button, true);
+	MOUSE_InjectButton(*button, false);
 
 	auto* dl = GetDebugLog(L);
 	if (dl && dl->IsOpen()) {
@@ -311,10 +418,21 @@ static int LuaMouseClick(lua_State* L)
 // Memory functions
 // ================================================================
 
+// A real-mode address part. Anything outside 16 bits is a script bug;
+// wrapping it silently would read or write some other address.
+static uint16_t CheckAddressPart(lua_State* L, const int idx, const char* what)
+{
+	const auto value = luaL_checkinteger(L, idx);
+	if (value < 0 || value > 0xFFFF) {
+		luaL_error(L, "%s out of range: %I (must be 0..65535)", what, value);
+	}
+	return static_cast<uint16_t>(value);
+}
+
 static uint32_t ResolveAddress(lua_State* L, int seg_idx, int off_idx)
 {
-	const auto seg = static_cast<uint16_t>(luaL_checkinteger(L, seg_idx));
-	const auto off = static_cast<uint16_t>(luaL_checkinteger(L, off_idx));
+	const auto seg = CheckAddressPart(L, seg_idx, "segment");
+	const auto off = CheckAddressPart(L, off_idx, "offset");
 	return PhysicalMake(seg, off);
 }
 
@@ -349,12 +467,13 @@ static void ValidateMemRange(lua_State* L, uint32_t addr, size_t len)
 static int LuaMemRead(lua_State* L)
 {
 	RequireScope(L, Webserver::TokenScope::Read, "mem_read");
-	const auto addr = ResolveAddress(L, 1, 2);
-	const auto len  = static_cast<size_t>(luaL_checkinteger(L, 3));
+	const auto addr      = ResolveAddress(L, 1, 2);
+	const auto requested = luaL_checkinteger(L, 3);
 
-	if (len == 0 || len > 1024 * 1024) {
+	if (requested < 1 || requested > 1024 * 1024) {
 		return luaL_error(L, "mem_read: length must be 1..1048576");
 	}
+	const auto len = static_cast<size_t>(requested);
 
 	ValidateMemRange(L, addr, len);
 
@@ -447,10 +566,31 @@ static bool IsTextMode()
 	return INT10_IsTextMode(*CurMode);
 }
 
-std::string ReadScreenText()
+// Text memory is a 32 KB window at pstart (B800:0000, or B000:0000 for
+// monochrome modes). Every page of every text mode lies inside it.
+constexpr uint32_t TextBufferBytes = 0x8000;
+
+TextGeometry ClampTextGeometry(const int columns, const int rows)
 {
+	return {std::clamp(columns, 0, MaxTextColumns),
+	        std::clamp(rows, 0, MaxTextRows)};
+}
+
+// Writes the visible page as rows of characters, each followed by '\n',
+// and returns the number of bytes written. Zero means there is no text
+// to report: a graphics mode, an unmapped buffer, or BIOS data that
+// places the page outside text memory.
+//
+// The column count, row count, page number and page size all come from
+// the BIOS data area, which the guest can write at will. They are
+// clamped and checked here so the read never leaves the text buffer.
+static size_t ReadScreenTextInto(const std::span<char, MaxScreenTextBytes> out,
+                                 TextGeometry& geometry)
+{
+	geometry = {};
+
 	if (!IsTextMode()) {
-		return {};
+		return 0;
 	}
 
 	// Live BIOS data area, not mode-table defaults: the guest can flip
@@ -462,61 +602,102 @@ std::string ReadScreenText()
 	const uint32_t bios_data = PhysicalMake(BIOSMEM_SEG, 0);
 	const auto cols_raw = Webserver::GuestMemory::ReadWord(bios_data +
 	                                                       BIOSMEM_NB_COLS);
+	const auto rows_raw = Webserver::GuestMemory::ReadByte(bios_data +
+	                                                       BIOSMEM_NB_ROWS);
 	const auto page = Webserver::GuestMemory::ReadByte(bios_data +
 	                                                   BIOSMEM_CURRENT_PAGE);
 	const auto page_size = Webserver::GuestMemory::ReadWord(
 	        bios_data + BIOSMEM_PAGE_SIZE);
-	if (!cols_raw || !page || !page_size) {
-		return {};
+	if (!cols_raw || !rows_raw || !page || !page_size) {
+		return 0;
 	}
 
-	const int cols = *cols_raw;
-	const int rows = CurMode->theight;
-	if (cols <= 0 || rows <= 0) {
-		return {};
+	// Row count as INT10_GetTextRows() (src/ints/int10_char.cpp) has it:
+	// the BIOS only keeps one from EGA on. The mode table's theight
+	// stays at 25 when a program switches to 43 or 50 lines.
+	const int rows_live = is_machine_ega_or_better() ? *rows_raw + 1 : 25;
+
+	const auto clamped = ClampTextGeometry(*cols_raw, rows_live);
+	const auto cols    = static_cast<size_t>(clamped.columns);
+	const auto rows    = static_cast<size_t>(clamped.rows);
+	if (cols == 0 || rows == 0) {
+		return 0;
 	}
 
-	const PhysPt page_base = CurMode->pstart +
-	                         static_cast<uint32_t>(*page) * *page_size;
+	const auto cell_bytes  = cols * rows * 2;
+	const auto page_offset = static_cast<uint64_t>(*page) * *page_size;
+	if (page_offset + cell_bytes > TextBufferBytes) {
+		return 0;
+	}
 
 	// Character/attribute pairs, fetched in one go. The text buffer is a
 	// linear address like any other: a guest with paging on can leave it
 	// unmapped, and then there is no text to report.
-	const auto cell_count = static_cast<size_t>(cols) * static_cast<size_t>(rows);
-	std::vector<uint8_t> cells(cell_count * 2);
-	if (!Webserver::GuestMemory::Read(page_base, cells)) {
-		return {};
+	std::array<uint8_t, static_cast<size_t>(MaxTextColumns) * MaxTextRows * 2> cells = {};
+	const PhysPt page_base = CurMode->pstart + static_cast<uint32_t>(page_offset);
+	if (!Webserver::GuestMemory::Read(page_base,
+	                                  std::span<uint8_t>(cells.data(),
+	                                                     cell_bytes))) {
+		return 0;
 	}
 
-	std::string result;
-	result.reserve(static_cast<size_t>((cols + 1) * rows));
-
-	for (int row = 0; row < rows; ++row) {
-		for (int col = 0; col < cols; ++col) {
-			const auto cell = static_cast<size_t>(row * cols + col);
-			result += static_cast<char>(cells[cell * 2]);
+	size_t written = 0;
+	for (size_t row = 0; row < rows; ++row) {
+		for (size_t col = 0; col < cols; ++col) {
+			out[written++] = static_cast<char>(
+			        cells[(row * cols + col) * 2]);
 		}
-		result += '\n';
+		out[written++] = '\n';
 	}
 
-	return result;
+	geometry = clamped;
+	return written;
+}
+
+TextScreen ReadTextScreen()
+{
+	std::array<char, MaxScreenTextBytes> buffer = {};
+
+	TextScreen screen;
+	const auto length = ReadScreenTextInto(buffer, screen.geometry);
+	screen.text.assign(buffer.data(), length);
+	return screen;
+}
+
+std::string ReadScreenText()
+{
+	return ReadTextScreen().text;
 }
 
 // dosbox.screen_text() -> string
 static int LuaScreenText(lua_State* L)
 {
 	RequireScope(L, Webserver::TokenScope::Media, "screen_text");
-	const auto text = ReadScreenText();
-	lua_pushlstring(L, text.data(), text.size());
+
+	// Straight into a Lua buffer: a std::string here would be alive
+	// while lua_pushlstring allocates, and leak if that raises.
+	luaL_Buffer buffer;
+	char* dest = luaL_buffinitsize(L, &buffer, MaxScreenTextBytes);
+
+	TextGeometry geometry = {};
+	const auto length     = ReadScreenTextInto(
+	        std::span<char, MaxScreenTextBytes>(dest, MaxScreenTextBytes),
+	        geometry);
+	luaL_pushresultsize(&buffer, length);
 
 	auto* dl = GetDebugLog(L);
 	if (dl && dl->IsOpen()) {
 		dl->Trace(CurrentFrame(L),
 		          "dosbox.screen_text() -> %d bytes",
-		          static_cast<int>(text.size()));
+		          static_cast<int>(length));
 	}
 
 	return 1;
+}
+
+static char LowerChar(const char c)
+{
+	return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 }
 
 bool MatchSubstring(const std::string& haystack, const std::string& needle,
@@ -528,44 +709,90 @@ bool MatchSubstring(const std::string& haystack, const std::string& needle,
 		std::transform(lower_haystack.begin(),
 		               lower_haystack.end(),
 		               lower_haystack.begin(),
-		               [](unsigned char c) {
-			               return static_cast<char>(std::tolower(c));
-		               });
+		               LowerChar);
 		std::transform(lower_needle.begin(),
 		               lower_needle.end(),
 		               lower_needle.begin(),
-		               [](unsigned char c) {
-			               return static_cast<char>(std::tolower(c));
-		               });
+		               LowerChar);
 		return lower_haystack.find(lower_needle) != std::string::npos;
 	}
 	return haystack.find(needle) != std::string::npos;
+}
+
+// Whether pattern occurs in the current screen text. Works on the stack
+// only.
+static bool ScreenContains(const std::string_view pattern, const bool ignorecase)
+{
+	if (pattern.size() > MaxScreenTextBytes) {
+		return false;
+	}
+
+	std::array<char, MaxScreenTextBytes> text = {};
+	TextGeometry geometry                     = {};
+	const auto length = ReadScreenTextInto(text, geometry);
+
+	if (!ignorecase) {
+		return std::string_view(text.data(), length).find(pattern) !=
+		       std::string_view::npos;
+	}
+
+	std::array<char, MaxScreenTextBytes> needle = {};
+	std::transform(pattern.begin(), pattern.end(), needle.begin(), LowerChar);
+	std::transform(text.data(), text.data() + length, text.data(), LowerChar);
+
+	return std::string_view(text.data(), length)
+	               .find(std::string_view(needle.data(), pattern.size())) !=
+	       std::string_view::npos;
+}
+
+// The pattern argument of screen_match and wait_for_text. A pattern
+// longer than a full screen can never match, so it is an error instead
+// of a wait that runs into its timeout.
+static std::string_view CheckScreenPattern(lua_State* L, const int idx,
+                                           const char* fn_name)
+{
+	size_t len       = 0;
+	const char* text = luaL_checklstring(L, idx, &len);
+	if (len > MaxScreenTextBytes) {
+		luaL_error(L,
+		           "%s: pattern longer than the screen (%I bytes, limit %I)",
+		           fn_name,
+		           static_cast<lua_Integer>(len),
+		           static_cast<lua_Integer>(MaxScreenTextBytes));
+	}
+	return {text, len};
+}
+
+// The optional {ignorecase=true} table at idx.
+static bool OptIgnoreCase(lua_State* L, const int idx)
+{
+	bool ignorecase = false;
+	if (lua_istable(L, idx)) {
+		lua_getfield(L, idx, "ignorecase");
+		if (lua_isboolean(L, -1)) {
+			ignorecase = lua_toboolean(L, -1);
+		}
+		lua_pop(L, 1);
+	}
+	return ignorecase;
 }
 
 // dosbox.screen_match(pattern [, {ignorecase=true}]) -> bool
 static int LuaScreenMatch(lua_State* L)
 {
 	RequireScope(L, Webserver::TokenScope::Media, "screen_match");
-	const char* pattern = luaL_checkstring(L, 1);
-	bool ignorecase     = false;
+	const auto pattern    = CheckScreenPattern(L, 1, "screen_match");
+	const bool ignorecase = OptIgnoreCase(L, 2);
 
-	if (lua_istable(L, 2)) {
-		lua_getfield(L, 2, "ignorecase");
-		if (lua_isboolean(L, -1)) {
-			ignorecase = lua_toboolean(L, -1);
-		}
-		lua_pop(L, 1);
-	}
-
-	const auto text  = ReadScreenText();
-	const bool match = MatchSubstring(text, pattern, ignorecase);
+	const bool match = ScreenContains(pattern, ignorecase);
 	lua_pushboolean(L, match);
 
 	auto* dl = GetDebugLog(L);
 	if (dl && dl->IsOpen()) {
 		dl->Trace(CurrentFrame(L),
-		          "dosbox.screen_match('%s'%s) -> %s",
-		          pattern,
+		          "dosbox.screen_match('%.*s'%s) -> %s",
+		          TraceLength(pattern),
+		          pattern.data(),
 		          ignorecase ? ", ignorecase" : "",
 		          match ? "true" : "false");
 	}
@@ -590,80 +817,68 @@ static int LuaIsTextMode(lua_State* L)
 	return 1;
 }
 
+// Persistent overlay - stays until the wait resolves or the script
+// stops (LuaCoroutine clears it) rather than expiring after 90 frames.
+static void ShowWaitOverlay(const std::string_view pattern)
+{
+	OSD::TextOverlay overlay;
+	overlay.text = "wait: ";
+	overlay.text += pattern.substr(0, MaxOsdTextBytes);
+	overlay.color    = OSD::ColorGreen();
+	overlay.position = OSD::Position::TopLeft;
+	overlay.size     = OSD::FontSize::Medium;
+	overlay.tag      = "lua-cmd";
+	OSD::OsdManager::Instance().ShowText(std::move(overlay));
+}
+
 // dosbox.wait_for_text(pattern, timeout [, {ignorecase=true}])
 // Yields until pattern appears or timeout (in frames) expires.
 // Returns true if found, false on timeout.
 static int LuaWaitForText(lua_State* L)
 {
 	RequireScope(L, Webserver::TokenScope::Media, "wait_for_text");
-	const char* pattern = luaL_checkstring(L, 1);
-	const auto timeout  = static_cast<int64_t>(luaL_checkinteger(L, 2));
-	bool ignorecase     = false;
-
-	// Persistent overlay - stays until the wait resolves (cleared in
-	// CheckWaitForText) rather than expiring after 90 frames.
-	{
-		OSD::TextOverlay overlay;
-		overlay.text     = std::string("wait: ") + pattern;
-		overlay.color    = OSD::ColorGreen();
-		overlay.position = OSD::Position::TopLeft;
-		overlay.size     = OSD::FontSize::Medium;
-		overlay.tag      = "lua-cmd";
-		OSD::OsdManager::Instance().ShowText(std::move(overlay));
-	}
-
+	const auto pattern = CheckScreenPattern(L, 1, "wait_for_text");
+	const auto timeout = static_cast<int64_t>(luaL_checkinteger(L, 2));
 	if (timeout < 0) {
 		return luaL_error(L, "wait_for_text: timeout must be non-negative");
 	}
+	const bool ignorecase = OptIgnoreCase(L, 3);
 
-	if (lua_istable(L, 3)) {
-		lua_getfield(L, 3, "ignorecase");
-		if (lua_isboolean(L, -1)) {
-			ignorecase = lua_toboolean(L, -1);
-		}
-		lua_pop(L, 1);
-	}
-
-	auto* dl = GetDebugLog(L);
-	if (dl && dl->IsOpen()) {
-		dl->Trace(CurrentFrame(L),
-		          "dosbox.wait_for_text('%s', %lld%s)",
-		          pattern,
-		          static_cast<long long>(timeout),
-		          ignorecase ? ", ignorecase" : "");
-	}
-
-	// Check immediately before yielding. Scope the screen-text buffer so it
-	// is destroyed before the yield below: lua_yield leaves this frame by a
-	// non-local exit (longjmp, since Lua is built as C). glibc longjmp
-	// skips C++ destructors, so a live local here would leak; MSVC longjmp
-	// unwinds but can double-free it. Keeping the yielding frame free of
-	// live destructibles is correct on both (aug-zj8l).
-	{
-		const auto text = ReadScreenText();
-		if (MatchSubstring(text, pattern, ignorecase)) {
-			OSD_ClearCommand();
-			lua_pushboolean(L, true);
-
-			if (dl && dl->IsOpen()) {
-				dl->Trace(CurrentFrame(L),
-				          "dosbox.wait_for_text -> true (immediate)");
-			}
-
-			return 1;
-		}
-	}
-
-	// Store the wait parameters for the coroutine to poll.
-	// We use upvalues on a continuation function.
+	// Checked before looking at the screen, so a call from a place that
+	// cannot wait fails every time and not only when the text is absent.
 	auto* co = GetCoroutine(L);
 	if (!co) {
 		return luaL_error(L, "wait_for_text: no coroutine context");
 	}
+	if (const auto* refusal = co->YieldRefusal(L)) {
+		return luaL_error(L, "wait_for_text: %s", refusal);
+	}
 
-	co->SetWaitForText(pattern,
-	                   ignorecase,
-	                   co->CurrentFrame() + static_cast<uint64_t>(timeout));
+	const auto frame = co->CurrentFrame();
+	auto* dl         = GetDebugLog(L);
+	if (dl && dl->IsOpen()) {
+		dl->Trace(frame,
+		          "dosbox.wait_for_text('%.*s', %lld%s)",
+		          TraceLength(pattern),
+		          pattern.data(),
+		          static_cast<long long>(timeout),
+		          ignorecase ? ", ignorecase" : "");
+	}
+
+	if (ScreenContains(pattern, ignorecase)) {
+		lua_pushboolean(L, true);
+
+		if (dl && dl->IsOpen()) {
+			dl->Trace(frame, "dosbox.wait_for_text -> true (immediate)");
+		}
+
+		return 1;
+	}
+
+	// From here the yield cannot fail, so the overlay and the wait state
+	// are only ever set for a wait the host will resolve.
+	ShowWaitOverlay(pattern);
+	co->SetWaitForText(pattern, ignorecase, frame + static_cast<uint64_t>(timeout));
 
 	return lua_yield(L, 0);
 }
@@ -690,96 +905,134 @@ static int LuaMountLock(lua_State* L)
 // OSD
 // ================================================================
 
-static OSD::Color ParseColor(const char* name)
+static OSD::Color ParseColor(const std::string_view name)
 {
-	if (!name) {
-		return OSD::ColorWhite();
-	}
-	if (std::string(name) == "green") {
+	if (name == "green") {
 		return OSD::ColorGreen();
 	}
-	if (std::string(name) == "yellow") {
+	if (name == "yellow") {
 		return OSD::ColorYellow();
 	}
-	if (std::string(name) == "red") {
+	if (name == "red") {
 		return OSD::ColorRed();
 	}
-	if (std::string(name) == "cyan") {
+	if (name == "cyan") {
 		return OSD::ColorCyan();
 	}
-	if (std::string(name) == "white") {
-		return OSD::ColorWhite();
-	}
 	return OSD::ColorWhite();
+}
+
+// What dosbox.osd() was asked to show, as plain values. Filled from the
+// Lua arguments first; the overlay itself is built afterwards.
+struct OsdRequest {
+	OSD::Color color       = OSD::ColorGreen();
+	OSD::Position position = OSD::Position::BottomCenter;
+	OSD::FontSize size     = OSD::FontSize::Medium;
+	int custom_x           = 0;
+	int custom_y           = 0;
+	int64_t expire_frame   = -1;
+};
+
+static void ShowOsd(const OsdRequest& request, const std::string_view text)
+{
+	OSD::TextOverlay overlay;
+	overlay.text         = text.substr(0, MaxOsdTextBytes);
+	overlay.tag          = "lua-osd";
+	overlay.color        = request.color;
+	overlay.position     = request.position;
+	overlay.size         = request.size;
+	overlay.custom_x     = request.custom_x;
+	overlay.custom_y     = request.custom_y;
+	overlay.expire_frame = request.expire_frame;
+	OSD::OsdManager::Instance().ShowText(std::move(overlay));
+}
+
+// The string at the top of the stack; valid until it is popped.
+static std::string_view StringAtTop(lua_State* L)
+{
+	size_t len       = 0;
+	const char* text = lua_tolstring(L, -1, &len);
+	return {text, len};
+}
+
+static int ToScreenCoordinate(const lua_Integer value)
+{
+	constexpr lua_Integer Limit = 32767;
+	return static_cast<int>(std::clamp<lua_Integer>(value, -Limit, Limit));
+}
+
+static void ReadOsdOptions(lua_State* L, const int idx, OsdRequest& request)
+{
+	lua_getfield(L, idx, "color");
+	if (lua_isstring(L, -1)) {
+		request.color = ParseColor(StringAtTop(L));
+	}
+	lua_pop(L, 1);
+
+	lua_getfield(L, idx, "size");
+	if (lua_isstring(L, -1)) {
+		const auto size = StringAtTop(L);
+		if (size == "small") {
+			request.size = OSD::FontSize::Small;
+		} else if (size == "large") {
+			request.size = OSD::FontSize::Large;
+		}
+	}
+	lua_pop(L, 1);
+
+	lua_getfield(L, idx, "x");
+	if (lua_isinteger(L, -1)) {
+		request.custom_x = ToScreenCoordinate(lua_tointeger(L, -1));
+		request.position = OSD::Position::Custom;
+	}
+	lua_pop(L, 1);
+
+	lua_getfield(L, idx, "y");
+	if (lua_isinteger(L, -1)) {
+		request.custom_y = ToScreenCoordinate(lua_tointeger(L, -1));
+		request.position = OSD::Position::Custom;
+	} else if (lua_isstring(L, -1)) {
+		const auto position = StringAtTop(L);
+		if (position == "bottom") {
+			request.position = OSD::Position::BottomCenter;
+		} else if (position == "top") {
+			request.position = OSD::Position::TopLeft;
+		}
+	}
+	lua_pop(L, 1);
+
+	lua_getfield(L, idx, "duration");
+	if (lua_isinteger(L, -1)) {
+		// Bounded so the sum with the frame counter cannot overflow.
+		constexpr lua_Integer MaxDurationFrames = 1'000'000'000;
+		const auto frames                       = lua_tointeger(L, -1);
+		if (frames > 0) {
+			request.expire_frame = static_cast<int64_t>(CurrentFrame(L)) +
+			                       std::min(frames, MaxDurationFrames);
+		}
+	}
+	lua_pop(L, 1);
 }
 
 // dosbox.osd(text [, opts])
 static int LuaOsd(lua_State* L)
 {
-	const char* text = luaL_checkstring(L, 1);
+	size_t text_len  = 0;
+	const char* text = luaL_checklstring(L, 1, &text_len);
+	const std::string_view text_view(text, text_len);
 
-	OSD::TextOverlay overlay;
-	overlay.text     = text;
-	overlay.tag      = "lua-osd";
-	overlay.position = OSD::Position::BottomCenter;
-
+	OsdRequest request = {};
 	if (lua_istable(L, 2)) {
-		lua_getfield(L, 2, "color");
-		if (lua_isstring(L, -1)) {
-			overlay.color = ParseColor(lua_tostring(L, -1));
-		}
-		lua_pop(L, 1);
-
-		lua_getfield(L, 2, "size");
-		if (lua_isstring(L, -1)) {
-			const std::string sz = lua_tostring(L, -1);
-			if (sz == "small") {
-				overlay.size = OSD::FontSize::Small;
-			} else if (sz == "large") {
-				overlay.size = OSD::FontSize::Large;
-			}
-		}
-		lua_pop(L, 1);
-
-		lua_getfield(L, 2, "x");
-		if (lua_isinteger(L, -1)) {
-			overlay.custom_x = static_cast<int>(lua_tointeger(L, -1));
-			overlay.position = OSD::Position::Custom;
-		}
-		lua_pop(L, 1);
-
-		lua_getfield(L, 2, "y");
-		if (lua_isinteger(L, -1)) {
-			overlay.custom_y = static_cast<int>(lua_tointeger(L, -1));
-			overlay.position = OSD::Position::Custom;
-		} else if (lua_isstring(L, -1)) {
-			const std::string pos = lua_tostring(L, -1);
-			if (pos == "bottom") {
-				overlay.position = OSD::Position::BottomCenter;
-			} else if (pos == "top") {
-				overlay.position = OSD::Position::TopLeft;
-			}
-		}
-		lua_pop(L, 1);
-
-		lua_getfield(L, 2, "duration");
-		if (lua_isinteger(L, -1)) {
-			auto* co          = GetCoroutine(L);
-			const auto frames = lua_tointeger(L, -1);
-			if (co && frames > 0) {
-				overlay.expire_frame = static_cast<int64_t>(
-				        co->CurrentFrame() +
-				        static_cast<uint64_t>(frames));
-			}
-		}
-		lua_pop(L, 1);
+		ReadOsdOptions(L, 2, request);
 	}
 
-	OSD::OsdManager::Instance().ShowText(overlay);
+	const auto frame = CurrentFrame(L);
+	auto* dl         = GetDebugLog(L);
 
-	auto* dl = GetDebugLog(L);
+	ShowOsd(request, text_view);
+
 	if (dl && dl->IsOpen()) {
-		dl->Trace(CurrentFrame(L), "dosbox.osd(\"%s\")", text);
+		dl->Trace(frame, "dosbox.osd(\"%.*s\")", TraceLength(text_view), text);
 	}
 
 	return 0;
@@ -802,15 +1055,31 @@ static int LuaOsdClear(lua_State* L)
 // Logging
 // ================================================================
 
+// A script could otherwise write megabytes per call into the host log,
+// or use newlines to make its output look like lines from elsewhere.
+constexpr size_t MaxLogMessageBytes = 1024;
+
+static void LogScriptMessage(const std::string_view msg)
+{
+	const bool cut  = msg.size() > MaxLogMessageBytes;
+	const auto text = EscapeControlChars(msg.substr(0, MaxLogMessageBytes));
+	LOG_MSG("LUA: %s%s", text.c_str(), cut ? "... (truncated)" : "");
+}
+
 // dosbox.log(msg)
 static int LuaLog(lua_State* L)
 {
-	const char* msg = luaL_checkstring(L, 1);
-	LOG_MSG("LUA: %s", msg);
+	size_t msg_len  = 0;
+	const char* msg = luaL_checklstring(L, 1, &msg_len);
+	const std::string_view msg_view(msg, msg_len);
 
-	auto* dl = GetDebugLog(L);
+	const auto frame = CurrentFrame(L);
+	auto* dl         = GetDebugLog(L);
+
+	LogScriptMessage(msg_view);
+
 	if (dl && dl->IsOpen()) {
-		dl->Trace(CurrentFrame(L), "dosbox.log(\"%s\")", msg);
+		dl->Trace(frame, "dosbox.log(\"%.*s\")", TraceLength(msg_view), msg);
 	}
 
 	return 0;
@@ -819,11 +1088,13 @@ static int LuaLog(lua_State* L)
 // dosbox.debugmsg(msg)
 static int LuaDebugMsg(lua_State* L)
 {
-	const char* msg = luaL_checkstring(L, 1);
+	size_t msg_len  = 0;
+	const char* msg = luaL_checklstring(L, 1, &msg_len);
 
-	auto* dl = GetDebugLog(L);
+	const auto frame = CurrentFrame(L);
+	auto* dl         = GetDebugLog(L);
 	if (dl && dl->IsOpen()) {
-		dl->TraceMessage(CurrentFrame(L), msg);
+		dl->TraceMessage(frame, std::string_view(msg, msg_len));
 	}
 
 	return 0;
@@ -852,21 +1123,26 @@ static int LuaAbort(lua_State* L)
 static int LuaCaptureStart(lua_State* L)
 {
 	RequireScope(L, Webserver::TokenScope::Media, "capture_start");
-	auto mode = VideoCaptureMode::Raw;
 
-	const char* mode_str = luaL_optstring(L, 1, "raw");
-	if (strcmp(mode_str, "rendered") == 0) {
+	size_t mode_len      = 0;
+	const char* mode_str = luaL_optlstring(L, 1, "raw", &mode_len);
+	const std::string_view mode_name(mode_str, mode_len);
+
+	auto mode = VideoCaptureMode::Raw;
+	if (mode_name == "rendered") {
 		mode = VideoCaptureMode::Rendered;
-	} else if (strcmp(mode_str, "raw") != 0) {
+	} else if (mode_name != "raw") {
 		return luaL_error(L, "capture_start: mode must be 'raw' or 'rendered'");
 	}
 
-	OSD_ShowCommand("capture_start", CurrentFrame(L));
+	const auto frame = CurrentFrame(L);
+	auto* dl         = GetDebugLog(L);
+
+	ShowCommand("capture_start", {}, frame);
 	CAPTURE_StartVideoCapture(mode);
 
-	auto* dl = GetDebugLog(L);
 	if (dl && dl->IsOpen()) {
-		dl->Trace(CurrentFrame(L), "dosbox.capture_start(\"%s\")", mode_str);
+		dl->Trace(frame, "dosbox.capture_start(\"%s\")", mode_str);
 	}
 	return 0;
 }
@@ -875,12 +1151,15 @@ static int LuaCaptureStart(lua_State* L)
 static int LuaCaptureStop(lua_State* L)
 {
 	RequireScope(L, Webserver::TokenScope::Media, "capture_stop");
-	OSD_ShowCommand("capture_stop", CurrentFrame(L));
+
+	const auto frame = CurrentFrame(L);
+	auto* dl         = GetDebugLog(L);
+
+	ShowCommand("capture_stop", {}, frame);
 	CAPTURE_StopVideoCapture();
 
-	auto* dl = GetDebugLog(L);
 	if (dl && dl->IsOpen()) {
-		dl->Trace(CurrentFrame(L), "dosbox.capture_stop()");
+		dl->Trace(frame, "dosbox.capture_stop()");
 	}
 	return 0;
 }
@@ -889,6 +1168,8 @@ static int LuaCaptureStop(lua_State* L)
 // Registration
 // ================================================================
 
+// Allocates in the Lua state and can raise; LuaCoroutine::StartThread
+// calls it inside a protected call.
 void RegisterDosboxApi(lua_State* L, LuaCoroutine*, DebugLog* debug_log)
 {
 	// Store pointers for the C callbacks.
@@ -896,70 +1177,42 @@ void RegisterDosboxApi(lua_State* L, LuaCoroutine*, DebugLog* debug_log)
 	lua_setfield(L, LUA_REGISTRYINDEX, DebugLogKey);
 
 	// The dosbox table must already exist (created by
-	// LuaCoroutine::RegisterApi).
+	// LuaCoroutine::StartThread).
 	lua_getglobal(L, "dosbox");
-	if (lua_isnil(L, -1)) {
+	if (!lua_istable(L, -1)) {
 		lua_pop(L, 1);
 		return;
 	}
 
-	// Input
-	lua_pushcfunction(L, LuaKey);
-	lua_setfield(L, -2, "key");
-	lua_pushcfunction(L, LuaType);
-	lua_setfield(L, -2, "type");
-	lua_pushcfunction(L, LuaMouseMove);
-	lua_setfield(L, -2, "mouse_move");
-	lua_pushcfunction(L, LuaMouseClick);
-	lua_setfield(L, -2, "mouse_click");
+	const luaL_Reg functions[] = {
+	        {          "key",          LuaKey},
+	        {         "type",         LuaType},
+	        {   "mouse_move",    LuaMouseMove},
+	        {  "mouse_click",   LuaMouseClick},
+	        {     "mem_read",      LuaMemRead},
+	        {    "mem_write",     LuaMemWrite},
+	        {"mem_read_byte",  LuaMemReadByte},
+	        {"mem_read_word",  LuaMemReadWord},
+	        {  "screen_text",   LuaScreenText},
+	        { "screen_match",  LuaScreenMatch},
+	        {"wait_for_text",  LuaWaitForText},
+	        { "is_text_mode",   LuaIsTextMode},
+	        {   "mount_lock",    LuaMountLock},
+	        {          "osd",          LuaOsd},
+	        {    "osd_clear",     LuaOsdClear},
+	        {"capture_start", LuaCaptureStart},
+	        { "capture_stop",  LuaCaptureStop},
+	        {          "log",          LuaLog},
+	        {     "debugmsg",     LuaDebugMsg},
+	        {        "abort",        LuaAbort},
+	};
+	for (const auto& [name, function] : functions) {
+		lua_pushcfunction(L, function);
+		lua_setfield(L, -2, name);
+	}
 
-	// Memory
-	lua_pushcfunction(L, LuaMemRead);
-	lua_setfield(L, -2, "mem_read");
-	lua_pushcfunction(L, LuaMemWrite);
-	lua_setfield(L, -2, "mem_write");
-	lua_pushcfunction(L, LuaMemReadByte);
-	lua_setfield(L, -2, "mem_read_byte");
-	lua_pushcfunction(L, LuaMemReadWord);
-	lua_setfield(L, -2, "mem_read_word");
-
-	// Screen
-	lua_pushcfunction(L, LuaScreenText);
-	lua_setfield(L, -2, "screen_text");
-	lua_pushcfunction(L, LuaScreenMatch);
-	lua_setfield(L, -2, "screen_match");
-	lua_pushcfunction(L, LuaWaitForText);
-	lua_setfield(L, -2, "wait_for_text");
-	lua_pushcfunction(L, LuaIsTextMode);
-	lua_setfield(L, -2, "is_text_mode");
-
-	// Drive management
-	lua_pushcfunction(L, LuaMountLock);
-	lua_setfield(L, -2, "mount_lock");
-
-	// OSD
-	lua_pushcfunction(L, LuaOsd);
-	lua_setfield(L, -2, "osd");
-	lua_pushcfunction(L, LuaOsdClear);
-	lua_setfield(L, -2, "osd_clear");
-
-	// Capture
-	lua_pushcfunction(L, LuaCaptureStart);
-	lua_setfield(L, -2, "capture_start");
-	lua_pushcfunction(L, LuaCaptureStop);
-	lua_setfield(L, -2, "capture_stop");
-
-	// Output table
 	lua_newtable(L);
 	lua_setfield(L, -2, "output");
-
-	// Logging
-	lua_pushcfunction(L, LuaLog);
-	lua_setfield(L, -2, "log");
-	lua_pushcfunction(L, LuaDebugMsg);
-	lua_setfield(L, -2, "debugmsg");
-	lua_pushcfunction(L, LuaAbort);
-	lua_setfield(L, -2, "abort");
 
 	lua_pop(L, 1); // pop dosbox table
 }

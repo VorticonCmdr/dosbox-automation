@@ -4,13 +4,41 @@
 
 #include "lua/lua_debug_log.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include <system_error>
 
 namespace Lua {
+
+std::string EscapeControlChars(const std::string_view text)
+{
+	static constexpr char hex_digits[] = "0123456789abcdef";
+
+	std::string out;
+	out.reserve(text.size());
+
+	for (const char c : text) {
+		const auto u = static_cast<unsigned char>(c);
+		if (c == '\n') {
+			out += "\\n";
+		} else if (c == '\r') {
+			out += "\\r";
+		} else if (c == '\t') {
+			out += "\\t";
+		} else if (u < 0x20 || u == 0x7f) {
+			out += "\\x";
+			out += hex_digits[u >> 4];
+			out += hex_digits[u & 0x0f];
+		} else {
+			out += c;
+		}
+	}
+	return out;
+}
 
 DebugLog::~DebugLog()
 {
@@ -20,8 +48,15 @@ DebugLog::~DebugLog()
 bool DebugLog::Open(const std::string& directory, const std::string& script_name)
 {
 	Close();
+	file_path.clear();
+	bytes_written    = 0;
+	size_cap_reached = false;
 
-	std::filesystem::create_directories(directory);
+	std::error_code ec;
+	std::filesystem::create_directories(directory, ec);
+	if (ec) {
+		return false;
+	}
 
 	const auto now    = std::chrono::system_clock::now();
 	const auto time_t = std::chrono::system_clock::to_time_t(now);
@@ -52,8 +87,13 @@ bool DebugLog::Open(const std::string& directory, const std::string& script_name
 
 	start = Clock::now();
 
-	std::fprintf(file, "# lua debug log: %s\n", script_name.c_str());
-	std::fprintf(file, "# started: %s\n\n", timestamp);
+	const auto header = std::fprintf(file,
+	                                 "# lua debug log: %s\n# started: %s\n\n",
+	                                 script_name.c_str(),
+	                                 timestamp);
+	if (header > 0) {
+		bytes_written = header;
+	}
 	std::fflush(file);
 	return true;
 }
@@ -95,27 +135,47 @@ std::string DebugLog::FormatTimestamp() const
 
 void DebugLog::Trace(const uint64_t frame, const char* fmt, ...)
 {
-	if (!file) {
+	if (!file || size_cap_reached) {
 		return;
 	}
 
-	std::fprintf(file,
-	             "[F:%05llu T:%s] ",
-	             static_cast<unsigned long long>(frame),
-	             FormatTimestamp().c_str());
+	// Arguments are script-controlled strings of any length. Formatting
+	// into a fixed buffer bounds the line without copying them first.
+	char line[MaxLineBytes] = {};
 
 	va_list args;
 	va_start(args, fmt);
-	std::vfprintf(file, fmt, args);
+	const auto needed = std::vsnprintf(line, sizeof(line), fmt, args);
 	va_end(args);
 
-	std::fprintf(file, "\n");
+	if (needed < 0) {
+		return;
+	}
+	const bool cut   = static_cast<size_t>(needed) >= sizeof(line);
+	const auto shown = cut ? sizeof(line) - 1 : static_cast<size_t>(needed);
+
+	const auto written = std::fprintf(
+	        file,
+	        "[F:%05llu T:%s] %s%s\n",
+	        static_cast<unsigned long long>(frame),
+	        FormatTimestamp().c_str(),
+	        EscapeControlChars(std::string_view(line, shown)).c_str(),
+	        cut ? "... (truncated)" : "");
+	if (written > 0) {
+		bytes_written += written;
+	}
+
+	if (bytes_written >= MaxFileBytes) {
+		size_cap_reached = true;
+		std::fprintf(file, "# log size limit reached, rest of the run not logged\n");
+	}
 	std::fflush(file);
 }
 
-void DebugLog::TraceMessage(const uint64_t frame, const std::string& msg)
+void DebugLog::TraceMessage(const uint64_t frame, const std::string_view msg)
 {
-	Trace(frame, "debugmsg: %s", msg.c_str());
+	const auto shown = static_cast<int>(std::min(msg.size(), MaxLineBytes));
+	Trace(frame, "debugmsg: %.*s", shown, msg.data());
 }
 
 } // namespace Lua

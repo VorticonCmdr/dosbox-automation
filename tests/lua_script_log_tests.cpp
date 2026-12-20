@@ -5,10 +5,14 @@
 #include "lua/lua_bridge_commands.h"
 #include "lua/lua_debug_log.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
 #include <random>
 #include <string>
+#include <string_view>
 
 #include <gtest/gtest.h>
 
@@ -219,33 +223,35 @@ TEST_F(LuaLogCommandTest, DropsThePathWhenAReloadResetsTheEngineWithoutLoadingAn
 	EXPECT_TRUE(cmd.log_path.empty());
 }
 
-TEST_F(LuaLogCommandTest, FailedDebugReloadDoesNotServeThePreviousRunsStaleLog)
+TEST_F(LuaLogCommandTest, FailedReloadKeepsThePreviousScriptAndItsLog)
 {
-	// Regression: LuaLoadCommand::Execute used to commit mgr.Params()
-	// (and reset the engine) before LoadScript was known to succeed. A
-	// reload that failed to compile left mgr.Params().debug true with
-	// mgr.Log() still pointing at a completely different, previously
-	// completed script's log - script/log would keep serving that
-	// stale content as if it belonged to the failed reload.
+	// A script that does not compile must not destroy the one that is
+	// loaded. LuaLoadCommand::Execute used to reset the engine and
+	// commit the new parameters before compiling.
 	LoadValidScript("first");
 	auto& mgr          = Lua::ScriptManager::Instance();
-	mgr.Params().debug = true;
+	mgr.Params()       = Lua::ScriptParams{.name = "first", .debug = true};
 	ASSERT_TRUE(mgr.Log().Open(tmp_dir.string(), "first"));
-	mgr.Log().Close();
+	const auto first_log = mgr.Log().FilePath();
 
-	// A failing reload never reaches the debug-log-open code (it
-	// returns right after LoadScript fails), so this is safe to call
-	// directly - see ReadLogTailTest/DebugLogTest's own comments on why
-	// a *successful* debug=true LuaLoadCommand::Execute is not.
+	// A failing load never reaches the debug-log-open code, so this is
+	// safe to call directly - see ReadLogTailTest/DebugLogTest's own
+	// comments on why a *successful* debug=true LuaLoadCommand::Execute
+	// is not.
 	Lua::LuaLoadCommand cmd("this is not valid lua (((",
-	                        Lua::ScriptParams{.name = "second", .debug = true});
+	                        Lua::ScriptParams{.name = "second", .debug = false});
 	cmd.Execute();
 	ASSERT_FALSE(cmd.error.empty());
 
+	EXPECT_TRUE(mgr.Engine().HasLoadedScript());
+	EXPECT_EQ(mgr.Params().name, "first");
+	EXPECT_TRUE(mgr.Params().debug);
+	EXPECT_TRUE(mgr.Log().IsOpen());
+
 	Lua::LuaLogCommand logCmd;
 	logCmd.Execute();
-	EXPECT_TRUE(logCmd.log_path.empty());
-	EXPECT_FALSE(logCmd.debug_script_loaded);
+	EXPECT_TRUE(logCmd.debug_script_loaded);
+	EXPECT_EQ(logCmd.log_path, first_log);
 }
 
 // -- LuaStatusCommand::Execute (log_path gate only) --
@@ -320,8 +326,8 @@ TEST_F(LuaStatusCommandLogPathTest,
 	// script/status and script/log must never disagree about whether a
 	// log is currently available.
 	LoadValidScript("first");
-	auto& mgr          = Lua::ScriptManager::Instance();
-	mgr.Params().debug = true;
+	auto& mgr    = Lua::ScriptManager::Instance();
+	mgr.Params() = Lua::ScriptParams{.name = "first", .debug = true};
 	ASSERT_TRUE(mgr.Log().Open(tmp_dir.string(), "first"));
 	mgr.Log().Close();
 
@@ -336,8 +342,10 @@ TEST_F(LuaStatusCommandLogPathTest,
 	Lua::LuaLogCommand logCmd;
 	logCmd.Execute();
 
-	EXPECT_EQ(statusCmd.result.log_path.empty(), logCmd.log_path.empty());
-	EXPECT_TRUE(statusCmd.result.log_path.empty());
+	// The failed load changed nothing: both still describe "first".
+	EXPECT_EQ(statusCmd.result.log_path, logCmd.log_path);
+	EXPECT_FALSE(statusCmd.result.log_path.empty());
+	EXPECT_EQ(statusCmd.result.name, "first");
 }
 
 // -- ReadLogTail --
@@ -427,4 +435,314 @@ TEST_F(ReadLogTailTest, OversizedFileKeepsOnlyTheTailAndReportsTruncated)
 	EXPECT_EQ(*result, tail);
 }
 
+// -- DebugLog bounds what a script can write --
+
+std::string ReadWholeFile(const std::string& path)
+{
+	std::ifstream in(path, std::ios::binary);
+	return {std::istreambuf_iterator<char>(in),
+	        std::istreambuf_iterator<char>()};
+}
+
+size_t CountLines(const std::string& text)
+{
+	return static_cast<size_t>(std::count(text.begin(), text.end(), '\n'));
+}
+
+TEST_F(DebugLogTest, OpenFailsWithoutThrowingWhenTheDirectoryCannotBeCreated)
+{
+	// A regular file where a directory is needed.
+	const auto blocker = tmp_dir / "blocker";
+	std::ofstream(blocker) << "x";
+
+	bool opened = true;
+	EXPECT_NO_THROW(opened = log.Open((blocker / "logs").string(), "script"));
+	EXPECT_FALSE(opened);
+	EXPECT_FALSE(log.IsOpen());
+	EXPECT_TRUE(log.FilePath().empty());
+}
+
+TEST_F(DebugLogTest, FailedOpenForgetsThePathOfTheEarlierLog)
+{
+	ASSERT_TRUE(log.Open(tmp_dir.string(), "first"));
+	ASSERT_FALSE(log.FilePath().empty());
+
+	const auto blocker = tmp_dir / "blocker";
+	std::ofstream(blocker) << "x";
+	EXPECT_FALSE(log.Open((blocker / "logs").string(), "second"));
+	EXPECT_TRUE(log.FilePath().empty());
+}
+
+TEST_F(DebugLogTest, TraceKeepsScriptTextOnOneLine)
+{
+	ASSERT_TRUE(log.Open(tmp_dir.string(), "forge"));
+	const auto header_lines = CountLines(ReadWholeFile(log.FilePath()));
+
+	log.Trace(1,
+	          "dosbox.log(\"%s\")",
+	          "real\n[F:99999 T:00:00:00.000] script completed: ok");
+	log.TraceMessage(2, "msg\r\nsecond line");
+	log.Close();
+
+	const auto content = ReadWholeFile(log.FilePath());
+	EXPECT_EQ(CountLines(content), header_lines + 2);
+	EXPECT_NE(content.find("real\\n[F:99999"), std::string::npos);
+	EXPECT_NE(content.find("msg\\r\\nsecond line"), std::string::npos);
+}
+
+TEST_F(DebugLogTest, TraceTruncatesLongArguments)
+{
+	ASSERT_TRUE(log.Open(tmp_dir.string(), "long"));
+	const std::string huge(1024 * 1024, 'x');
+
+	log.Trace(1, "dosbox.type(\"%s\")", huge.c_str());
+	log.TraceMessage(2, huge);
+	log.Close();
+
+	const auto content = ReadWholeFile(log.FilePath());
+	EXPECT_LT(content.size(), 4 * Lua::DebugLog::MaxLineBytes);
+	EXPECT_NE(content.find("(truncated)"), std::string::npos);
+}
+
+TEST_F(DebugLogTest, TraceMessageStopsAtItsLengthNotAtATerminator)
+{
+	ASSERT_TRUE(log.Open(tmp_dir.string(), "view"));
+	const std::string text = "visible-hidden";
+
+	log.TraceMessage(1, std::string_view(text).substr(0, 7));
+	log.Close();
+
+	const auto content = ReadWholeFile(log.FilePath());
+	EXPECT_NE(content.find("debugmsg: visible\n"), std::string::npos);
+	EXPECT_EQ(content.find("hidden"), std::string::npos);
+}
+
+TEST_F(DebugLogTest, FileSizeIsCappedPerRun)
+{
+	ASSERT_TRUE(log.Open(tmp_dir.string(), "flood"));
+	const std::string line(900, 'x');
+
+	// About 27 MB of trace lines if nothing stopped them.
+	for (int i = 0; i < 30000; ++i) {
+		log.Trace(static_cast<uint64_t>(i), "%s", line.c_str());
+	}
+	EXPECT_TRUE(log.IsOpen());
+	log.Close();
+
+	const auto size = fs::file_size(log.FilePath());
+	EXPECT_LE(size,
+	          static_cast<uintmax_t>(Lua::DebugLog::MaxFileBytes) +
+	                  2 * Lua::DebugLog::MaxLineBytes);
+	EXPECT_NE(ReadWholeFile(log.FilePath()).find("log size limit reached"),
+	          std::string::npos);
+}
+
+TEST_F(DebugLogTest, ReopeningStartsANewSizeBudget)
+{
+	ASSERT_TRUE(log.Open(tmp_dir.string(), "flood"));
+	const std::string line(900, 'x');
+	for (int i = 0; i < 30000; ++i) {
+		log.Trace(static_cast<uint64_t>(i), "%s", line.c_str());
+	}
+
+	ASSERT_TRUE(log.Open(tmp_dir.string(), "again"));
+	log.Trace(1, "after reopen");
+	log.Close();
+
+	EXPECT_NE(ReadWholeFile(log.FilePath()).find("after reopen"),
+	          std::string::npos);
+}
+
+// -- Load, start and status through the script manager --
+
+class ScriptLifecycleTest : public testing::Test {
+protected:
+	void SetUp() override
+	{
+		ResetManager();
+	}
+
+	void TearDown() override
+	{
+		ResetManager();
+	}
+
+	static void ResetManager()
+	{
+		auto& mgr = Lua::ScriptManager::Instance();
+		mgr.Coroutine().Stop();
+		mgr.Log().Close();
+		mgr.Params() = Lua::ScriptParams{};
+		mgr.Engine().Reset();
+	}
+
+	static std::string Load(const std::string& source, const std::string& name)
+	{
+		Lua::LuaLoadCommand cmd(source, Lua::ScriptParams{.name = name});
+		cmd.Execute();
+		return cmd.error;
+	}
+
+	static std::string Start()
+	{
+		Lua::LuaStartCommand cmd;
+		cmd.Execute();
+		return cmd.error;
+	}
+
+	static Lua::LuaStatusResult Status()
+	{
+		Lua::LuaStatusCommand cmd;
+		cmd.Execute();
+		return cmd.result;
+	}
+
+	static Lua::ScriptState RunFrames(const uint64_t count)
+	{
+		auto& mgr = Lua::ScriptManager::Instance();
+		for (uint64_t frame = 1; frame <= count; ++frame) {
+			mgr.DispatchFrame(frame);
+		}
+		return mgr.Coroutine().State();
+	}
+};
+
+TEST_F(ScriptLifecycleTest, LoadReportsLoadedAndDropsThePreviousError)
+{
+	ASSERT_TRUE(Load("error('old failure')", "old").empty());
+	ASSERT_TRUE(Start().empty());
+	ASSERT_EQ(RunFrames(1), Lua::ScriptState::Error);
+	ASSERT_NE(Status().error.find("old failure"), std::string::npos);
+
+	ASSERT_TRUE(Load("dosbox.output.ok = true", "new").empty());
+
+	// A script_done wait issued now must keep waiting: Loaded is not a
+	// terminal state, the stale Error was.
+	const auto status = Status();
+	EXPECT_EQ(status.state, Lua::ScriptState::Loaded);
+	EXPECT_TRUE(status.error.empty());
+	EXPECT_EQ(status.name, "new");
+	EXPECT_EQ(status.frame, 0u);
+	EXPECT_TRUE(status.output.IsEmpty());
+}
+
+TEST_F(ScriptLifecycleTest, FailedLoadKeepsThePreviousScriptRunnable)
+{
+	ASSERT_TRUE(Load("dosbox.output.which = 'first'", "first").empty());
+
+	const auto error = Load("this is not valid lua (((", "second");
+	EXPECT_FALSE(error.empty());
+
+	EXPECT_EQ(Status().name, "first");
+	EXPECT_EQ(Status().state, Lua::ScriptState::Loaded);
+
+	ASSERT_TRUE(Start().empty());
+	EXPECT_EQ(RunFrames(1), Lua::ScriptState::Completed);
+
+	const auto status = Status();
+	ASSERT_EQ(status.output.object_value.size(), 1u);
+	EXPECT_EQ(status.output.object_value[0].second.string_value, "first");
+}
+
+TEST_F(ScriptLifecycleTest, LoadIsRefusedWhileAScriptRuns)
+{
+	ASSERT_TRUE(Load("dosbox.wait_frames(1000)", "running").empty());
+	ASSERT_TRUE(Start().empty());
+	ASSERT_EQ(RunFrames(1), Lua::ScriptState::Yielded);
+
+	EXPECT_NE(Load("return 1", "intruder").find("already running"),
+	          std::string::npos);
+	EXPECT_EQ(Status().name, "running");
+	EXPECT_EQ(Status().state, Lua::ScriptState::Yielded);
+}
+
+TEST_F(ScriptLifecycleTest, SecondStartSeesNothingOfTheFirstRun)
+{
+	ASSERT_TRUE(Load("assert(leaked == nil, 'dirty state')\n"
+	                 "assert(string.rep and math.floor, 'library tables not restored')\n"
+	                 "leaked = true\n"
+	                 "string.rep = nil\n"
+	                 "math.floor = nil\n"
+	                 "dosbox.output.runs = 1\n",
+	                 "rerun")
+	                    .empty());
+
+	ASSERT_TRUE(Start().empty());
+	ASSERT_EQ(RunFrames(1), Lua::ScriptState::Completed) << Status().error;
+
+	ASSERT_TRUE(Start().empty());
+	EXPECT_EQ(RunFrames(1), Lua::ScriptState::Completed) << Status().error;
+}
+
+TEST_F(ScriptLifecycleTest, SeedGivesEveryRunTheSameNumbers)
+{
+	Lua::LuaLoadCommand cmd("dosbox.output.value = math.random(1, 1000000)",
+	                        Lua::ScriptParams{.name = "seeded", .seed = 42});
+	cmd.Execute();
+	ASSERT_TRUE(cmd.error.empty());
+
+	ASSERT_TRUE(Start().empty());
+	ASSERT_EQ(RunFrames(1), Lua::ScriptState::Completed);
+	const auto first = Status().output.object_value.at(0).second.int_value;
+
+	// The second start runs in a new state, which is seeded again.
+	ASSERT_TRUE(Start().empty());
+	ASSERT_EQ(RunFrames(1), Lua::ScriptState::Completed);
+	EXPECT_EQ(Status().output.object_value.at(0).second.int_value, first);
+}
+
+TEST_F(ScriptLifecycleTest, StartWithNothingLoadedIsAnError)
+{
+	EXPECT_EQ(Start(), "no script loaded");
+}
+
+TEST_F(ScriptLifecycleTest, HugeErrorDoesNotBloatTheStatus)
+{
+	ASSERT_TRUE(Load("error(string.rep('x', 4 * 1024 * 1024))", "huge").empty());
+	ASSERT_TRUE(Start().empty());
+	ASSERT_EQ(RunFrames(1), Lua::ScriptState::Error);
+
+	EXPECT_LE(Status().error.size(), Lua::MaxErrorMessageBytes + 32);
+}
+
+TEST_F(ScriptLifecycleTest, StatusSurvivesAScriptThatRemovedTheOutputTable)
+{
+	ASSERT_TRUE(Load("dosbox.output = nil", "no-output").empty());
+	ASSERT_TRUE(Start().empty());
+	ASSERT_EQ(RunFrames(1), Lua::ScriptState::Completed);
+	EXPECT_TRUE(Status().output.IsEmpty());
+
+	ASSERT_TRUE(Load("dosbox = nil", "no-dosbox").empty());
+	ASSERT_TRUE(Start().empty());
+	ASSERT_EQ(RunFrames(1), Lua::ScriptState::Completed);
+	EXPECT_TRUE(Status().output.IsEmpty());
+}
+
+// -- Rate limiter --
+
+TEST(ScriptRateLimiter, RefundGivesTheSlotBack)
+{
+	Lua::ScriptRateLimiter limiter;
+	int64_t retry_after_ms = 0;
+
+	ASSERT_FALSE(limiter.ShouldReject(retry_after_ms));
+	ASSERT_TRUE(limiter.ShouldReject(retry_after_ms));
+	EXPECT_GT(retry_after_ms, 0);
+
+	// The accepted load never reached the emulation thread.
+	limiter.Refund();
+	EXPECT_FALSE(limiter.ShouldReject(retry_after_ms));
+	EXPECT_TRUE(limiter.ShouldReject(retry_after_ms));
+}
+
+TEST(ScriptRateLimiter, RefundDoesNotOpenTheWindowOfAnEarlierLoad)
+{
+	Lua::ScriptRateLimiter limiter;
+	int64_t retry_after_ms = 0;
+
+	// Nothing was ever accepted: a stray refund changes nothing.
+	limiter.Refund();
+	ASSERT_FALSE(limiter.ShouldReject(retry_after_ms));
+	EXPECT_TRUE(limiter.ShouldReject(retry_after_ms));
+}
 } // namespace

@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <deque>
 #include <string>
+#include <string_view>
 #include <vector>
 
 struct lua_State;
@@ -32,7 +33,15 @@ public:
 	LuaCoroutine(const LuaCoroutine&)            = delete;
 	LuaCoroutine& operator=(const LuaCoroutine&) = delete;
 
+	// Starts the loaded script. When an earlier run has used the Lua
+	// state, the script is first reloaded into a new one, so every run
+	// sees the same clean globals. Returns false when nothing is loaded
+	// (state unchanged) or the start failed (state Error, with message).
 	bool Start(DebugLog* debug_log = nullptr);
+
+	// A new script has been loaded: forget the previous run, its error
+	// included, and report Loaded until the script is started.
+	void MarkLoaded();
 	ScriptState DispatchFrame(uint64_t frame_number);
 
 	// Off-frame wall-clock timeout for a yielded wait/type, for when frames
@@ -54,11 +63,20 @@ public:
 		return error_msg;
 	}
 
-	void SetWaitForText(const std::string& pattern, bool ignorecase,
+	// Why a dosbox.* function that waits by yielding to the host cannot
+	// do so from L right now, or nullptr when it can. Only the thread the
+	// host resumes may yield to it: a yield inside a coroutine the script
+	// created just returns to the script, and one below a C function
+	// such as string.gsub raises an error. The wait and type state below
+	// must not be set unless this returned nullptr.
+	const char* YieldRefusal(lua_State* L) const;
+
+	void SetWaitForText(std::string_view pattern, bool ignorecase,
 	                    uint64_t deadline);
 
 	// Paced keystroke queue; drains across frames gated on buffer room.
-	void QueueTypeInput(std::vector<KeyStroke> strokes);
+	// skipped_count is what type() returns once the queue has drained.
+	void QueueTypeInput(std::vector<KeyStroke> strokes, int skipped_count = 0);
 
 	// Override the wall-clock ceiling (default 30s); tests use a short value.
 	void SetWallCeiling(std::chrono::steady_clock::duration ceiling)
@@ -71,6 +89,8 @@ private:
 	DebugLog* debug_log       = nullptr;
 	lua_State* coroutine      = nullptr;
 	int coroutine_ref         = 0;
+	// Engine state generation coroutine and coroutine_ref belong to.
+	uint64_t state_generation = 0;
 	ScriptState state         = ScriptState::Idle;
 	uint64_t current_frame    = 0;
 	uint64_t wait_until_frame = 0;
@@ -87,6 +107,7 @@ private:
 	// Paced text injection (dosbox.type) state
 	bool injecting_type                                      = false;
 	std::deque<KeyStroke> pending_keys                       = {};
+	int type_skipped_count                                   = 0;
 	std::chrono::steady_clock::time_point type_wall_deadline = {};
 
 	// Wall-clock ceiling for a yielded wait/type so a stalled guest or
@@ -95,7 +116,8 @@ private:
 	static constexpr auto DefaultWallCeiling = std::chrono::seconds(30);
 	std::chrono::steady_clock::duration wall_ceiling = DefaultWallCeiling;
 
-	void RegisterApi();
+	static int StartThread(lua_State* L);
+	bool FailStart(const std::string& reason);
 	void Cleanup();
 	bool CheckWaitForText();
 

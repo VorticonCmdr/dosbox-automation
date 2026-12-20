@@ -4,7 +4,12 @@
 
 #include "lua/lua_engine.h"
 
+#include "misc/logging.h"
+
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
+#include <utility>
 
 extern "C" {
 #include "lauxlib.h"
@@ -16,6 +21,8 @@ namespace {
 
 constexpr int HookInterval = 1000;
 
+constexpr const char* LoadedChunkKey = "LoadedChunk";
+
 static_assert(LUA_EXTRASPACE >= sizeof(void*));
 
 // Subject and pattern caps for the pattern-matching functions.
@@ -25,66 +32,137 @@ static_assert(LUA_EXTRASPACE >= sizeof(void*));
 constexpr size_t MaxPatternSubjectLen = 64 * 1024;
 constexpr size_t MaxPatternLen        = 1024;
 
-// Worst-case backtracking cost is ~ subject_len ^ quantifiers. We
-// bound it in bits: quantifiers * bit_length(subject_len). 24 bits
-// is roughly 1.6e7 match steps, well under a second.
-constexpr int MaxPatternCostBits = 24;
+// Worst-case number of ways the matcher can place a pattern on the
+// subject, in bits. 25 bits is about 3.4e7 placements; an unoptimised
+// build walks those in roughly a quarter of a second.
+constexpr double MaxPatternCostBits = 25.0;
 
-static int BitLength(size_t n)
+enum class PatternFunction { Find, Match, Gmatch, Gsub };
+
+struct PatternShape {
+	// Items repeated with * + - and %b, which scans to the end of the
+	// subject the same way.
+	int unbounded = 0;
+	// Items made optional with ?. Each one doubles the paths to try.
+	int optional  = 0;
+	bool anchored = false;
+};
+
+// Index just past the [set] that opens at p[i]. Mirrors classEnd() in
+// lstrlib.c: the first character after [ or [^ belongs to the set even
+// when it is ], and % escapes the next character.
+size_t SkipSet(const std::string_view p, size_t i)
 {
-	int bits = 0;
-	while (n > 0) {
-		++bits;
-		n >>= 1;
+	++i;
+	if (i < p.size() && p[i] == '^') {
+		++i;
 	}
-	return bits;
+	do {
+		if (i >= p.size()) {
+			return p.size();
+		}
+		if (p[i] == '%') {
+			++i;
+		}
+		++i;
+	} while (i < p.size() && p[i] != ']');
+
+	return i < p.size() ? i + 1 : p.size();
 }
 
-// Counts the unbounded quantifiers (* + -) that act as pattern
-// operators. Escaped quantifiers (%* etc.) and any * + - inside a
-// [set] are literals and are skipped. These are the only constructs
-// that drive n^q backtracking; ? is bounded and ignored.
-static int CountUnboundedQuantifiers(const char* p, size_t len)
+// Walks the pattern item by item the way match() in lstrlib.c does and
+// counts the quantifiers that can make it backtrack. A quantifier on the
+// last item never does: once the item has matched, the empty rest of
+// the pattern succeeds at the first attempt. A pattern the matcher will
+// reject as malformed can return anything, it never reaches the matcher.
+PatternShape AnalysePattern(const std::string_view p, const bool anchor_applies)
 {
-	int count   = 0;
-	bool in_set = false;
+	PatternShape shape = {};
+	size_t i           = 0;
 
-	for (size_t i = 0; i < len; ++i) {
+	if (anchor_applies && p.starts_with('^')) {
+		shape.anchored = true;
+		i              = 1;
+	}
+
+	int trailing_unbounded = 0;
+	int trailing_optional  = 0;
+
+	while (i < p.size()) {
 		const char c = p[i];
 
-		if (c == '%') {
+		if (c == '(' || c == ')') {
 			++i;
 			continue;
 		}
 
-		if (in_set) {
-			if (c == ']') {
-				in_set = false;
+		shape.unbounded += std::exchange(trailing_unbounded, 0);
+		shape.optional += std::exchange(trailing_optional, 0);
+
+		if (c == '%') {
+			if (i + 1 >= p.size()) {
+				break;
 			}
-			continue;
+			const char escaped = p[i + 1];
+			if (escaped == 'b') {
+				++shape.unbounded;
+				i += 4;
+				continue;
+			}
+			if (escaped == 'f') {
+				i += 2;
+				if (i < p.size() && p[i] == '[') {
+					i = SkipSet(p, i);
+				}
+				continue;
+			}
+			i += 2;
+			if (escaped >= '0' && escaped <= '9') {
+				continue;
+			}
+		} else if (c == '[') {
+			i = SkipSet(p, i);
+		} else {
+			++i;
 		}
 
-		if (c == '[') {
-			in_set = true;
-			if (i + 1 < len && p[i + 1] == '^') {
-				++i;
-			}
-			if (i + 1 < len && p[i + 1] == ']') {
-				++i;
-			}
-			continue;
+		if (i >= p.size()) {
+			break;
 		}
-
-		if (c == '*' || c == '+' || c == '-') {
-			++count;
+		const char quantifier = p[i];
+		if (quantifier == '*' || quantifier == '+' || quantifier == '-') {
+			++trailing_unbounded;
+			++i;
+		} else if (quantifier == '?') {
+			++trailing_optional;
+			++i;
 		}
 	}
-	return count;
+
+	return shape;
+}
+
+// log2 of the number of placements the matcher may have to try. The
+// start position and the end of every repeated item form a
+// non-decreasing sequence of offsets into the subject; there are
+// C(n + k, k) of those for k positions over n bytes. An unanchored
+// search tries every start, which is one more position. gsub and gmatch
+// rescan from each match end, so they count as unanchored too.
+double PatternCostBits(const PatternShape& shape, const size_t subject_len)
+{
+	const int positions = shape.unbounded + (shape.anchored ? 0 : 1);
+	const auto n        = static_cast<double>(subject_len);
+
+	double bits = shape.optional;
+	for (int i = 1; i <= positions; ++i) {
+		bits += std::log2((n + i) / i);
+	}
+	return bits;
 }
 
 // Validates argument 1 (subject) and argument 2 (pattern) for all
 // four pattern functions before the matcher runs.
-static void CheckPatternComplexity(lua_State* L)
+void CheckPatternComplexity(lua_State* L, const PatternFunction function)
 {
 	size_t subject_len = 0;
 	luaL_checklstring(L, 1, &subject_len);
@@ -106,41 +184,80 @@ static void CheckPatternComplexity(lua_State* L)
 		           static_cast<int>(MaxPatternLen));
 	}
 
-	const int quantifiers = CountUnboundedQuantifiers(pattern_p, pattern_len);
-	const long long cost_bits = static_cast<long long>(quantifiers) *
-	                            BitLength(subject_len);
-	if (cost_bits > MaxPatternCostBits) {
+	// string.find(s, p, init, true) is a plain substring search.
+	const bool plain = function == PatternFunction::Find && lua_toboolean(L, 4);
+
+	PatternShape shape = {};
+	if (!plain) {
+		shape = AnalysePattern(std::string_view(pattern_p, pattern_len),
+		                       function != PatternFunction::Gmatch);
+	}
+
+	if (PatternCostBits(shape, subject_len) > MaxPatternCostBits) {
 		luaL_error(L,
 		           "pattern too complex for subject length "
 		           "(%d quantifiers over %d bytes)",
-		           quantifiers,
+		           shape.unbounded + shape.optional,
 		           static_cast<int>(subject_len));
 	}
-}
-
-// Wraps a string library function with the complexity check. Stores
-// the original as an upvalue, checks, then tail-calls the original.
-static int GuardedPatternFunc(lua_State* L)
-{
-	CheckPatternComplexity(L);
-	lua_pushvalue(L, lua_upvalueindex(1));
-	lua_insert(L, 1);
-	lua_call(L, lua_gettop(L) - 1, LUA_MULTRET);
-	return lua_gettop(L);
 }
 
 } // namespace
 
 namespace Lua {
 
-static std::string SafeErrorString(lua_State* L, int idx)
+std::string TruncateMessage(const std::string_view text, const size_t max_bytes)
 {
-	const char* s = lua_tostring(L, idx);
-	if (s) {
-		return s;
+	if (text.size() <= max_bytes) {
+		return std::string(text);
 	}
-	const int t = lua_type(L, idx);
-	return std::string("(non-string error: ") + lua_typename(L, t) + ")";
+	return std::string(text.substr(0, max_bytes)) + "... (truncated)";
+}
+
+std::string ErrorString(lua_State* L, const int idx)
+{
+	switch (lua_type(L, idx)) {
+	case LUA_TSTRING: {
+		size_t len       = 0;
+		const char* text = lua_tolstring(L, idx, &len);
+		return TruncateMessage(std::string_view(text, len));
+	}
+	case LUA_TNUMBER: {
+		// Not lua_tostring: it converts the stack slot to a string,
+		// and that allocation can raise.
+		if (lua_isinteger(L, idx)) {
+			return std::to_string(lua_tointeger(L, idx));
+		}
+		char buf[40] = {};
+		std::snprintf(buf, sizeof(buf), LUA_NUMBER_FMT, lua_tonumber(L, idx));
+		return buf;
+	}
+	default:
+		return std::string("(non-string error: ") +
+		       lua_typename(L, lua_type(L, idx)) + ")";
+	}
+}
+
+ScriptResult CallProtected(lua_State* L, const ProtectedFn fn, void* arg)
+{
+	if (!L) {
+		return {false, "Lua state not initialized"};
+	}
+
+	// lua_checkstack reports failure instead of raising, and pushing a
+	// C function without upvalues or a light userdata allocates nothing.
+	if (!lua_checkstack(L, 3)) {
+		return {false, "Lua stack exhausted"};
+	}
+
+	lua_pushcfunction(L, fn);
+	lua_pushlightuserdata(L, arg);
+	if (lua_pcall(L, 1, 0, 0) != LUA_OK) {
+		ScriptResult result = {false, ErrorString(L, -1)};
+		lua_pop(L, 1);
+		return result;
+	}
+	return {true, {}};
 }
 
 // The engine pointer lives in the state's extra space. Lua copies it
@@ -165,14 +282,14 @@ static int RaiseLimitError(lua_State* L, const char* reason)
 	return lua_error(L);
 }
 
-static void CheckLimitsOrRaise(lua_State* L)
+static void CheckLimitsOrRaise(lua_State* L, const int instruction_count = HookInterval)
 {
 	auto* engine = EngineFromState(L);
 	if (!engine) {
 		return;
 	}
 
-	const auto* reason = engine->CheckLimits(HookInterval);
+	const auto* reason = engine->CheckLimits(instruction_count);
 	if (reason) {
 		RaiseLimitError(L, reason);
 	}
@@ -181,6 +298,24 @@ static void CheckLimitsOrRaise(lua_State* L)
 static void InstructionHook(lua_State* L, [[maybe_unused]] lua_Debug* ar)
 {
 	CheckLimitsOrRaise(L);
+}
+
+// Wraps a string library function (upvalue 1) with the complexity check,
+// then tail-calls it. Upvalue 2 says which function it is.
+static int GuardedPatternFunc(lua_State* L)
+{
+	// A loop of matcher calls runs few VM instructions per call, so the
+	// count hook would see the wall clock only once every few hundred
+	// calls. Look at it on every call instead.
+	CheckLimitsOrRaise(L, 1);
+
+	CheckPatternComplexity(L,
+	                       static_cast<PatternFunction>(
+	                               lua_tointeger(L, lua_upvalueindex(2))));
+	lua_pushvalue(L, lua_upvalueindex(1));
+	lua_insert(L, 1);
+	lua_call(L, lua_gettop(L) - 1, LUA_MULTRET);
+	return lua_gettop(L);
 }
 
 // Lua calls an xpcall message handler before it unwinds, so for an error
@@ -264,70 +399,66 @@ static int GuardedCoroutineFactory(lua_State* L)
 	return 1;
 }
 
-LuaEngine::LuaEngine(const size_t memory_cap)
+// Last resort. Every host-side call that can raise is meant to run
+// under CallProtected; if one does not, Lua calls this and then abort().
+static int Panic(lua_State* L)
 {
-	alloc_state.cap = memory_cap;
-	CreateState();
-	SetInstructionLimit(DefaultInstructionLimit);
+	const char* msg = lua_type(L, -1) == LUA_TSTRING
+	                        ? lua_tostring(L, -1)
+	                        : "(error object is not a string)";
+	LOG_ERR("LUA: Unprotected error in the Lua host code, aborting: %s", msg);
+	return 0;
 }
 
-LuaEngine::~LuaEngine()
+// Opens the safe subset of the standard libraries and installs the
+// guards. Runs under CallProtected: with a small memory cap the library
+// tables alone can exhaust it.
+static int OpenLibraries(lua_State* L)
 {
-	DestroyState();
-}
-
-void LuaEngine::CreateState()
-{
-#if LUA_VERSION_NUM >= 505
-	state = lua_newstate(LuaAllocator, &alloc_state, 0);
-#else
-	state = lua_newstate(LuaAllocator, &alloc_state);
-#endif
-	if (!state) {
-		return;
-	}
-
-	*static_cast<LuaEngine**>(lua_getextraspace(state)) = this;
-
-	// Open only the safe subset of standard libraries.
 	// os, io, debug, package are deliberately excluded.
-	luaL_requiref(state, "_G", luaopen_base, 1);
-	lua_getfield(state, -1, "xpcall");
-	lua_pushcclosure(state, GuardedXpcall, 1);
-	lua_setfield(state, -2, "xpcall");
-	lua_pop(state, 1);
-	luaL_requiref(state, LUA_TABLIBNAME, luaopen_table, 1);
-	lua_pop(state, 1);
-	luaL_requiref(state, LUA_STRLIBNAME, luaopen_string, 1);
+	luaL_requiref(L, "_G", luaopen_base, 1);
+	lua_getfield(L, -1, "xpcall");
+	lua_pushcclosure(L, GuardedXpcall, 1);
+	lua_setfield(L, -2, "xpcall");
+	lua_pop(L, 1);
+	luaL_requiref(L, LUA_TABLIBNAME, luaopen_table, 1);
+	lua_pop(L, 1);
+	luaL_requiref(L, LUA_STRLIBNAME, luaopen_string, 1);
 
 	// Pattern matcher runs in C, invisible to both instruction
 	// hook and wall-clock watchdog - bound cost before entry.
-	const char* pattern_funcs[] = {"find", "match", "gmatch", "gsub", nullptr};
-	for (const char** fn = pattern_funcs; *fn; ++fn) {
-		lua_getfield(state, -1, *fn);
-		lua_pushcclosure(state, GuardedPatternFunc, 1);
-		lua_setfield(state, -2, *fn);
+	const std::pair<const char*, PatternFunction> pattern_funcs[] = {
+	        {  "find",   PatternFunction::Find},
+	        { "match",  PatternFunction::Match},
+	        {"gmatch", PatternFunction::Gmatch},
+	        {  "gsub",   PatternFunction::Gsub},
+	};
+	for (const auto& [name, function] : pattern_funcs) {
+		lua_getfield(L, -1, name);
+		lua_pushinteger(L, static_cast<lua_Integer>(function));
+		lua_pushcclosure(L, GuardedPatternFunc, 2);
+		lua_setfield(L, -2, name);
 	}
 
 	// string.dump serializes a function to bytecode. load is
 	// blocked but string.dump still leaks internals and creates
 	// an exfil channel. Remove it.
-	lua_pushnil(state);
-	lua_setfield(state, -2, "dump");
+	lua_pushnil(L);
+	lua_setfield(L, -2, "dump");
 
-	lua_pop(state, 1);
-	luaL_requiref(state, LUA_MATHLIBNAME, luaopen_math, 1);
-	lua_pop(state, 1);
-	luaL_requiref(state, LUA_COLIBNAME, luaopen_coroutine, 1);
+	lua_pop(L, 1);
+	luaL_requiref(L, LUA_MATHLIBNAME, luaopen_math, 1);
+	lua_pop(L, 1);
+	luaL_requiref(L, LUA_COLIBNAME, luaopen_coroutine, 1);
 	const char* thread_funcs[] = {"create", "wrap", nullptr};
 	for (const char** fn = thread_funcs; *fn; ++fn) {
-		lua_getfield(state, -1, *fn);
-		lua_pushcclosure(state, GuardedCoroutineFactory, 1);
-		lua_setfield(state, -2, *fn);
+		lua_getfield(L, -1, *fn);
+		lua_pushcclosure(L, GuardedCoroutineFactory, 1);
+		lua_setfield(L, -2, *fn);
 	}
-	lua_pop(state, 1);
-	luaL_requiref(state, LUA_UTF8LIBNAME, luaopen_utf8, 1);
-	lua_pop(state, 1);
+	lua_pop(L, 1);
+	luaL_requiref(L, LUA_UTF8LIBNAME, luaopen_utf8, 1);
+	lua_pop(L, 1);
 
 	// getmetatable('') reaches the string metatable -> _G escape.
 	// setmetatable must stay blocked for the limits as well: Lua runs
@@ -346,9 +477,61 @@ void LuaEngine::CreateState()
 	                         "rawequal",
 	                         nullptr};
 	for (const char** fn = blocked; *fn; ++fn) {
-		lua_pushnil(state);
-		lua_setglobal(state, *fn);
+		lua_pushnil(L);
+		lua_setglobal(L, *fn);
 	}
+	return 0;
+}
+
+LuaEngine::LuaEngine(const size_t memory_cap) : memory_cap(memory_cap)
+{
+	AdoptState(NewState());
+	SetInstructionLimit(DefaultInstructionLimit);
+}
+
+LuaEngine::~LuaEngine()
+{
+	DestroyState();
+}
+
+// A state that could not be set up completely is closed again, so the
+// handle either holds a usable state or none.
+LuaEngine::StateHandle LuaEngine::NewState()
+{
+	StateHandle fresh = {};
+	fresh.alloc       = std::make_unique<AllocState>();
+	fresh.alloc->cap  = memory_cap;
+
+#if LUA_VERSION_NUM >= 505
+	fresh.state = lua_newstate(LuaAllocator, fresh.alloc.get(), 0);
+#else
+	fresh.state = lua_newstate(LuaAllocator, fresh.alloc.get());
+#endif
+	if (!fresh.state) {
+		return fresh;
+	}
+
+	lua_atpanic(fresh.state, Panic);
+	*static_cast<LuaEngine**>(lua_getextraspace(fresh.state)) = this;
+
+	const auto opened = CallProtected(fresh.state, OpenLibraries, nullptr);
+	if (!opened.ok) {
+		LOG_WARNING("LUA: Could not set up the Lua state: %s",
+		            opened.error.c_str());
+		lua_close(fresh.state);
+		fresh.state = nullptr;
+	}
+	return fresh;
+}
+
+void LuaEngine::AdoptState(StateHandle fresh)
+{
+	DestroyState();
+
+	alloc_state = std::move(fresh.alloc);
+	state       = fresh.state;
+	state_used  = false;
+	++state_generation;
 }
 
 void LuaEngine::DestroyState()
@@ -401,14 +584,15 @@ void* LuaEngine::LuaAllocator(void* ud, void* ptr, size_t osize, size_t nsize)
 
 void LuaEngine::Reset()
 {
+	// The old state goes first so the two never exist side by side.
 	DestroyState();
+	AdoptState(NewState());
 
-	alloc_state.current   = 0;
-	alloc_state.peak      = 0;
 	instructions_executed = 0;
 	has_loaded_script     = false;
+	loaded_source.clear();
+	loaded_name.clear();
 
-	CreateState();
 	RearmLimits();
 }
 
@@ -445,21 +629,23 @@ void LuaEngine::MarkResumeStart()
 	exec_start = Clock::now();
 }
 
-void LuaEngine::SeedRandom(const int64_t seed)
+static int SeedMathRandom(lua_State* L)
 {
-	if (!state) {
-		return;
-	}
+	const auto* seed = static_cast<const int64_t*>(lua_touserdata(L, 1));
 
-	lua_getglobal(state, "math");
-	if (!lua_istable(state, -1)) {
-		lua_pop(state, 1);
-		return;
+	lua_getglobal(L, "math");
+	if (!lua_istable(L, -1)) {
+		return 0;
 	}
-	lua_getfield(state, -1, "randomseed");
-	lua_pushinteger(state, static_cast<lua_Integer>(seed));
-	lua_pcall(state, 1, 0, 0);
-	lua_pop(state, 1);
+	lua_getfield(L, -1, "randomseed");
+	lua_pushinteger(L, static_cast<lua_Integer>(*seed));
+	lua_call(L, 1, 0);
+	return 0;
+}
+
+ScriptResult LuaEngine::SeedRandom(int64_t seed)
+{
+	return CallProtected(state, SeedMathRandom, &seed);
 }
 
 const char* LuaEngine::CheckLimits(const int count)
@@ -498,6 +684,42 @@ void LuaEngine::SetInstructionLimit(const int64_t max_instructions)
 	RearmLimits();
 }
 
+namespace {
+
+struct CompileRequest {
+	const std::string* source = nullptr;
+	const std::string* name   = nullptr;
+};
+
+// Compiles the chunk and stores it in the registry for coroutine use.
+// The parser protects itself, but storing the result can allocate.
+int CompileChunk(lua_State* L)
+{
+	const auto* request = static_cast<const CompileRequest*>(
+	        lua_touserdata(L, 1));
+
+	// "t" flag: reject bytecode, accept only text source.
+	const auto status = luaL_loadbufferx(L,
+	                                     request->source->data(),
+	                                     request->source->size(),
+	                                     request->name->c_str(),
+	                                     "t");
+	if (status != LUA_OK) {
+		return lua_error(L);
+	}
+
+	lua_setfield(L, LUA_REGISTRYINDEX, LoadedChunkKey);
+	return 0;
+}
+
+ScriptResult Compile(lua_State* L, const std::string& source, const std::string& name)
+{
+	CompileRequest request = {&source, &name};
+	return CallProtected(L, CompileChunk, &request);
+}
+
+} // namespace
+
 ScriptResult LuaEngine::LoadScript(const std::string& source, const std::string& name)
 {
 	if (!state) {
@@ -508,19 +730,63 @@ ScriptResult LuaEngine::LoadScript(const std::string& source, const std::string&
 	exec_start            = Clock::now();
 	RearmLimits();
 
-	// "t" flag: reject bytecode, accept only text source.
-	const auto status = luaL_loadbufferx(
-	        state, source.data(), source.size(), name.c_str(), "t");
-	if (status != LUA_OK) {
-		ScriptResult result = {false, SafeErrorString(state, -1)};
-		lua_pop(state, 1);
+	auto result = Compile(state, source, name);
+	if (!result.ok) {
 		return result;
 	}
 
-	// Store the compiled chunk in the registry for coroutine use.
-	lua_setfield(state, LUA_REGISTRYINDEX, "LoadedChunk");
+	loaded_source     = source;
+	loaded_name       = name;
 	has_loaded_script = true;
-	return {true, {}};
+	return result;
+}
+
+ScriptResult LuaEngine::ReplaceScript(const std::string& source,
+                                      const std::string& name)
+{
+	auto fresh = NewState();
+	if (!fresh.state) {
+		return {false, "could not create a Lua state"};
+	}
+
+	auto result = Compile(fresh.state, source, name);
+	if (!result.ok) {
+		lua_close(fresh.state);
+		return result;
+	}
+
+	// ReloadScript passes the stored strings themselves; the copies
+	// are taken before anything is cleared.
+	auto source_copy = source;
+	auto name_copy   = name;
+
+	AdoptState(std::move(fresh));
+	loaded_source     = std::move(source_copy);
+	loaded_name       = std::move(name_copy);
+	has_loaded_script = true;
+
+	instructions_executed = 0;
+	exec_start            = Clock::now();
+	RearmLimits();
+	return result;
+}
+
+ScriptResult LuaEngine::ReloadScript()
+{
+	if (!has_loaded_script) {
+		return {false, "no script loaded"};
+	}
+	return ReplaceScript(loaded_source, loaded_name);
+}
+
+static int RunLoadedChunk(lua_State* L)
+{
+	lua_getfield(L, LUA_REGISTRYINDEX, LoadedChunkKey);
+	if (lua_isnil(L, -1)) {
+		return luaL_error(L, "no script loaded");
+	}
+	lua_call(L, 0, 0);
+	return 0;
 }
 
 ScriptResult LuaEngine::RunScript(const std::string& source, const std::string& name)
@@ -530,33 +796,18 @@ ScriptResult LuaEngine::RunScript(const std::string& source, const std::string& 
 		return load_result;
 	}
 
-	lua_getfield(state, LUA_REGISTRYINDEX, "LoadedChunk");
-	if (lua_isnil(state, -1)) {
-		lua_pop(state, 1);
-		return {false, "no script loaded"};
-	}
-
 	exec_start            = Clock::now();
 	instructions_executed = 0;
+	state_used            = true;
 
-	const auto exec_status = lua_pcall(state, 0, 0, 0);
+	auto result = CallProtected(state, RunLoadedChunk, nullptr);
 
 	// The error object can be replaced on the way out (a __close handler
 	// failing in turn, out of memory), so report the limit itself.
 	if (limit_error) {
-		if (exec_status != LUA_OK) {
-			lua_pop(state, 1);
-		}
 		return {false, limit_error};
 	}
-
-	if (exec_status != LUA_OK) {
-		ScriptResult result = {false, SafeErrorString(state, -1)};
-		lua_pop(state, 1);
-		return result;
-	}
-
-	return {true, {}};
+	return result;
 }
 
 } // namespace Lua

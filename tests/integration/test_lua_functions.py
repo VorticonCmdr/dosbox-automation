@@ -248,3 +248,88 @@ def test_is_text_mode_at_dos_prompt(dosbox):
         'dosbox.output["text_mode"] = dosbox.is_text_mode() and "yes" or "no"'
     ))
     assert out["text_mode"] == "yes"
+
+
+# Helper: run a call that must raise and return the error text.
+def error_of(dosbox, call):
+    out = run_script(dosbox, (
+        f"local ok, err = pcall(function() {call} end)\n"
+        "dosbox.output.ok = ok\n"
+        "dosbox.output.err = tostring(err)\n"
+    ))
+    assert out["ok"] is False, f"{call} did not raise"
+    return out["err"]
+
+
+def test_type_returns_skipped_character_count(dosbox):
+    # 0x01 and the NUL have no key on the US layout. The text used to
+    # end at the NUL without a word.
+    out = run_script(dosbox, (
+        "dosbox.output.skipped = dosbox.type('rem a\\1b\\0c\\n')\n"
+        "dosbox.output.none = dosbox.type('rem ok\\n')\n"
+    ))
+    assert out["skipped"] == 2
+    assert out["none"] == 0
+
+
+def test_type_rejects_text_over_the_rest_limit(dosbox):
+    err = error_of(dosbox, "dosbox.type(string.rep('a', 4097))")
+    assert "too long" in err
+
+
+def test_waiting_inside_a_script_coroutine_is_an_error(dosbox):
+    # Only the inner coroutine would yield; the host never sees the wait.
+    for call in ("dosbox.wait_frames(5)",
+                 "dosbox.wait_for_text('NEVERAPPEARS', 5)",
+                 "dosbox.type('x')"):
+        err = error_of(dosbox, f"coroutine.wrap(function() {call} end)()")
+        assert "inside a coroutine" in err, call
+
+
+def test_refused_wait_does_not_cut_the_next_wait_short(dosbox):
+    out = run_script(dosbox, (
+        "pcall(coroutine.wrap(function()\n"
+        "  dosbox.wait_for_text('NEVERAPPEARS', 1)\n"
+        "end))\n"
+        "local before = dosbox.frame()\n"
+        "dosbox.wait_frames(20)\n"
+        "dosbox.output.delta = dosbox.frame() - before\n"
+    ))
+    assert out["delta"] >= 20
+
+
+def test_mem_functions_reject_out_of_range_address_parts(dosbox):
+    # 0x10040:0 used to wrap to 0040:0.
+    for call in ("dosbox.mem_read_byte(0x10040, 0)",
+                 "dosbox.mem_read_word(0, 0x10000)",
+                 "dosbox.mem_read(-1, 0, 1)"):
+        assert "out of range" in error_of(dosbox, call), call
+
+
+def test_mouse_move_rejects_nan_and_huge_deltas(dosbox):
+    for call in ("dosbox.mouse_move(0/0, 0)",
+                 "dosbox.mouse_move(math.huge, 0)",
+                 "dosbox.mouse_move(0, 1e30)"):
+        assert "mouse_move" in error_of(dosbox, call), call
+
+
+def test_screen_text_has_one_line_per_bios_row(dosbox):
+    out = run_script(dosbox, (
+        "local cols = dosbox.mem_read_word(0x40, 0x4a)\n"
+        "local rows = dosbox.mem_read_byte(0x40, 0x84) + 1\n"
+        "local text = dosbox.screen_text()\n"
+        "local _, lines = text:gsub('\\n', '')\n"
+        "dosbox.output.rows = rows\n"
+        "dosbox.output.lines = lines\n"
+        "dosbox.output.expected = (cols + 1) * rows\n"
+        "dosbox.output.len = #text\n"
+    ))
+    assert out["lines"] == out["rows"]
+    assert out["len"] == out["expected"]
+    assert out["len"] <= 133 * 60
+
+
+def test_quadratic_pattern_is_rejected_before_it_runs(dosbox):
+    err = error_of(dosbox, "string.find(string.rep('a', 65536), '.-b')")
+    assert "too complex" in err
+

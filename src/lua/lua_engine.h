@@ -8,7 +8,9 @@
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
+#include <string_view>
 
 struct lua_State;
 
@@ -18,6 +20,25 @@ struct ScriptResult {
 	bool ok           = false;
 	std::string error = {};
 };
+
+// Error messages are script-controlled and end up in status responses and
+// log lines, so they are cut to this size wherever they are stored.
+inline constexpr size_t MaxErrorMessageBytes = 4096;
+
+// Returns text cut to max_bytes with a marker appended when it was longer.
+std::string TruncateMessage(std::string_view text,
+                            size_t max_bytes = MaxErrorMessageBytes);
+
+// The error object at idx as a capped string. Never allocates in the Lua
+// state, so it is safe to call outside a protected call.
+std::string ErrorString(lua_State* L, int idx);
+
+// Runs fn under lua_pcall with arg as its only argument (a light
+// userdata) and no results. Every host-side sequence that can allocate
+// in the Lua state goes through this: outside a protected call an
+// out-of-memory error ends in the panic handler and abort().
+using ProtectedFn = int (*)(lua_State* L);
+ScriptResult CallProtected(lua_State* L, ProtectedFn fn, void* arg);
 
 class LuaEngine {
 public:
@@ -31,15 +52,26 @@ public:
 	LuaEngine(const LuaEngine&)            = delete;
 	LuaEngine& operator=(const LuaEngine&) = delete;
 
+	// Compiles source into the current state. Whatever earlier scripts
+	// left in the state stays visible to the new one.
 	ScriptResult LoadScript(const std::string& source, const std::string& name);
+
+	// Compiles source into a new state and switches to it only when that
+	// worked. On failure the current state and its loaded script are
+	// untouched.
+	ScriptResult ReplaceScript(const std::string& source, const std::string& name);
+
+	// ReplaceScript with the source of the loaded script: the same script
+	// again, in a state no earlier run has touched.
+	ScriptResult ReloadScript();
 
 	size_t MemoryUsage() const
 	{
-		return alloc_state.current;
+		return alloc_state->current;
 	}
 	size_t MemoryCap() const
 	{
-		return alloc_state.cap;
+		return memory_cap;
 	}
 
 	void Reset();
@@ -47,7 +79,26 @@ public:
 	void MarkResumeStart();
 	void SetInstructionLimit(int64_t max_instructions);
 	void SetWallClockLimit(int64_t max_ms);
-	void SeedRandom(int64_t seed);
+	ScriptResult SeedRandom(int64_t seed);
+
+	// True once a script has run in the current state. Its globals and
+	// the library tables it could modify are then no longer what a newly
+	// loaded script would see.
+	bool StateIsUsed() const
+	{
+		return state_used;
+	}
+	void MarkStateUsed()
+	{
+		state_used = true;
+	}
+
+	// Changes whenever the lua_State is replaced. Registry references
+	// and thread pointers taken under an older value are dead.
+	uint64_t StateGeneration() const
+	{
+		return state_generation;
+	}
 
 	int64_t InstructionLimit() const
 	{
@@ -90,12 +141,24 @@ private:
 		size_t cap     = DefaultMemoryCapBytes;
 	};
 
+	// A lua_State with the allocator bookkeeping it points into. The
+	// two are created and replaced together.
+	struct StateHandle {
+		std::unique_ptr<AllocState> alloc = {};
+		lua_State* state                  = nullptr;
+	};
+
 	static void* LuaAllocator(void* ud, void* ptr, size_t osize, size_t nsize);
 
 	using Clock = std::chrono::steady_clock;
 
-	AllocState alloc_state        = {};
+	size_t memory_cap = DefaultMemoryCapBytes;
+	std::unique_ptr<AllocState> alloc_state = std::make_unique<AllocState>();
 	lua_State* state              = nullptr;
+	uint64_t state_generation     = 0;
+	bool state_used               = false;
+	std::string loaded_source     = {};
+	std::string loaded_name       = {};
 	int64_t instruction_limit     = 0;
 	int64_t instructions_executed = 0;
 	int64_t wall_clock_limit_ms   = DefaultWallClockLimitMs;
@@ -103,7 +166,8 @@ private:
 	bool has_loaded_script        = false;
 	const char* limit_error       = nullptr;
 
-	void CreateState();
+	StateHandle NewState();
+	void AdoptState(StateHandle fresh);
 	void DestroyState();
 	void RearmLimits();
 };

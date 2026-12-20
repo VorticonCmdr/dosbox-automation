@@ -48,6 +48,11 @@ public:
 		return params;
 	}
 
+	// Opens a new debug log when the loaded script asked for one,
+	// otherwise closes the current one. Failing to open is logged and
+	// not an error: the script runs without a log.
+	void OpenDebugLog();
+
 	void DispatchFrame(uint64_t frame_number);
 
 	// Off-frame counterpart to DispatchFrame: times out a yielded wait/type
@@ -72,13 +77,19 @@ private:
 
 class ScriptRateLimiter {
 public:
+	// Takes the slot when it is free.
 	bool ShouldReject(int64_t& retry_after_ms);
+
+	// Gives back the slot the last accepted call took, for a load that
+	// never reached the emulation thread.
+	void Refund();
 
 private:
 	using Clock                            = std::chrono::steady_clock;
 	static constexpr int64_t MinIntervalMs = 2000;
 
-	Clock::time_point last_load = {};
+	Clock::time_point last_load     = {};
+	Clock::time_point previous_load = {};
 	std::mutex mtx;
 };
 

@@ -4,6 +4,9 @@
 
 #include "lua/text_input.h"
 
+#include <string>
+#include <string_view>
+
 #include <gtest/gtest.h>
 
 using Lua::CharToKey;
@@ -79,6 +82,34 @@ TEST(TextInput, AllLowercaseLettersMapCorrectly)
 		        << "letter '" << static_cast<char>('a' + i) << "' mapped wrong";
 		EXPECT_FALSE(stroke.shift);
 	}
+}
+
+TEST(TextInput, TranslateTextCountsSkippedCharacters)
+{
+	const auto translation = Lua::TranslateText(
+	        std::string_view("a\x01"
+		                 "b\0c\xC3\xA4",
+		                 7));
+	ASSERT_EQ(translation.strokes.size(), 3u);
+	EXPECT_EQ(translation.strokes[0].key, KBD_a);
+	EXPECT_EQ(translation.strokes[1].key, KBD_b);
+	EXPECT_EQ(translation.strokes[2].key, KBD_c);
+	// 0x01, the NUL and both bytes of the UTF-8 sequence.
+	EXPECT_EQ(translation.skipped, 4);
+}
+
+TEST(TextInput, TranslateTextOfEmptyStringIsEmpty)
+{
+	const auto translation = Lua::TranslateText("");
+	EXPECT_TRUE(translation.strokes.empty());
+	EXPECT_EQ(translation.skipped, 0);
+}
+
+TEST(TextInput, TextToStrokesMatchesTranslateText)
+{
+	const std::string_view text = "Hello, World!\n\x02";
+	EXPECT_EQ(TextToStrokes(text).size(),
+	          Lua::TranslateText(text).strokes.size());
 }
 
 } // namespace

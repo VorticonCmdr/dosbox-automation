@@ -4,6 +4,7 @@
 
 #include "lua/lua_coroutine.h"
 #include "lua/lua_api.h"
+#include "lua/lua_debug_log.h"
 
 #include "gui/osd/osd.h"
 #include "hardware/input/keyboard.h"
@@ -20,17 +21,10 @@ extern "C" {
 
 namespace Lua {
 
-static std::string SafeErrorString(lua_State* L, int idx)
-{
-	const char* s = lua_tostring(L, idx);
-	if (s) {
-		return s;
-	}
-	const int t = lua_type(L, idx);
-	return std::string("(non-string error: ") + lua_typename(L, t) + ")";
-}
-
 static constexpr const char* CoroutineKey = "LuaCoroutine";
+
+// How much of a wait_for_text pattern goes into a host log line.
+static constexpr size_t MaxLoggedPatternBytes = 200;
 
 const char* ScriptStateName(const ScriptState s)
 {
@@ -54,12 +48,22 @@ LuaCoroutine::~LuaCoroutine()
 
 void LuaCoroutine::Cleanup()
 {
+	// The reference is only valid in the state it was taken in. After
+	// the engine has replaced its state the thread is gone with the old
+	// one, and the number may name something else in the new registry.
 	auto* L = engine.GetState();
-	if (L && coroutine_ref != 0) {
+	if (L && coroutine_ref != 0 && state_generation == engine.StateGeneration()) {
 		luaL_unref(L, LUA_REGISTRYINDEX, coroutine_ref);
-		coroutine_ref = 0;
 	}
-	coroutine               = nullptr;
+	coroutine_ref = 0;
+	coroutine     = nullptr;
+
+	// The "wait:" overlay has no expiry; without the wait it belongs to
+	// nothing would ever remove it.
+	if (waiting_for_text) {
+		OSD_ClearCommand();
+	}
+
 	wait_until_frame        = 0;
 	waiting_for_text        = false;
 	wait_text_wall_deadline = {};
@@ -68,10 +72,22 @@ void LuaCoroutine::Cleanup()
 	injecting_type = false;
 	pending_keys.clear();
 	type_wall_deadline = {};
+	type_skipped_count = 0;
 	error_msg.clear();
 }
 
-void LuaCoroutine::SetWaitForText(const std::string& pattern,
+const char* LuaCoroutine::YieldRefusal(lua_State* L) const
+{
+	if (L != coroutine) {
+		return "cannot be called from inside a coroutine";
+	}
+	if (!lua_isyieldable(L)) {
+		return "cannot be called from a callback run by a C function";
+	}
+	return nullptr;
+}
+
+void LuaCoroutine::SetWaitForText(const std::string_view pattern,
                                   const bool ignorecase, const uint64_t deadline)
 {
 	waiting_for_text     = true;
@@ -81,7 +97,7 @@ void LuaCoroutine::SetWaitForText(const std::string& pattern,
 	wait_text_wall_deadline = std::chrono::steady_clock::now() + wall_ceiling;
 
 	if (ignorecase) {
-		wait_text_pattern_lower = pattern;
+		wait_text_pattern_lower = wait_text_pattern;
 		std::transform(wait_text_pattern_lower.begin(),
 		               wait_text_pattern_lower.end(),
 		               wait_text_pattern_lower.begin(),
@@ -93,9 +109,11 @@ void LuaCoroutine::SetWaitForText(const std::string& pattern,
 	}
 }
 
-void LuaCoroutine::QueueTypeInput(std::vector<KeyStroke> strokes)
+void LuaCoroutine::QueueTypeInput(std::vector<KeyStroke> strokes,
+                                  const int skipped_count)
 {
-	injecting_type = true;
+	injecting_type     = true;
+	type_skipped_count = skipped_count;
 	pending_keys.assign(std::make_move_iterator(strokes.begin()),
 	                    std::make_move_iterator(strokes.end()));
 	type_wall_deadline = std::chrono::steady_clock::now() + wall_ceiling;
@@ -162,23 +180,35 @@ bool LuaCoroutine::CheckWaitForText()
 	return false;
 }
 
-void LuaCoroutine::RegisterApi()
+namespace {
+
+struct StartRequest {
+	LuaCoroutine* self   = nullptr;
+	DebugLog* debug_log  = nullptr;
+	lua_State* thread    = nullptr;
+	int thread_reference = 0;
+};
+
+} // namespace
+
+// Registers the API and creates the thread the script runs on. Runs under
+// CallProtected: every step allocates, and the previous script may have
+// left the state at its memory cap. The request is filled in last, so a
+// failure half way leaves nothing behind but garbage for the collector.
+int LuaCoroutine::StartThread(lua_State* L)
 {
-	auto* L = engine.GetState();
-	if (!L) {
-		return;
-	}
+	auto* request = static_cast<StartRequest*>(lua_touserdata(L, 1));
+
+	lua_pushlightuserdata(L, request->self);
+	lua_setfield(L, LUA_REGISTRYINDEX, CoroutineKey);
 
 	lua_getglobal(L, "dosbox");
-	if (lua_isnil(L, -1)) {
+	if (!lua_istable(L, -1)) {
 		lua_pop(L, 1);
 		lua_newtable(L);
+		lua_pushvalue(L, -1);
 		lua_setglobal(L, "dosbox");
-		lua_getglobal(L, "dosbox");
 	}
-
-	lua_pushlightuserdata(L, this);
-	lua_setfield(L, LUA_REGISTRYINDEX, CoroutineKey);
 
 	lua_pushcfunction(L, LuaWaitFrames);
 	lua_setfield(L, -2, "wait_frames");
@@ -188,35 +218,72 @@ void LuaCoroutine::RegisterApi()
 
 	lua_pop(L, 1);
 
-	RegisterDosboxApi(L, this, debug_log);
+	RegisterDosboxApi(L, request->self, request->debug_log);
+
+	lua_getfield(L, LUA_REGISTRYINDEX, "LoadedChunk");
+	if (!lua_isfunction(L, -1)) {
+		return luaL_error(L, "no script loaded");
+	}
+
+	auto* thread = lua_newthread(L);
+
+	// The chunk goes to the thread's stack, the thread into the registry.
+	lua_pushvalue(L, -2);
+	lua_xmove(L, thread, 1);
+	const auto reference = luaL_ref(L, LUA_REGISTRYINDEX);
+
+	request->thread           = thread;
+	request->thread_reference = reference;
+	return 0;
+}
+
+bool LuaCoroutine::FailStart(const std::string& reason)
+{
+	state     = ScriptState::Error;
+	error_msg = "could not start script: " + reason;
+	return false;
 }
 
 bool LuaCoroutine::Start(DebugLog* log)
 {
-	auto* L = engine.GetState();
-	if (!L || !engine.HasLoadedScript()) {
+	if (!engine.GetState() || !engine.HasLoadedScript()) {
 		return false;
 	}
 
 	debug_log = log;
 	Cleanup();
-	RegisterApi();
 
-	lua_getfield(L, LUA_REGISTRYINDEX, "LoadedChunk");
-	if (lua_isnil(L, -1)) {
-		lua_pop(L, 1);
-		return false;
+	// A second start without a load in between must not see what the
+	// first run left behind: its globals, or string and math tables it
+	// modified.
+	if (engine.StateIsUsed()) {
+		const auto reloaded = engine.ReloadScript();
+		if (!reloaded.ok) {
+			return FailStart(reloaded.error);
+		}
 	}
 
-	coroutine     = lua_newthread(L);
-	coroutine_ref = luaL_ref(L, LUA_REGISTRYINDEX);
+	StartRequest request = {this, debug_log};
+	const auto started = CallProtected(engine.GetState(), StartThread, &request);
+	if (!started.ok) {
+		return FailStart(started.error);
+	}
 
-	// Move the chunk from the main state to the coroutine stack.
-	lua_xmove(L, coroutine, 1);
+	coroutine        = request.thread;
+	coroutine_ref    = request.thread_reference;
+	state_generation = engine.StateGeneration();
+	engine.MarkStateUsed();
 
 	state         = ScriptState::Running;
 	current_frame = 0;
 	return true;
+}
+
+void LuaCoroutine::MarkLoaded()
+{
+	Cleanup();
+	state         = ScriptState::Loaded;
+	current_frame = 0;
 }
 
 ScriptState LuaCoroutine::ResumeWith(const int nargs)
@@ -250,7 +317,7 @@ ScriptState LuaCoroutine::ResumeWith(const int nargs)
 		lua_pop(coroutine, nresults);
 	} else {
 		state     = ScriptState::Error;
-		error_msg = SafeErrorString(coroutine, -1);
+		error_msg = ErrorString(coroutine, -1);
 		lua_pop(coroutine, 1);
 	}
 
@@ -309,7 +376,12 @@ ScriptState LuaCoroutine::FinishTypeInjection()
 {
 	injecting_type = false;
 	pending_keys.clear();
-	return ResumeWith(0);
+
+	// type() returns how many characters it could not type.
+	lua_pushinteger(coroutine,
+	                static_cast<lua_Integer>(
+	                        std::exchange(type_skipped_count, 0)));
+	return ResumeWith(1);
 }
 
 ScriptState LuaCoroutine::ReapStalledWaits()
@@ -333,7 +405,9 @@ ScriptState LuaCoroutine::ReapStalledWaits()
 		}
 		LOG_MSG("LUA: wait_for_text('%s') wall ceiling elapsed at frame "
 		        "%llu; resuming with timeout (off-frame reaper)",
-		        wait_text_pattern.c_str(),
+		        EscapeControlChars(std::string_view(wait_text_pattern)
+		                                   .substr(0, MaxLoggedPatternBytes))
+		                .c_str(),
 		        static_cast<unsigned long long>(current_frame));
 		waiting_for_text = false;
 		OSD_ClearCommand();
@@ -372,6 +446,9 @@ int LuaCoroutine::LuaWaitFrames(lua_State* L)
 
 	if (!self) {
 		return luaL_error(L, "wait_frames: no coroutine context");
+	}
+	if (const auto* refusal = self->YieldRefusal(L)) {
+		return luaL_error(L, "wait_frames: %s", refusal);
 	}
 
 	self->wait_until_frame = self->current_frame + static_cast<uint64_t>(n);

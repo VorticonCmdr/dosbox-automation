@@ -21,6 +21,16 @@ struct KeyStroke {
 // type() and REST /input/type call this. Unmappable chars return KBD_NONE.
 KeyStroke CharToKey(char c);
 
+struct TextTranslation {
+	std::vector<KeyStroke> strokes = {};
+	// Characters with no key on the US layout, NUL included.
+	int skipped = 0;
+};
+
+// Translate a whole string. Unmappable characters are left out of the
+// strokes and counted.
+TextTranslation TranslateText(std::string_view text);
+
 // Translate a whole string, dropping unmappable characters.
 std::vector<KeyStroke> TextToStrokes(std::string_view text);
 

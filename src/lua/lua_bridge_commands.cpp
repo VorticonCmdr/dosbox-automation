@@ -56,6 +56,25 @@ void ScriptManager::ReportStateTransition(const uint64_t frame_number,
 	}
 }
 
+void ScriptManager::OpenDebugLog()
+{
+	if (!params.debug) {
+		debug_log.Close();
+		return;
+	}
+
+	const auto log_dir = (get_config_dir() / "logs").string();
+	if (debug_log.Open(log_dir, params.name)) {
+		LOG_MSG("LUA: Debug log at %s", debug_log.FilePath().c_str());
+	} else {
+		// Not fatal - the script still runs without a debug log - but
+		// worth a loud log line since script/log will otherwise 404
+		// with no other explanation.
+		LOG_WARNING("LUA: Failed to open debug log in '%s'",
+		            log_dir.c_str());
+	}
+}
+
 void ScriptManager::DispatchFrame(const uint64_t frame_number)
 {
 	const auto prev_state = coroutine.State();
@@ -84,8 +103,15 @@ bool ScriptRateLimiter::ShouldReject(int64_t& retry_after_ms)
 		return true;
 	}
 
-	last_load = now;
+	previous_load = last_load;
+	last_load     = now;
 	return false;
+}
+
+void ScriptRateLimiter::Refund()
+{
+	std::lock_guard<std::mutex> lock(mtx);
+	last_load = previous_load;
 }
 
 // -- LuaLoadCommand --
@@ -105,31 +131,20 @@ void LuaLoadCommand::Execute()
 		return;
 	}
 
-	mgr.Engine().Reset();
-	mgr.Params() = params;
-
-	auto result = mgr.Engine().LoadScript(source, params.name);
+	// Compile first. A script that does not compile leaves the loaded
+	// one, its parameters and its log as they were.
+	auto result = mgr.Engine().ReplaceScript(source, params.name);
 	if (!result.ok) {
 		error = result.error;
 		return;
 	}
 
-	if (params.debug) {
-		const auto log_dir = (get_config_dir() / "logs").string();
-		if (mgr.Log().Open(log_dir, params.name)) {
-			LOG_MSG("LUA: Debug log at %s",
-			        mgr.Log().FilePath().c_str());
-		} else {
-			// Not fatal to the load - the script still runs without
-			// a debug log - but worth a loud log line since
-			// script/log will otherwise silently 404 with no other
-			// explanation.
-			LOG_WARNING("LUA: Failed to open debug log in '%s'",
-			            log_dir.c_str());
-		}
-	} else {
-		mgr.Log().Close();
-	}
+	// The previous run is history now: status must not report its
+	// error or terminal state under the new script's name, and a
+	// script_done wait issued before the start must not match it.
+	mgr.Coroutine().MarkLoaded();
+	mgr.Params() = params;
+	mgr.OpenDebugLog();
 
 	LOG_MSG("LUA: Script '%s' loaded", params.name.c_str());
 }
@@ -187,7 +202,14 @@ void LuaLoadCommand::Post(const httplib::Request& req, httplib::Response& res)
 	}
 
 	LuaLoadCommand cmd(req.body, params);
-	cmd.WaitForCompletion(5000);
+	try {
+		cmd.WaitForCompletion(5000);
+	} catch (...) {
+		// The emulation thread never ran the load (paused, stalled,
+		// queue full). The caller should be able to retry right away.
+		rate_limiter.Refund();
+		throw;
+	}
 
 	if (!cmd.error.empty()) {
 		res.status = 400;
@@ -220,15 +242,32 @@ void LuaStartCommand::Execute()
 		return;
 	}
 
+	if (!mgr.Coroutine().Start(&mgr.Log())) {
+		error = mgr.Coroutine().ErrorMessage().empty()
+		              ? "failed to create coroutine"
+		              : mgr.Coroutine().ErrorMessage();
+		return;
+	}
+
+	// After Start: a start without a load in between replaces the Lua
+	// state (LuaCoroutine::Start), and the seed belongs to the state
+	// the script is about to run in.
 	mgr.Engine().ResetTimers();
 
 	if (mgr.Params().seed.has_value()) {
-		mgr.Engine().SeedRandom(mgr.Params().seed.value());
+		const auto seeded = mgr.Engine().SeedRandom(
+		        mgr.Params().seed.value());
+		if (!seeded.ok) {
+			mgr.Coroutine().Stop();
+			error = "could not seed the random generator: " + seeded.error;
+			return;
+		}
 	}
 
-	if (!mgr.Coroutine().Start(&mgr.Log())) {
-		error = "failed to create coroutine";
-		return;
+	// The log of an earlier run was closed when that run ended or was
+	// stopped. A start without a load in between gets a log of its own.
+	if (mgr.Params().debug && !mgr.Log().IsOpen()) {
+		mgr.OpenDebugLog();
 	}
 
 	if (mgr.Log().IsOpen()) {
@@ -315,6 +354,13 @@ LuaOutputNode LuaTableToNode(lua_State* L, int idx, int depth, LuaOutputBudget& 
 	// of re-walking it: that's what keeps a handful of tables sharing
 	// subtables from expanding into an exponential number of nodes.
 	if (!budget.visited.insert(lua_topointer(L, idx)).second) {
+		return TruncatedNode(budget);
+	}
+
+	// Each level keeps a key and a value on the stack while it recurses.
+	// lua_checkstack reports failure instead of raising, which matters
+	// here: this walk runs outside any protected call.
+	if (!lua_checkstack(L, 3)) {
 		return TruncatedNode(budget);
 	}
 
@@ -444,6 +490,26 @@ nlohmann::json LuaOutputNodeToJson(const LuaOutputNode& node)
 	}
 }
 
+namespace {
+
+// Registry slot (keyed by this variable's address) that holds
+// dosbox.output between the protected lookup and the walk.
+const char OutputTableKey = 0;
+
+int FetchOutputTable(lua_State* L)
+{
+	lua_getglobal(L, "dosbox");
+	if (lua_istable(L, -1)) {
+		lua_getfield(L, -1, "output");
+	} else {
+		lua_pushnil(L);
+	}
+	lua_rawsetp(L, LUA_REGISTRYINDEX, &OutputTableKey);
+	return 0;
+}
+
+} // namespace
+
 void LuaStatusCommand::Execute()
 {
 	auto& mgr    = ScriptManager::Instance();
@@ -451,12 +517,9 @@ void LuaStatusCommand::Execute()
 	result.error = mgr.Coroutine().ErrorMessage();
 	result.frame = mgr.Coroutine().CurrentFrame();
 	result.name  = mgr.Params().name;
-	// mgr.Engine().HasLoadedScript() rules out the window right after a
-	// *failed* reload: LuaLoadCommand::Execute commits mgr.Params() (and
-	// resets the engine) before LoadScript is known to succeed, so on a
-	// compile error mgr.Params().debug can still be true while nothing
-	// is actually loaded - without this check, log_path would keep
-	// naming a completely unrelated earlier script's log.
+	// HasLoadedScript() covers an engine reset with nothing loaded
+	// afterwards: Params() can still say debug then, and log_path would
+	// name the log of a script that is gone.
 	if (mgr.Params().debug && mgr.Engine().HasLoadedScript()) {
 		result.log_path = mgr.Log().FilePath();
 	}
@@ -465,21 +528,25 @@ void LuaStatusCommand::Execute()
 	// plain owned structure happens here, on the emulation thread, while
 	// the Lua state is actually valid; the nlohmann::json conversion and
 	// dump happen later in Get(), on the web thread.
+	//
+	// Looking the table up interns key strings, which can allocate, so
+	// that part runs protected and parks the table in the registry. The
+	// walk itself only reads.
 	auto* L = mgr.Engine().GetState();
-	if (L) {
-		lua_getglobal(L, "dosbox");
-		if (lua_istable(L, -1)) {
-			lua_getfield(L, -1, "output");
-			if (lua_istable(L, -1)) {
-				LuaOutputBudget budget;
-				result.output = LuaTableToNode(
-				        L, lua_absindex(L, -1), 0, budget);
-				result.output_truncated = budget.truncated;
-			}
-			lua_pop(L, 1);
-		}
-		lua_pop(L, 1);
+	if (!L || !CallProtected(L, FetchOutputTable, nullptr).ok) {
+		return;
 	}
+
+	if (!lua_checkstack(L, 1)) {
+		return;
+	}
+	lua_rawgetp(L, LUA_REGISTRYINDEX, &OutputTableKey);
+	if (lua_istable(L, -1)) {
+		LuaOutputBudget budget;
+		result.output = LuaTableToNode(L, lua_absindex(L, -1), 0, budget);
+		result.output_truncated = budget.truncated;
+	}
+	lua_pop(L, 1);
 }
 
 void LuaStatusCommand::Get(const httplib::Request&, httplib::Response& res)
@@ -568,12 +635,11 @@ void LuaLogCommand::Execute()
 	auto& mgr = ScriptManager::Instance();
 	// Gated on the currently loaded script's own debug flag AND on a
 	// script actually being loaded right now, not merely on whether a
-	// log file exists on disk: once a non-debug script is loaded, or a
-	// reload fails to compile (LuaLoadCommand::Execute commits
-	// mgr.Params() and resets the engine before LoadScript is known to
-	// succeed), the previous run's log no longer describes what's
-	// currently loaded, even though DebugLog::Close() (deliberately)
-	// leaves FilePath() pointing at it.
+	// log file exists on disk: once a non-debug script is loaded, or
+	// the engine was reset with nothing loaded since, the previous
+	// run's log no longer describes what's currently loaded, even
+	// though DebugLog::Close() (deliberately) leaves FilePath()
+	// pointing at it.
 	debug_script_loaded = mgr.Params().debug && mgr.Engine().HasLoadedScript();
 	if (debug_script_loaded) {
 		log_path = mgr.Log().FilePath();
