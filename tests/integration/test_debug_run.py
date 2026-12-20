@@ -15,6 +15,8 @@ the stop the API reports is the state the machine is really in:
   current stop or the next one
 - breakpoints: armed when added to a running guest, capped, gone after
   delete-all and after a run-to that another stop cut short
+- an interrupt that is pending when the guest stops is serviced without
+  the stop changing (second program, which keeps interrupts off)
 
 Needs a binary built with the debugger (build-debugger/).
 """
@@ -60,26 +62,60 @@ def ip(stop):
     return stop["registers"]["eip"]
 
 
-@pytest.fixture
-def spinner(dosbox_e2e, tmp_path):
-    """A paused instance with the program stopped inside its first loop."""
+# Spins with interrupts off, so the timer interrupt stays pending for as long
+# as the flag is clear.
+# 0100  BE EF BE        mov si,0BEEFh
+# 0103  FA              cli
+# 0104  41              inc cx              ; loop
+# 0105  80 3E 80 01 00  cmp byte [0180h],0
+# 010A  74 F8           je 0104h
+# 010C  FB              sti
+# 010D  90              nop
+# 010E  90              nop
+# 010F  EB FE           jmp 010Fh
+# 0180  00              flag
+MASKED_PROGRAM = bytes.fromhex(
+    "BEEFBE" "FA" "41" "803E800100" "74F8" "FB" "90" "90" "EBFE"
+).ljust(0x81, b"\0")
+
+MASKED_LOOP, MASKED_JE = 0x104, 0x10A
+STI, AFTER_STI, SECOND_NOP, PARKED = 0x10C, 0x10D, 0x10E, 0x10F
+INTERRUPT_FLAG = 0x200
+BIOS_TICKS = 0x46C
+
+
+def start_program(dosbox_e2e, tmp_path, name, image, first, last):
+    """A paused instance with the program stopped between two offsets."""
     conf_dir = (tmp_path / "game").resolve()
     drive_dir = conf_dir / "c"
     drive_dir.mkdir(parents=True)
-    (drive_dir / "SPIN.COM").write_bytes(PROGRAM)
+    (drive_dir / name).write_bytes(image)
 
     inst = dosbox_e2e(
         conf_dir=conf_dir,
-        autoexec_lines=[f'mount c "{drive_dir}"', "c:", "SPIN.COM"],
+        autoexec_lines=[f'mount c "{drive_dir}"', "c:", name],
     )
     client = inst.client
     if not client.dosbox_info().json().get("features", {}).get("debug_call"):
         pytest.skip("binary built without the debugger")
 
-    stop = pause_inside(client, LOOP1, LOOP1_JE)
+    stop = pause_inside(client, first, last)
     if stop is None:
-        pytest.fail(f"SPIN.COM never showed up:\n{inst.capture_thread.get_output()[-2000:]}")
+        pytest.fail(f"{name} never showed up:\n{inst.capture_thread.get_output()[-2000:]}")
     return client, stop
+
+
+@pytest.fixture
+def spinner(dosbox_e2e, tmp_path):
+    """A paused instance with the program stopped inside its first loop."""
+    return start_program(dosbox_e2e, tmp_path, "SPIN.COM", PROGRAM, LOOP1, LOOP1_JE)
+
+
+@pytest.fixture
+def masked(dosbox_e2e, tmp_path):
+    """A paused instance spinning with interrupts off."""
+    return start_program(dosbox_e2e, tmp_path, "MASKED.COM", MASKED_PROGRAM,
+                         MASKED_LOOP, MASKED_JE)
 
 
 def pause(client):
@@ -458,3 +494,67 @@ def test_breakpoints_and_watches_are_capped(spinner):
     r = client._post("/api/v1/debug/watches", json={**watch, "name": "again"})
     assert r.status_code == 409, r.text
     assert r.json()["error_code"] == "watch_exists"
+
+
+def bios_ticks(client):
+    r = client.memory_read(BIOS_TICKS, 4)
+    assert r.status_code == 200, r.text
+    return int.from_bytes(r.content, "little")
+
+
+def test_pending_interrupt_is_serviced_inside_the_same_stop(masked):
+    client, stop = masked
+    cs = reg16(stop, "cs")
+    # A few timer periods with interrupts off: IRQ 0 is pending for sure
+    resume(client)
+    time.sleep(0.3)
+    stop = pause(client)
+    assert reg16(stop, "esi") == MARKER and MASKED_LOOP <= ip(stop) <= MASKED_JE
+    assert stop["registers"]["flags"] & INTERRUPT_FLAG == 0
+
+    bp_id = add_execute_breakpoint(client, cs, PARKED)
+    listed = breakpoints(client)
+    ticks = bios_ticks(client)
+
+    # With interrupts off nothing is serviced, however long the stop lasts
+    time.sleep(0.5)
+    assert bios_ticks(client) == ticks
+
+    set_flag(client, cs)
+    step_to(client, STI)
+    at_nop = step(client)
+    assert at_nop["reason"] == "step" and ip(at_nop) == AFTER_STI
+    assert at_nop["registers"]["flags"] & INTERRUPT_FLAG
+
+    # The guest's timer handler runs now, on the quiet
+    deadline = time.monotonic() + 3
+    while bios_ticks(client) == ticks and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert bios_ticks(client) > ticks, "the pending timer interrupt was never serviced"
+
+    # Still the stop the step reported: no new stop, no breakpoint that
+    # nobody set, and the guest is back where it was
+    for _ in range(10):
+        status = client._get("/api/v1/debug/status").json()
+        assert status["debugging"] is True
+        assert status["stop"]["stop_id"] == at_nop["stop_id"]
+        assert status["stop"]["reason"] == "step"
+        assert status["stop"].get("breakpoint") is None
+        time.sleep(0.1)
+    assert breakpoints(client) == listed
+    live = live_registers(client)
+    for name in ("cs", "eip", "esp", "esi", "ecx"):
+        assert live[name] == at_nop["registers"][name], name
+    code = client.memory_read(cs * 16 + 0x100, 0x11).content
+    assert code == MASKED_PROGRAM[:0x11]
+
+    # And a step right after is an ordinary step
+    after = step(client)
+    assert after["reason"] == "step" and ip(after) == SECOND_NOP
+    assert reg16(after, "cs") == cs
+
+    # The breakpoint is still good
+    hit = continue_to_stop(client)
+    assert hit["reason"] == "breakpoint" and hit["breakpoint"]["id"] == bp_id
+    assert ip(hit) == PARKED
+

@@ -7,6 +7,7 @@
 #if C_DEBUGGER
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cctype>
 #include <chrono>
@@ -48,6 +49,7 @@
 #include "utils/string_utils.h"
 #include "webserver/bridge.h"
 #include "webserver/debug_events.h"
+#include "webserver/guest_memory.h"
 #include "webserver/wait.h"
 #include "webserver/webserver.h"
 
@@ -172,10 +174,92 @@ static auto histBuffPos                = histBuff.end();
 /* Helpers */
 /***********/
 
+namespace GuestMemory = Webserver::GuestMemory;
+
+static bool ReadDescriptorAt(const uint64_t address, Descriptor& desc)
+{
+	if (address > UINT32_MAX) {
+		return false;
+	}
+	std::array<uint8_t, sizeof(desc.saved)> raw = {};
+	if (!GuestMemory::Read(static_cast<uint32_t>(address), raw)) {
+		return false;
+	}
+	std::memcpy(&desc.saved, raw.data(), raw.size());
+	return true;
+}
+
+// cpu.gdt.GetDescriptor() for a selector the guest did not load itself: one
+// a client named, or one looked at while the guest is stopped. The CPU's
+// own lookup reads the table like the guest would, and a table page that is
+// not present (the LDT of a task that is paged out) raises a page fault in
+// the guest for it. Here that is a selector without a descriptor.
+static bool ReadDescriptor(const uint16_t selector, Descriptor& desc)
+{
+	constexpr uint16_t LocalTableBit = 0x4;
+	constexpr uint16_t IndexMask     = 0xFFF8;
+
+	uint64_t table_base  = cpu.gdt.GetBase();
+	uint64_t table_limit = cpu.gdt.GetLimit();
+	if (selector & LocalTableBit) {
+		// The CPU keeps the LDT's base and limit to itself. They
+		// come from the descriptor LLDT loaded them from.
+		const auto ldt_selector = static_cast<uint16_t>(cpu.gdt.SLDT());
+		Descriptor ldt;
+		if ((ldt_selector & IndexMask) == 0 ||
+		    (ldt_selector & LocalTableBit) ||
+		    (ldt_selector & IndexMask) >= table_limit ||
+		    !ReadDescriptorAt(table_base + (ldt_selector & IndexMask), ldt) ||
+		    ldt.Type() != DESC_LDT) {
+			return false;
+		}
+		table_base  = ldt.GetBase();
+		table_limit = ldt.GetLimit();
+	}
+	const uint16_t index = selector & IndexMask;
+	return index < table_limit && ReadDescriptorAt(table_base + index, desc);
+}
+
+// The checked accessors report a page that is not present, or not
+// accessible at the guest's privilege level, by filling in CR2 and the
+// pending exception, as the first half of a fault the guest is about to
+// take. For an access the guest never made both are put back.
+class FaultStateKeeper {
+public:
+	FaultStateKeeper() = default;
+	~FaultStateKeeper()
+	{
+		paging.cr2          = cr2;
+		cpu.exception.which = which;
+		cpu.exception.error = error;
+	}
+
+	FaultStateKeeper(const FaultStateKeeper&)            = delete;
+	FaultStateKeeper& operator=(const FaultStateKeeper&) = delete;
+
+private:
+	const uint32_t cr2 = paging.cr2;
+	const Bitu which   = cpu.exception.which;
+	const Bitu error   = cpu.exception.error;
+};
+
+// The byte that is in guest memory. GuestMemory::Read is the wrong tool
+// where the debugger looks at its own patches: it shows the program's
+// code, with the 0xCC of an armed breakpoint already swapped back.
+static std::optional<uint8_t> ReadRawByte(const PhysPt address)
+{
+	const FaultStateKeeper keeper;
+	uint8_t value = 0;
+	if (mem_readb_checked(address, &value)) {
+		return std::nullopt;
+	}
+	return value;
+}
+
 uint32_t PhysMakeProt(uint16_t selector, uint32_t offset)
 {
 	Descriptor desc;
-	if (cpu.gdt.GetDescriptor(selector, desc)) {
+	if (ReadDescriptor(selector, desc)) {
 		return desc.GetBase() + offset;
 	}
 	return 0;
@@ -188,8 +272,8 @@ uint32_t GetAddress(uint16_t seg, uint32_t offset)
 	}
 	if (cpu.pmode && !(reg_flags & FLAG_VM)) {
 		Descriptor desc;
-		if (cpu.gdt.GetDescriptor(seg, desc)) {
-			return PhysMakeProt(seg, offset);
+		if (ReadDescriptor(seg, desc)) {
+			return desc.GetBase() + offset;
 		}
 	}
 	return (seg << 4) + offset;
@@ -203,7 +287,7 @@ std::optional<uint32_t> DEBUG_ResolveAddress(const uint16_t seg, const uint32_t 
 		base = SegPhys(cs);
 	} else if (cpu.pmode && !(reg_flags & FLAG_VM)) {
 		Descriptor desc;
-		if (cpu.gdt.GetDescriptor(seg, desc)) {
+		if (ReadDescriptor(seg, desc)) {
 			base = desc.GetBase();
 		}
 	}
@@ -212,8 +296,8 @@ std::optional<uint32_t> DEBUG_ResolveAddress(const uint16_t seg, const uint32_t 
 		return std::nullopt;
 	}
 	// With paging on the address is linear and may be mapped anywhere.
-	// Arming and reading go through the checked accessors, so a page
-	// that is not present does no harm.
+	// Arming and reading never fault, so a page that is not present
+	// does no harm.
 	const uint64_t mem_total = static_cast<uint64_t>(MEM_TotalPages()) *
 	                           MemPageSize;
 	if (!paging.enabled && address >= mem_total) {
@@ -247,7 +331,8 @@ bool GetDescriptorInfo(char* selname, char* out1, char* out2)
 			selname = empty_sel;
 		}
 	}
-	if (cpu.gdt.GetDescriptor(sel, desc)) {
+	// Drawn with the registers on every frame of a stop
+	if (sel <= UINT16_MAX && ReadDescriptor(static_cast<uint16_t>(sel), desc)) {
 		switch (desc.Type()) {
 		case DESC_TASK_GATE:
 			sprintf(out1,
@@ -508,10 +593,6 @@ public:
 	{
 		return location;
 	}
-	uint8_t GetOldData() const noexcept
-	{
-		return oldData;
-	}
 	uint16_t GetSegment() const noexcept
 	{
 		return segment;
@@ -611,6 +692,7 @@ public:
 	static void DeactivateBreakpoints();
 	static void ActivateBreakpoints();
 	static void ActivateBreakpointsExceptAt(PhysPt adr);
+	static void RetryRestores();
 	static bool CheckBreakpoint(PhysPt adr);
 	static bool CheckBreakpoint(Bitu seg, Bitu off);
 	static bool CheckIntBreakpoint(PhysPt adr, uint8_t intNr,
@@ -634,7 +716,6 @@ private:
 	EBreakpoint type = {};
 	// Physical
 	PhysPt location  = 0;
-	uint8_t oldData  = 0;
 	uint16_t segment = 0;
 	uint32_t offset  = 0;
 	// Int
@@ -663,7 +744,6 @@ private:
 CBreakpoint::CBreakpoint(void)
         : type(BKPNT_UNKNOWN),
           location(0),
-          oldData(0xCC),
           segment(0),
           offset(0),
           intNr(0),
@@ -677,64 +757,166 @@ CBreakpoint::CBreakpoint(void)
           condition{}
 {}
 
+// Statics
+static std::list<CBreakpoint*> BPoints = {};
+
+#if !C_HEAVY_DEBUGGER
+
+// An execute breakpoint is a 0xCC over the first byte of its instruction.
+// This is every code byte replaced that way and not put back yet, by
+// linear address. It outlives the breakpoint when the page is not present
+// at the moment the breakpoint is disarmed or deleted: the byte cannot be
+// written then, and without this record the 0xCC would stay in the
+// program for good. Such a restore stays pending and is retried whenever
+// breakpoints are armed or disarmed, which includes every stop.
+struct CodePatch {
+	uint8_t original = 0;
+	// Order of patching, to tell the oldest pending restores
+	uint64_t sequence = 0;
+};
+static std::unordered_map<PhysPt, CodePatch> code_patches = {};
+static uint64_t next_patch_sequence                       = 0;
+static bool has_pending_restores                          = false;
+
+constexpr uint8_t Int3Opcode = 0xCC;
+
+// Through the page handlers like a guest write, which is what makes a
+// dynamic core drop its translation of patched code.
+static bool WriteRawByte(const PhysPt address, const uint8_t value)
+{
+	const FaultStateKeeper keeper;
+	return !mem_writeb_checked(address, value);
+}
+
+// Never the plain accessors: this runs from Bridge commands and from the
+// debugger loop, where a guest page fault would start a nested machine
+// loop instead of failing.
+//
+// False when nothing can be armed here now: the page is not present, or
+// not accessible at the privilege level the guest is stopped at.
+static bool PatchCode(const PhysPt location)
+{
+	const auto current = ReadRawByte(location);
+	if (!current) {
+		return false;
+	}
+	// Ours from an earlier arming, or an INT3 of the program's own.
+	// Either way it traps as it is.
+	if (*current == Int3Opcode) {
+		return true;
+	}
+	// A record that is here already is out of date: the guest has put
+	// other code in this place since (the page was loaded again, or the
+	// program modifies itself).
+	if (!WriteRawByte(location, Int3Opcode)) {
+		return false;
+	}
+	code_patches[location] = {*current, ++next_patch_sequence};
+	return true;
+}
+
+static void RestoreCode(const PhysPt location)
+{
+	const auto patch = code_patches.find(location);
+	if (patch == code_patches.end()) {
+		return;
+	}
+	const auto current = ReadRawByte(location);
+	if (!current) {
+		has_pending_restores = true;
+		return;
+	}
+	// Only over the 0xCC itself. Anything else is code the guest wrote
+	// there in the meantime, and the saved byte is history.
+	if (*current == Int3Opcode &&
+	    !WriteRawByte(location, patch->second.original)) {
+		has_pending_restores = true;
+		return;
+	}
+	code_patches.erase(patch);
+}
+
+// Second chance for the restores that failed, see code_patches.
+static void RetryPendingRestores()
+{
+	if (!has_pending_restores) {
+		return;
+	}
+	std::unordered_map<PhysPt, bool> is_armed_at = {};
+	for (auto* bp : BPoints) {
+		if (bp->GetType() == BKPNT_PHYSICAL) {
+			is_armed_at[bp->GetLocation()] |= bp->IsActive();
+		}
+	}
+
+	// Patches no armed breakpoint needs. Of those, the ones without
+	// any breakpoint are orphans: nothing but this list knows of them.
+	std::vector<PhysPt> unneeded = {};
+	for (const auto& [location, patch] : code_patches) {
+		const auto it = is_armed_at.find(location);
+		if (it == is_armed_at.end() || !it->second) {
+			unneeded.push_back(location);
+		}
+	}
+	has_pending_restores = false;
+	for (const auto location : unneeded) {
+		RestoreCode(location);
+	}
+
+	std::vector<std::pair<uint64_t, PhysPt>> orphans = {};
+	for (const auto& [location, patch] : code_patches) {
+		if (!is_armed_at.contains(location)) {
+			orphans.emplace_back(patch.sequence, location);
+		}
+	}
+	// Orphans come from deleting breakpoints whose pages went away. A
+	// client can keep doing that, so their number is bounded and the
+	// oldest go first.
+	constexpr size_t MaxOrphans = DEBUG_MaxOrphanedRestores;
+	if (orphans.size() <= MaxOrphans) {
+		return;
+	}
+	std::sort(orphans.begin(), orphans.end());
+	orphans.resize(orphans.size() - MaxOrphans);
+	for (const auto& [sequence, location] : orphans) {
+		LOG_WARNING(
+		        "DEBUG: Giving up on restoring the code byte at %08X, "
+		        "its page stayed unmapped. A 0xCC is left there.",
+		        location);
+		code_patches.erase(location);
+	}
+}
+
+// No look at guest memory from here: GuestMemory::Read calls this for what
+// it has just read.
+std::unordered_map<PhysPt, uint8_t> DEBUG_GetOriginalBytesInRange(const PhysPt start,
+                                                                  const PhysPt end)
+{
+	std::unordered_map<PhysPt, uint8_t> result;
+	for (const auto& [location, patch] : code_patches) {
+		if (location >= start && location < end) {
+			result[location] = patch.original;
+		}
+	}
+	return result;
+}
+#endif // !C_HEAVY_DEBUGGER
+
 void CBreakpoint::Activate(bool _active)
 {
 #if !C_HEAVY_DEBUGGER
 	if (GetType() == BKPNT_PHYSICAL) {
-		// Checked accessors only: this runs from Bridge commands and
-		// from the debugger loop, where a guest page fault on a
-		// not-present page would start a nested machine loop instead
-		// of failing. A location that cannot be patched stays unarmed.
-		uint8_t data          = 0;
-		const bool unreadable = mem_readb_checked(location, &data);
 		if (_active) {
-			if (unreadable) {
-				active = false;
-				return;
-			}
-			// Set 0xCC and save old value
-			if (data != 0xCC) {
-				if (mem_writeb_checked(location, 0xCC)) {
-					active = false;
-					return;
-				}
-				oldData = data;
-			} else if (!active) {
-				// Another activate breakpoint is already here.
-				// Find it, and copy its oldData value
-				CBreakpoint* bp = FindOtherActiveBreakpoint(location,
-				                                            this);
-
-				if (!bp || bp->oldData == 0xCC) {
-					// This might also happen if there is a
-					// real 0xCC instruction here
-					DEBUG_ShowMsg("DEBUG: Internal error while activating breakpoint.\n");
-					oldData = 0xCC;
-				} else {
-					oldData = bp->oldData;
-				}
-			}
-		} else {
-			// An unreadable page keeps its 0xCC for now. oldData is
-			// kept as well, so a later deactivation with the page
-			// mapped again still restores the byte.
-			if (!unreadable && data == 0xCC) {
-				if (oldData == 0xCC) {
-					DEBUG_ShowMsg("DEBUG: Internal error while deactivating breakpoint.\n");
-				}
-
-				// Check if we are the last active breakpoint at
-				// this location
-				bool otherActive = (FindOtherActiveBreakpoint(location,
-				                                              this) !=
-				                    nullptr);
-
-				// If so, remove 0xCC and set old value
-				if (!otherActive) {
-					mem_writeb_checked(location, oldData);
-				}
-			}
+			active = PatchCode(location);
+			return;
 		}
+		active = false;
+		// The last armed breakpoint at this location takes the 0xCC
+		// with it
+		if (!FindOtherActiveBreakpoint(location, this)) {
+			RestoreCode(location);
+		}
+		return;
 	}
 #endif
 	active = _active;
@@ -745,26 +927,6 @@ void CBreakpoint::Activate(bool _active)
 	}
 #endif
 }
-
-// Statics
-static std::list<CBreakpoint*> BPoints = {};
-
-#if !C_HEAVY_DEBUGGER
-std::unordered_map<PhysPt, uint8_t> DEBUG_GetOriginalBytesInRange(const PhysPt start,
-                                                                  const PhysPt end)
-{
-	std::unordered_map<PhysPt, uint8_t> result;
-	for (CBreakpoint* bp : BPoints) {
-		if (bp->IsActive() && bp->GetType() == BKPNT_PHYSICAL) {
-			const PhysPt location = bp->GetLocation();
-			if (location >= start && location < end) {
-				result[location] = bp->GetOldData();
-			}
-		}
-	}
-	return result;
-}
-#endif
 
 #if C_HEAVY_DEBUGGER
 template <typename T>
@@ -840,9 +1002,8 @@ CBreakpoint* CBreakpoint::AddMemBreakpoint(uint16_t seg, uint32_t off,
 	// is checked on any address whose byte is already non-zero. An address
 	// that cannot be read stays at 0 and is handled by CheckBreakpoint's
 	// own read check rather than guessed at here.
-	uint8_t current_value = 0;
-	if (!mem_readb_checked(GetAddress(seg, off), &current_value)) {
-		bp->SetValue(current_value);
+	if (const auto current_value = ReadRawByte(GetAddress(seg, off))) {
+		bp->SetValue(*current_value);
 	}
 	BPoints.push_front(bp);
 	return bp;
@@ -895,6 +1056,7 @@ void CBreakpoint::ActivateBreakpoints()
 	for (auto& bp : BPoints) {
 		bp->Activate(true);
 	}
+	RetryRestores();
 }
 
 void CBreakpoint::DeactivateBreakpoints()
@@ -903,6 +1065,16 @@ void CBreakpoint::DeactivateBreakpoints()
 	for (auto& bp : BPoints) {
 		bp->Activate(false);
 	}
+	RetryRestores();
+}
+
+// After the breakpoints have been dealt with: a patch one of them has just
+// taken over again is no longer one to undo.
+void CBreakpoint::RetryRestores()
+{
+#if !C_HEAVY_DEBUGGER
+	RetryPendingRestores();
+#endif
 }
 
 void CBreakpoint::ActivateBreakpointsExceptAt(PhysPt adr)
@@ -916,6 +1088,7 @@ void CBreakpoint::ActivateBreakpointsExceptAt(PhysPt adr)
 		}
 		bp->Activate(true);
 	}
+	RetryRestores();
 }
 
 // A breakpoint's index is its position in DEBUG_ListBreakpoints() at the
@@ -986,17 +1159,16 @@ static Webserver::DebugStopBreakpoint ToDebugStopBreakpoint(const DebugBreakpoin
 	return out;
 }
 
-// Set by CheckBreakpoint/CheckIntBreakpoint's match sites (also reachable
-// from cpu.cpp's CPU_Interrupt case 0x03, a second, independent caller of
-// the same check). A plain file-static is safe here: every reader and
-// writer runs synchronously on the emulation thread.
+// Set by CheckBreakpoint/CheckIntBreakpoint's match sites. A plain
+// file-static is safe here: every reader and writer runs synchronously on
+// the emulation thread.
 //
 // A match leaves the matched instruction unexecuted and is consumed by
 // whoever ran the core: DEBUG_EnableDebugger for a hit in the running
 // guest (the core returns debugCallback and the loop dispatches it), or
 // StepGuest for a hit in the middle of a step burst. Both either report it
 // as the stop's breakpoint or, when a condition or ignore count says to
-// skip, run the instruction and carry on. A manual pause (DEBUG_Enable)
+// skip, run the instruction and carry on. A manual pause (PauseGuest)
 // drops whatever is left here, so a match nobody consumed cannot be
 // reported as the reason for an unrelated stop.
 static std::optional<Webserver::DebugStopBreakpoint> pending_breakpoint_hit;
@@ -1082,10 +1254,14 @@ bool CBreakpoint::CheckBreakpoint(Bitu seg, Bitu off)
 					address = GetAddress(bp->GetSegment(),
 					                     bp->GetOffset());
 				}
-				uint8_t value = 0;
-				if (mem_readb_checked(address, &value)) {
+				// Ahead of every instruction, the guest's fault
+				// handler included: a miss here must not cost
+				// it the CR2 it is about to read.
+				const auto watched = ReadRawByte(address);
+				if (!watched) {
 					continue;
 				}
+				const uint8_t value = *watched;
 				if (bp->GetValue() != value) {
 					// Yup, memory value changed
 					DEBUG_ShowMsg("DEBUG: Memory breakpoint %s: %04X:%04X - %02X -> %02X\n",
@@ -1358,32 +1534,16 @@ bool CBreakpoint::EvaluateCondition() const
 	}
 
 	const PhysPt address = GetAddress(condition.segment, condition.offset);
-	uint32_t observed    = 0;
-	bool failed          = false;
+	std::optional<uint32_t> observed = {};
 	switch (condition.width) {
-	case 2: {
-		uint16_t v = 0;
-		failed     = mem_readw_checked(address, &v);
-		observed   = v;
-		break;
+	case 2: observed = GuestMemory::ReadWord(address); break;
+	case 4: observed = GuestMemory::ReadDword(address); break;
+	default: observed = GuestMemory::ReadByte(address); break;
 	}
-	case 4: {
-		uint32_t v = 0;
-		failed     = mem_readd_checked(address, &v);
-		observed   = v;
-		break;
-	}
-	default: {
-		uint8_t v = 0;
-		failed    = mem_readb_checked(address, &v);
-		observed  = v;
-		break;
-	}
-	}
-	if (failed) {
+	if (!observed) {
 		return true;
 	}
-	return EvaluateConditionOp(condition.op, observed, condition.value);
+	return EvaluateConditionOp(condition.op, *observed, condition.value);
 }
 
 // is there a permanent breakpoint at address ?
@@ -1503,6 +1663,7 @@ void DEBUG_RearmBreakpoints(const std::vector<uint64_t>& ids)
 			bp->Activate(true);
 		}
 	}
+	CBreakpoint::RetryRestores();
 }
 
 // The one-shot breakpoint behind run-to, step-over and step-out.
@@ -2970,32 +3131,34 @@ char* AnalyzeInstruction(char* inst, bool saveSelector)
 			}
 		}
 		uint32_t address = GetAddress(seg, adr);
-		if (!(get_tlb_readhandler(address)->flags & PFLAG_INIT)) {
+		// Drawn every frame while stopped and written to the CPU log
+		// while running, so the operand is read without faulting. A
+		// word at the end of a present page may reach into one that
+		// is not.
+		std::optional<uint32_t> val = {};
+		char value_digits           = '2';
+		switch (DasmLastOperandSize()) {
+		case 8:
+			val          = GuestMemory::ReadByte(address);
+			value_digits = '2';
+			break;
+		case 16:
+			val          = GuestMemory::ReadWord(address);
+			value_digits = '4';
+			break;
+		case 32:
+			val          = GuestMemory::ReadDword(address);
+			value_digits = '8';
+			break;
+		}
+		if (val) {
 			static char outmask[] = "%s:[%04X]=%02X";
 
 			if (cpu.pmode) {
 				outmask[6] = '8';
 			}
-			switch (DasmLastOperandSize()) {
-			case 8: {
-				uint8_t val = mem_readb<MemOpMode::SkipBreakpoints>(
-				        address);
-				outmask[12] = '2';
-				sprintf(result, outmask, prefix, adr, val);
-			} break;
-			case 16: {
-				uint16_t val = mem_readw<MemOpMode::SkipBreakpoints>(
-				        address);
-				outmask[12] = '4';
-				sprintf(result, outmask, prefix, adr, val);
-			} break;
-			case 32: {
-				uint32_t val = mem_readd<MemOpMode::SkipBreakpoints>(
-				        address);
-				outmask[12] = '8';
-				sprintf(result, outmask, prefix, adr, val);
-			} break;
-			}
+			outmask[12] = value_digits;
+			sprintf(result, outmask, prefix, adr, *val);
 		} else {
 			sprintf(result, "[illegal]");
 		}
@@ -3941,10 +4104,10 @@ Bitu DEBUG_Loop(void)
 
 static bool debugger_window_enabled = true;
 
-// Every way into the debugger ends up here: a manual pause (DEBUG_Enable,
-// from the webserver's DebugPauseCommand or the Pause hotkey) with no
-// breakpoint, and a breakpoint hit (DEBUG_EnableDebugger) with the one that
-// matched.
+// Every way into the debugger ends up here: a manual pause (DEBUG_Pause
+// from the webserver's DebugPauseCommand, DEBUG_Enable from the Pause
+// hotkey) with no breakpoint, and a breakpoint hit (DEBUG_EnableDebugger)
+// with the one that matched.
 static void EnterDebugger(const std::optional<Webserver::DebugStopBreakpoint>& breakpoint)
 {
 	// A run request that has not been carried out yet is void: whoever
@@ -3986,30 +4149,32 @@ static void EnterDebugger(const std::optional<Webserver::DebugStopBreakpoint>& b
 	debugging = true;
 	DOSBOX_SetLoop(&DEBUG_Loop);
 
-	KEYBOARD_ClrBuffer();
-
 	PublishStop(breakpoint ? "breakpoint" : "paused", breakpoint);
 }
 
-void DEBUG_Enable(bool pressed)
+static void PauseGuest(const bool is_from_hotkey)
 {
-	if (!pressed) {
-		return;
-	}
 	// Already stopped and nothing was asked to run: the stop the caller
 	// reads back is the current one. A new stop id for the same stop
-	// would tell every waiter the guest had moved, and entering again
-	// drops the keys queued for the guest.
+	// would tell every waiter the guest had moved.
 	if (debugging && run_request.kind == RunRequest::Kind::None) {
 		return;
 	}
 	const bool was_debugging = debugging;
 
-	// A manual pause is never a breakpoint hit. Anything still here is a
-	// match nobody consumed (cpu.cpp's CPU_Interrupt reaches the check
-	// without going through debugCallback).
+	// A manual pause is never a breakpoint hit, so a match nobody
+	// consumed must not be reported as the reason for this stop.
 	pending_breakpoint_hit = std::nullopt;
 	EnterDebugger(std::nullopt);
+
+	// The guest should see nothing of the hotkey: not the scancodes of
+	// the keys held for it, and not their releases, which losing focus
+	// queued just now. No other stop has keys of its own to hide. What
+	// sits in the buffer then was typed for the guest, possibly through
+	// the input API, and stays.
+	if (is_from_hotkey) {
+		KEYBOARD_ClrBuffer();
+	}
 
 	// This runs in the middle of normal_loop: from its Bridge pump, or
 	// from event handling for the hotkey. The stop just published is
@@ -4020,6 +4185,18 @@ void DEBUG_Enable(bool pressed)
 		exitLoop   = true;
 		CPU_Cycles = CPU_CycleLeft = 0;
 	}
+}
+
+void DEBUG_Enable(bool pressed)
+{
+	if (pressed) {
+		PauseGuest(true);
+	}
+}
+
+void DEBUG_Pause()
+{
+	PauseGuest(false);
 }
 
 // The handler of an interrupt serviced while stopped is back at the
@@ -4034,9 +4211,7 @@ static void ReturnFromIrqDetour()
 		EnterDebugger(std::nullopt);
 		return;
 	}
-	// Still the stop every client knows about. Nothing to publish, and
-	// what EnterDebugger does on the way in stays undone: the keyboard
-	// buffer may hold just what this handler put there.
+	// Still the stop every client knows about: nothing to publish.
 	CBreakpoint::DeactivateBreakpoints();
 	DOSBOX_SetLoop(&DEBUG_Loop);
 	SetCodeWinStart();
@@ -4670,10 +4845,9 @@ std::vector<DebugWatchInfo> DEBUG_ListWatches()
 		// are only ever updated by that panel, which never runs
 		// headless, so trusting them here would show stale or
 		// always-empty values in that mode.
-		uint16_t value      = 0;
-		const bool no_value = mem_readw_checked(dv->GetAdr(), &value);
-		info.has_value      = !no_value;
-		info.value          = no_value ? 0 : value;
+		const auto value = GuestMemory::ReadWord(dv->GetAdr());
+		info.has_value   = value.has_value();
+		info.value       = value.value_or(0);
 		result.push_back(info);
 	}
 	return result;
@@ -4874,19 +5048,21 @@ static void DrawVariables()
 				}
 
 				auto dv = varList[i];
-				uint16_t value;
-				bool has_no_value = mem_readw_checked(dv->GetAdr(),
-				                                      &value);
+				const auto value = GuestMemory::ReadWord(
+				        dv->GetAdr());
 
-				if (has_no_value) {
+				if (!value) {
 					snprintf(buffer, DEBUG_VAR_BUF_LEN, "%s", "??????");
 					dv->SetValue(false, 0);
 				} else {
 					if (!dv->HasValue() ||
-					    dv->GetValue() != value) {
-						dv->SetValue(true, value);
+					    dv->GetValue() != *value) {
+						dv->SetValue(true, *value);
 					}
-					snprintf(buffer, DEBUG_VAR_BUF_LEN, "0x%04x", value);
+					snprintf(buffer,
+					         DEBUG_VAR_BUF_LEN,
+					         "0x%04x",
+					         *value);
 				}
 
 				if (i % 3 != 0) {

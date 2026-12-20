@@ -23,22 +23,6 @@ namespace Webserver {
 
 namespace {
 
-// The decoder computes a relative branch's target as plain 32-bit
-// arithmetic on the instruction's address. With a 16-bit operand size the
-// CPU loads IP instead, so the target wraps inside the 64K of the segment.
-// Only applied to an instruction that lies in those 64K itself: a caller
-// that passes a linear address as the offset of segment 0 has no real
-// CS:IP to wrap around.
-uint32_t BranchTarget(const uint32_t linear_target, const uint32_t segment_base,
-                      const uint64_t instruction_offset)
-{
-	constexpr uint32_t IpMask = 0xFFFF;
-	if (DasmLastOperandSize() != 16 || instruction_offset > IpMask) {
-		return linear_target;
-	}
-	return segment_base + ((linear_target - segment_base) & IpMask);
-}
-
 // The instruction's own bytes. Where a breakpoint is armed that is the
 // byte it replaced, not its 0xCC.
 bool ReadCodeBytes(const uint32_t address, std::string& out)
@@ -47,9 +31,13 @@ bool ReadCodeBytes(const uint32_t address, std::string& out)
 		return false;
 	}
 	const auto end = static_cast<PhysPt>(address + out.size());
+	constexpr char Int3Opcode = static_cast<char>(0xCC);
 	for (const auto& [patched, original] :
 	     DEBUG_GetOriginalBytesInRange(address, end)) {
-		out[patched - address] = static_cast<char>(original);
+		// Anything but 0xCC is code the guest wrote there since
+		if (out[patched - address] == Int3Opcode) {
+			out[patched - address] = static_cast<char>(original);
+		}
 	}
 	return true;
 }
@@ -98,11 +86,16 @@ void DisassembleCommand::Execute()
 		// same as every interactive-debugger call site - there's no
 		// per-instruction way to know the intended operand size other
 		// than decoding it, which is exactly what this is doing.
+		//
+		// The decoder works on linear addresses here, so it is told
+		// where the segment starts: a 16-bit branch wraps inside the
+		// segment's 64K, in the text and in the target alike.
 		const Bitu length = DasmI386(text,
 		                             sizeof(text),
 		                             static_cast<PhysPt>(physical),
 		                             static_cast<PhysPt>(physical),
-		                             cpu.code.big);
+		                             cpu.code.big,
+		                             static_cast<uint32_t>(segment) << 4);
 
 		// The decoder reads only the bytes the instruction needs, so
 		// this stops exactly at the first one the guest has not
@@ -139,10 +132,7 @@ void DisassembleCommand::Execute()
 		inst.text       = text;
 		inst.has_target = DasmHasRelativeTarget();
 		inst.target = inst.has_target
-		                    ? BranchTarget(static_cast<uint32_t>(
-		                                           DasmLastRelativeTarget()),
-		                                   static_cast<uint32_t>(segment) << 4,
-		                                   offset + (physical - start))
+		                    ? static_cast<uint32_t>(DasmLastRelativeTarget())
 		                    : 0;
 
 		// Every byte of this instruction is now guaranteed < mem_total
@@ -181,7 +171,7 @@ void DisassembleCommand::Get(const Request& req, Response& res)
 	}
 
 	if (!cmd.error.empty()) {
-		throw std::out_of_range(cmd.error);
+		throw RequestOutOfRange(cmd.error);
 	}
 
 	json list = json::array();

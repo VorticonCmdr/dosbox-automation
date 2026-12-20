@@ -6,6 +6,7 @@
 #define DOSBOX_DEBUGGER_CALL_H
 
 #include <cstdint>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -200,6 +201,13 @@ std::vector<std::string> DescribeUnrestored(const std::vector<PortUse>& ports,
 // paused. On a request-level failure (bad state, bad address), returns an
 // empty vector and sets `error`; per-case failures are in CaseResult::error.
 std::vector<CaseResult> Run(const Request& request, std::string& error);
+
+// The guards Run() puts around a case, on their own: breakpoints are
+// disarmed and the machine is snapshotted, `body` runs, then the snapshot is
+// restored and the breakpoints are armed again, whether `body` returns or
+// throws. Does not need the debugger to be paused. Here so the cleanup can
+// be tested without a guest routine to call.
+void RunGuarded(const std::function<void()>& body);
 
 // Hot-path observers, called from the port and interrupt layers only while
 // a call is running.

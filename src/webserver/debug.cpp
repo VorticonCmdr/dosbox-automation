@@ -3,6 +3,7 @@
 //
 
 #include "private/debug.h"
+#include "private/json_int.h"
 #include "wait.h"
 #include "webserver.h"
 
@@ -183,30 +184,16 @@ json BreakpointToJson(const DebugBreakpointInfo& bp)
 	return j;
 }
 
-// nlohmann only tags a parsed number as the unsigned representation when
-// the JSON text had no leading '-'; a value built from a C++ integer
-// literal (as in tests, and some client serialization paths) is always
-// the signed representation regardless of value - is_number_integer()
-// covers both, so validate the value itself rather than which
-// representation happens to be present (see wait.cpp's own
-// RequireNonNegative for the same fix, same reasoning). It also rejects
-// non-integral numbers outright: get<int64_t>() on a float silently
-// truncates (2.9 -> 2) rather than throwing, which we don't want for
-// values that end up as breakpoint addresses or step counts.
-int64_t RequireInt(const json& j, const char* key)
-{
-	if (!j.contains(key) || !j[key].is_number_integer()) {
-		throw std::invalid_argument(std::string(key) + " must be an integer");
-	}
-	return j[key].get<int64_t>();
-}
-
+// Integer fields go through the strict reader (private/json_int.h): no
+// floats, booleans or strings, and nothing above INT64_MAX wrapping into
+// the negative numbers. The helpers below apply each field's own range on
+// top, with the hex bounds a client of these routes thinks in.
 uint16_t ByteOrWildcard(const json& j, const char* key)
 {
 	if (!j.contains(key)) {
 		return DEBUG_BPINT_ANY;
 	}
-	const int64_t v = RequireInt(j, key);
+	const int64_t v = RequireJsonInt<int64_t>(j, key);
 	if (v < 0 || v > 0xFF) {
 		throw std::invalid_argument(std::string(key) + " must be 0x00..0xFF");
 	}
@@ -215,7 +202,7 @@ uint16_t ByteOrWildcard(const json& j, const char* key)
 
 uint16_t RequireU16(const json& j, const char* key)
 {
-	const int64_t v = RequireInt(j, key);
+	const int64_t v = RequireJsonInt<int64_t>(j, key);
 	if (v < 0 || v > 0xFFFF) {
 		throw std::invalid_argument(std::string(key) +
 		                            " must be 0x0000..0xFFFF");
@@ -225,7 +212,7 @@ uint16_t RequireU16(const json& j, const char* key)
 
 uint32_t RequireU32(const json& j, const char* key)
 {
-	const int64_t v = RequireInt(j, key);
+	const int64_t v = RequireJsonInt<int64_t>(j, key);
 	if (v < 0 || v > std::numeric_limits<uint32_t>::max()) {
 		throw std::invalid_argument(std::string(key) +
 		                            " must be 0x00000000..0xFFFFFFFF");
@@ -235,7 +222,7 @@ uint32_t RequireU32(const json& j, const char* key)
 
 uint64_t RequireU64(const json& j, const char* key)
 {
-	const int64_t raw = RequireInt(j, key);
+	const int64_t raw = RequireJsonInt<int64_t>(j, key);
 	if (raw < 0) {
 		throw std::invalid_argument(std::string(key) + " must not be negative");
 	}
@@ -285,7 +272,7 @@ int32_t RequireIgnoreCount(const json& j)
 	if (!j.contains("ignore_count")) {
 		return 0;
 	}
-	const int64_t v = RequireInt(j, "ignore_count");
+	const int64_t v = RequireJsonInt<int64_t>(j, "ignore_count");
 	if (v < 0 || v > std::numeric_limits<int32_t>::max()) {
 		throw std::invalid_argument(
 		        "ignore_count must be a non-negative 32-bit integer");
@@ -349,7 +336,7 @@ DebugBreakpointCondition ParseCondition(const json& j)
 	} else {
 		cond.segment        = RequireU16(c, "segment");
 		cond.offset         = RequireU32(c, "offset");
-		const int64_t width = RequireInt(c, "width");
+		const int64_t width = RequireJsonInt<int64_t>(c, "width");
 		if (width != 1 && width != 2 && width != 4) {
 			throw std::invalid_argument(
 			        "condition.width must be 1, 2, or 4");
@@ -419,7 +406,7 @@ void DebugStatusCommand::Get(const Request&, Response& res)
 
 void DebugPauseCommand::Execute()
 {
-	DEBUG_Enable(true);
+	DEBUG_Pause();
 	debugging = DEBUG_IsDebugging();
 	stop      = DebugEvents::Instance().Current();
 }
@@ -484,7 +471,7 @@ void DebugStepCommand::Post(const Request& req, Response& res)
 	if (!req.body.empty()) {
 		auto j = json::parse(req.body);
 		if (j.contains("count")) {
-			const int64_t v = RequireInt(j, "count");
+			const int64_t v = RequireJsonInt<int64_t>(j, "count");
 			if (v < 1 || v > DEBUG_MaxStepCount) {
 				throw std::invalid_argument(
 				        "count must be 1.." +
@@ -748,7 +735,7 @@ void DebugAddBreakpointCommand::Post(const Request& req, Response& res)
 		offset  = RequireU32(j, "offset");
 	} else if (type_str == "interrupt") {
 		type = DebugBreakpointType::Interrupt;
-		const int64_t intNr = RequireInt(j, "int");
+		const int64_t intNr = RequireJsonInt<int64_t>(j, "int");
 		if (intNr < 0 || intNr > 0xFF) {
 			throw std::invalid_argument("int must be 0x00..0xFF");
 		}

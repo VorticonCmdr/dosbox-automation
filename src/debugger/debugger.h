@@ -32,9 +32,14 @@ bool DEBUG_IntBreakpoint(uint8_t intNum);
 // must see and snapshot the unpatched guest memory (DebugCall).
 std::vector<uint64_t> DEBUG_DisarmBreakpoints();
 void DEBUG_RearmBreakpoints(const std::vector<uint64_t>& ids);
-// Stops the guest (the Pause hotkey, debug/pause). Does nothing when it is
-// stopped already: the current stop stays the current stop.
+// Both stop the guest, and do nothing when it is stopped already: the
+// current stop stays the current stop. DEBUG_Enable is the Pause hotkey's
+// handler and also empties the guest's keyboard buffer, so the hotkey's own
+// keys do not reach the guest. DEBUG_Pause is for callers without a key
+// press behind them (debug/pause) and leaves the buffer alone: keys queued
+// through the input API are still delivered after the resume.
 void DEBUG_Enable(bool pressed);
+void DEBUG_Pause();
 void DEBUG_CheckExecuteBreakpoint(uint16_t seg, uint32_t off);
 bool DEBUG_ExitLoop(void);
 bool DEBUG_IsDebugging();
@@ -309,10 +314,20 @@ constexpr void DEBUG_UpdateMemoryReadBreakpoints(const PhysPt)
 #endif // C_DEBUGGER && C_HEAVY_DEBUGGER
 
 #if C_DEBUGGER && !C_HEAVY_DEBUGGER
-// Returns the original byte for every active execute breakpoint whose
-// location falls in [start, end), as address -> byte
-// (CBreakpoint::Activate patches 0xCC into guest memory for each one).
-// One pass over the breakpoint list regardless of the range size, so a
+// How many restores of deleted breakpoints are kept waiting for their page
+// to come back. Past that the oldest is given up and its 0xCC stays.
+constexpr int DEBUG_MaxOrphanedRestores = 64;
+
+// Returns the original byte for every location in [start, end) where a
+// breakpoint's 0xCC stands in guest memory right now, as address -> byte.
+// That is every armed execute breakpoint, and also a breakpoint that was
+// disarmed or deleted while its page was not present: its 0xCC is still
+// there until the restore can be done (retried whenever breakpoints are
+// armed or disarmed).
+// A location is listed for as long as the debugger has a byte to put back
+// there. The guest may have written other code over the 0xCC since, so a
+// reader swaps a byte in only where it read 0xCC (GuestMemory::Read does).
+// One pass over the patches regardless of the range size, so a
 // caller reading a large span (e.g. a memory pattern scan) can
 // substitute bytes with an O(1) lookup per address instead of
 // re-scanning the whole breakpoint list once per byte - the latter

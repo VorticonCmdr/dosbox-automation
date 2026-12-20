@@ -16,6 +16,7 @@
 #include "cpu/paging.h"
 #include "cpu/registers.h"
 #include "debugger/debugger_backtrace.h"
+#include "debugger/debugger_disasm.h"
 #include "dosbox_test_fixture.h"
 #include "hardware/memory.h"
 #endif
@@ -705,6 +706,129 @@ TEST_F(DebugBreakpointArmingTest, PatchOnAPageThatWentAwayIsRestoredLater)
 	EXPECT_EQ(mem_readb(Address), Nop);
 }
 
+// A deleted breakpoint has nowhere to keep its original byte. The debugger
+// keeps it and finishes the job once the page is back.
+TEST_F(DebugBreakpointArmingTest, BreakpointDeletedOnAnUnmappedPageIsRestoredLater)
+{
+	const auto id = AddBreakpoint();
+	ASSERT_EQ(mem_readb(Address), Int3);
+
+	UnmapEverything();
+	EXPECT_TRUE(DEBUG_DeleteBreakpointById(id));
+	EXPECT_TRUE(DEBUG_ListBreakpoints().empty());
+
+	// Still patched, and readers are still given the program's own byte
+	PAGING_Enable(false);
+	ASSERT_EQ(mem_readb(Address), Int3);
+	const auto original = DEBUG_GetOriginalBytesInRange(Address, Address + 1);
+	ASSERT_EQ(original.count(Address), 1u);
+	EXPECT_EQ(original.at(Address), Nop);
+
+	// Any arming or disarming pass retries, as does every stop
+	DEBUG_DisarmBreakpoints();
+	EXPECT_EQ(mem_readb(Address), Nop);
+	EXPECT_TRUE(DEBUG_GetOriginalBytesInRange(Address, Address + 1).empty());
+}
+
+TEST_F(DebugBreakpointArmingTest, PendingRestoreSparesCodeTheGuestWroteSince)
+{
+	constexpr uint8_t IncAx = 0x40;
+	const auto id           = AddBreakpoint();
+	UnmapEverything();
+	EXPECT_TRUE(DEBUG_DeleteBreakpointById(id));
+	PAGING_Enable(false);
+
+	// The page comes back with other code in it
+	mem_writeb(Address, IncAx);
+	Webserver::DisassembleCommand shown(Segment, Offset, 1);
+	shown.Execute();
+	ASSERT_EQ(shown.instructions.size(), 1u);
+	EXPECT_NE(shown.instructions[0].text.find("inc"), std::string::npos)
+	        << shown.instructions[0].text;
+
+	DEBUG_DisarmBreakpoints();
+	EXPECT_EQ(mem_readb(Address), IncAx);
+	EXPECT_TRUE(DEBUG_GetOriginalBytesInRange(Address, Address + 1).empty());
+}
+
+TEST_F(DebugBreakpointArmingTest, ArmingAgainPicksUpCodeTheGuestRewrote)
+{
+	constexpr uint8_t IncAx = 0x40;
+	const auto id           = AddBreakpoint();
+	ASSERT_EQ(mem_readb(Address), Int3);
+
+	mem_writeb(Address, IncAx);
+	DEBUG_DisarmBreakpoints();
+	EXPECT_EQ(mem_readb(Address), IncAx);
+
+	DEBUG_RearmBreakpoints({id});
+	EXPECT_EQ(mem_readb(Address), Int3);
+	DEBUG_DisarmBreakpoints();
+	EXPECT_EQ(mem_readb(Address), IncAx);
+}
+
+// Restores that cannot be done are kept, but not without end: deleting
+// breakpoints on unmapped pages is something a client can repeat.
+TEST_F(DebugBreakpointArmingTest, PendingRestoresOfDeletedBreakpointsAreBounded)
+{
+	constexpr int Excess = 8;
+	constexpr int Count  = DEBUG_MaxOrphanedRestores + Excess;
+	for (int i = 0; i < Count; ++i) {
+		mem_writeb(Address + i, Nop);
+		ASSERT_TRUE(DEBUG_AddExecuteBreakpoint(Segment, Offset + i).has_value());
+	}
+
+	UnmapEverything();
+	DEBUG_DeleteAllBreakpoints();
+	// A retry that still finds the pages gone gives up the oldest
+	DEBUG_DisarmBreakpoints();
+	PAGING_Enable(false);
+	DEBUG_DisarmBreakpoints();
+
+	for (int i = 0; i < Count; ++i) {
+		EXPECT_EQ(mem_readb(Address + i), i < Excess ? Int3 : Nop) << i;
+	}
+	EXPECT_TRUE(DEBUG_GetOriginalBytesInRange(Address, Address + Count).empty());
+
+	for (int i = 0; i < Excess; ++i) {
+		mem_writeb(Address + i, Nop);
+	}
+}
+
+// Watches and memory conditions are read on behalf of a client. A page
+// that is not present means no value, and must leave no trace in the
+// guest: the checked accessors would overwrite CR2.
+TEST_F(DebugBreakpointArmingTest, WatchOnAnUnmappedPageHasNoValueAndLeavesCr2Alone)
+{
+	constexpr uint32_t Cr2Sentinel = 0x12345678;
+	DEBUG_RemoveAllWatches();
+	ASSERT_EQ(DEBUG_AddWatch("w", Segment, Offset), DebugAddWatchResult::Added);
+
+	UnmapEverything();
+	paging.cr2      = Cr2Sentinel;
+	const auto list = DEBUG_ListWatches();
+	PAGING_Enable(false);
+
+	ASSERT_EQ(list.size(), 1u);
+	EXPECT_FALSE(list[0].has_value);
+	EXPECT_EQ(paging.cr2, Cr2Sentinel);
+
+	EXPECT_TRUE(DEBUG_ListWatches()[0].has_value);
+	DEBUG_RemoveAllWatches();
+}
+
+TEST_F(DebugBreakpointArmingTest, ArmingOnAnUnmappedPageLeavesCr2Alone)
+{
+	constexpr uint32_t Cr2Sentinel = 0x12345678;
+	const auto id                  = AddBreakpoint();
+	DEBUG_DisarmBreakpoints();
+
+	UnmapEverything();
+	paging.cr2 = Cr2Sentinel;
+	DEBUG_RearmBreakpoints({id});
+	EXPECT_EQ(paging.cr2, Cr2Sentinel);
+}
+
 #endif // !C_HEAVY_DEBUGGER
 
 // -- The breakpoint and watch lists, as the automation API fills them
@@ -940,6 +1064,11 @@ TEST_F(DebugListsTest, DisassemblyWrapsA16BitBranchTargetInsideItsSegment)
 	ASSERT_EQ(wrapped.instructions.size(), 1u);
 	ASSERT_TRUE(wrapped.instructions[0].has_target);
 	EXPECT_EQ(wrapped.instructions[0].target, Address + 0x0010);
+	// The text names the same place as the field
+	EXPECT_NE(wrapped.instructions[0].text.find("00020010"), std::string::npos)
+	        << wrapped.instructions[0].text;
+	EXPECT_EQ(wrapped.instructions[0].text.find("00030010"), std::string::npos)
+	        << wrapped.instructions[0].text;
 
 	// The same bytes addressed as a linear offset of segment 0 have no
 	// segment to wrap in
@@ -947,6 +1076,51 @@ TEST_F(DebugListsTest, DisassemblyWrapsA16BitBranchTargetInsideItsSegment)
 	flat.Execute();
 	ASSERT_EQ(flat.instructions.size(), 1u);
 	EXPECT_EQ(flat.instructions[0].target, Address + 0x10010);
+	EXPECT_NE(flat.instructions[0].text.find("00030010"), std::string::npos)
+	        << flat.instructions[0].text;
+}
+
+// The decoder as the interactive debugger calls it, with the IP itself
+TEST_F(DebugListsTest, DecoderWrapsA16BitBranchTargetInBothDirections)
+{
+	char text[64] = {};
+
+	// jmp short $+10 at FFFE
+	mem_writeb(Address + 0xFFFE, 0xEB);
+	mem_writeb(Address + 0xFFFF, 0x10);
+	EXPECT_EQ(DasmI386(text, sizeof(text), Address + 0xFFFE, 0xFFFE, false), 2u);
+	ASSERT_TRUE(DasmHasRelativeTarget());
+	EXPECT_EQ(DasmLastRelativeTarget(), 0x0010u);
+	EXPECT_NE(std::string(text).find("00000010"), std::string::npos) << text;
+
+	// jmp near $-106 at 0000: backwards past the start of the segment
+	mem_writeb(Address + 0, 0xE9);
+	mem_writeb(Address + 1, 0xFA);
+	mem_writeb(Address + 2, 0xFE);
+	EXPECT_EQ(DasmI386(text, sizeof(text), Address, 0x0000, false), 3u);
+	ASSERT_TRUE(DasmHasRelativeTarget());
+	EXPECT_EQ(DasmLastRelativeTarget(), 0xFEFDu);
+	EXPECT_NE(std::string(text).find("0000FEFD"), std::string::npos) << text;
+}
+
+// 32-bit code has no 64K to wrap in, unless the instruction asks for a
+// 16-bit operand size itself
+TEST_F(DebugListsTest, DecoderWrapsOnlyA16BitOperandSize)
+{
+	char text[64] = {};
+
+	mem_writeb(Address + 0xFFFE, 0xEB);
+	mem_writeb(Address + 0xFFFF, 0x10);
+	DasmI386(text, sizeof(text), Address + 0xFFFE, 0xFFFE, true);
+	ASSERT_TRUE(DasmHasRelativeTarget());
+	EXPECT_EQ(DasmLastRelativeTarget(), 0x10010u);
+	EXPECT_NE(std::string(text).find("00010010"), std::string::npos) << text;
+
+	// 66 EB 10: the operand size prefix makes it a 16-bit jump
+	mem_writeb(Address + 0xFFFD, 0x66);
+	DasmI386(text, sizeof(text), Address + 0xFFFD, 0xFFFD, true);
+	ASSERT_TRUE(DasmHasRelativeTarget());
+	EXPECT_EQ(DasmLastRelativeTarget(), 0x0010u);
 }
 
 #if !C_HEAVY_DEBUGGER
@@ -1128,6 +1302,58 @@ TEST_F(DebugBacktraceTest, FrameOfARoutineBehindThePcLowersTheConfidence)
 	const auto backtrace = DEBUG_Backtrace(2);
 	ASSERT_EQ(backtrace.frames.size(), 2u);
 	EXPECT_EQ(backtrace.frames[1].offset, ReturnToOuter);
+	EXPECT_FALSE(backtrace.frames[1].high_confidence);
+}
+
+// The middle routine was called through a jump elsewhere in the segment, as
+// linkers and overlay managers arrange it. Where that jump sits says
+// nothing about the routine: its frame is still the PC's.
+TEST_F(DebugBacktraceTest, CallThroughAThunkBehindThePcKeepsTheConfidence)
+{
+	constexpr uint16_t Thunk = 0x0300;
+	// 0050  call 0300
+	// 0300  jmp 0100
+	WriteCode(0x0050, {0xE8, 0xAD, 0x02});
+	WriteCode(Thunk, {0xE9, 0xFD, 0xFD});
+	// In the middle routine, two words of locals below its frame
+	SetPosition(0x0110, MiddleFrame - 4, MiddleFrame);
+
+	const auto backtrace = DEBUG_Backtrace(2);
+	ASSERT_EQ(backtrace.frames.size(), 2u);
+	EXPECT_EQ(backtrace.frames[1].offset, ReturnToOuter);
+	EXPECT_TRUE(backtrace.frames[1].high_confidence);
+
+	// Before the routine the jump leads to, the frame is not the PC's
+	SetPosition(0x0080, MiddleFrame - 4, MiddleFrame);
+	EXPECT_FALSE(DEBUG_Backtrace(2).frames[1].high_confidence);
+}
+
+// A jump through memory hides where the routine starts. That is no reason
+// to refuse the frame, same as for a call that is indirect itself.
+TEST_F(DebugBacktraceTest, CallThroughAnIndirectThunkKeepsTheConfidence)
+{
+	// 0050  call 0300
+	// 0300  jmp [1234]
+	WriteCode(0x0050, {0xE8, 0xAD, 0x02});
+	WriteCode(0x0300, {0xFF, 0x26, 0x34, 0x12});
+	SetPosition(0x0110, MiddleFrame - 4, MiddleFrame);
+
+	const auto backtrace = DEBUG_Backtrace(2);
+	ASSERT_EQ(backtrace.frames.size(), 2u);
+	EXPECT_TRUE(backtrace.frames[1].high_confidence);
+}
+
+// Jumps that lead back to themselves must not hang the walk
+TEST_F(DebugBacktraceTest, ThunkLoopIsFollowedOnlySoFar)
+{
+	// 0050  call 0300
+	// 0300  jmp 0300
+	WriteCode(0x0050, {0xE8, 0xAD, 0x02});
+	WriteCode(0x0300, {0xEB, 0xFE});
+	SetPosition(0x0110, MiddleFrame - 4, MiddleFrame);
+
+	const auto backtrace = DEBUG_Backtrace(2);
+	ASSERT_EQ(backtrace.frames.size(), 2u);
 	EXPECT_FALSE(backtrace.frames[1].high_confidence);
 }
 

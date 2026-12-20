@@ -3,6 +3,7 @@
 //
 
 #include "private/debug_call.h"
+#include "private/json_int.h"
 
 #include "webserver.h"
 
@@ -32,27 +33,6 @@ void reject_unknown_keys(const json& j, const std::set<std::string_view>& allowe
 			                            key + "'");
 		}
 	}
-}
-
-int64_t require_int(const json& j, const char* key, const int64_t min_value,
-                    const int64_t max_value)
-{
-	if (!j.contains(key) || !j[key].is_number_integer()) {
-		throw std::invalid_argument(std::string(key) + " must be an integer");
-	}
-	const auto v = j[key].get<int64_t>();
-	if (v < min_value || v > max_value) {
-		throw std::invalid_argument(std::string(key) + " must be " +
-		                            std::to_string(min_value) + ".." +
-		                            std::to_string(max_value));
-	}
-	return v;
-}
-
-int64_t optional_int(const json& j, const char* key, const int64_t fallback,
-                     const int64_t min_value, const int64_t max_value)
-{
-	return j.contains(key) ? require_int(j, key, min_value, max_value) : fallback;
 }
 
 DebugCall::Case parse_case(const json& c, const std::string& where, size_t& patch_bytes)
@@ -100,8 +80,7 @@ DebugCall::Case parse_case(const json& c, const std::string& where, size_t& patc
 			}
 			reject_unknown_keys(p, {"address", "data"}, where + ".memory[]");
 			DebugCall::MemoryPatch patch = {};
-			patch.address = static_cast<uint32_t>(require_int(
-			        p, "address", 0, std::numeric_limits<uint32_t>::max()));
+			patch.address = RequireJsonInt<uint32_t>(p, "address");
 			if (!p.contains("data") || !p["data"].is_string()) {
 				throw std::invalid_argument(
 				        where + ".memory[].data must be base64");
@@ -141,9 +120,10 @@ DebugCall::Range parse_range(const json& r)
 	} else {
 		throw std::invalid_argument("ranges[].space must be 'ram' or 'vram'");
 	}
-	const auto start =
-	        require_int(r, "start", 0, std::numeric_limits<uint32_t>::max());
-	const auto end = require_int(r, "end", 1, std::numeric_limits<uint32_t>::max());
+	const auto start = RequireJsonInt<int64_t>(
+	        r, "start", 0, std::numeric_limits<uint32_t>::max());
+	const auto end = RequireJsonInt<int64_t>(
+	        r, "end", 1, std::numeric_limits<uint32_t>::max());
 	if (end <= start || end - start > MaxCallRangeBytes) {
 		throw std::invalid_argument(
 		        "ranges[]: end must be above start and the range at most " +
@@ -198,11 +178,11 @@ DebugCall::Request ParseDebugCallRequest(const json& j)
 		        "kind must be 'near16', 'far16' or 'near32'");
 	}
 	req.kind = *kind;
-	req.segment = static_cast<uint16_t>(require_int(j, "segment", 0, 0xffff));
+	req.segment              = RequireJsonInt<uint16_t>(j, "segment");
 	const int64_t max_offset = req.kind == DebugCall::CallKind::Near32
 	                                 ? std::numeric_limits<uint32_t>::max()
 	                                 : 0xffff;
-	req.offset = static_cast<uint32_t>(require_int(j, "offset", 0, max_offset));
+	req.offset = RequireJsonInt<uint32_t>(j, "offset", 0, max_offset);
 	if (j.contains("return")) {
 		const auto mode = j["return"].is_string()
 		                        ? DebugCall::ParseReturnMode(
@@ -219,8 +199,7 @@ DebugCall::Request ParseDebugCallRequest(const json& j)
 			throw std::invalid_argument(
 			        "stub_offset only applies to kind 'near16'");
 		}
-		req.stub_offset = static_cast<uint16_t>(
-		        require_int(j, "stub_offset", 0, 0xfffc));
+		req.stub_offset = RequireJsonInt<uint16_t>(j, "stub_offset", 0, 0xfffc);
 	}
 
 	size_t patch_bytes = 0;
@@ -265,11 +244,12 @@ DebugCall::Request ParseDebugCallRequest(const json& j)
 		}
 	}
 
-	req.max_cycles = optional_int(j, "max_cycles", req.max_cycles, 1, MaxCallCycles);
-	req.max_diff_bytes = optional_int(
+	req.max_cycles = OptionalJsonInt<int64_t>(
+	        j, "max_cycles", req.max_cycles, 1, MaxCallCycles);
+	req.max_diff_bytes = OptionalJsonInt<int64_t>(
 	        j, "max_diff_bytes", req.max_diff_bytes, 0, MaxCallRangeBytes);
-	req.timeout_ms = static_cast<int>(
-	        optional_int(j, "timeout_ms", req.timeout_ms, 1, MaxCallTimeoutMs));
+	req.timeout_ms = OptionalJsonInt<int>(
+	        j, "timeout_ms", req.timeout_ms, 1, MaxCallTimeoutMs);
 	if (j.contains("timers")) {
 		if (!j["timers"].is_boolean()) {
 			throw std::invalid_argument("timers must be a boolean");

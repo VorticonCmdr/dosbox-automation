@@ -12,6 +12,19 @@
 #include "json/json.h"
 
 #if C_DEBUGGER
+#include <stdexcept>
+
+#include "cpu/cpu.h"
+#include "cpu/paging.h"
+#include "cpu/registers.h"
+#include "debugger/debugger.h"
+#include "debugger/debugger_call.h"
+#include "dos/dos.h"
+#include "dosbox_test_fixture.h"
+#include "hardware/memory.h"
+#endif
+
+#if C_DEBUGGER
 
 using DebugCall::DescribeUnrestored;
 using DebugCall::DiffBytes;
@@ -282,6 +295,127 @@ TEST(DebugCallParse, CapsResponseSize)
 	EXPECT_THROW(ParseDebugCallRequest(j), std::invalid_argument);
 	j["max_diff_bytes"] = 1 << 19;
 	EXPECT_NO_THROW(ParseDebugCallRequest(j));
+}
+
+// -- The cleanup around a case, without a routine to call
+//
+// Run() needs the debugger paused, which takes the main loop. The guards
+// it relies on do not, and they are what has to hold when a host-side
+// handler throws in the middle of a routine.
+
+class DebugCallGuardTest : public DOSBoxTestFixture {
+protected:
+	static constexpr uint16_t Segment = 0x2000;
+	static constexpr uint32_t Offset  = 0x0100;
+	static constexpr PhysPt Address   = (Segment << 4) + Offset;
+	static constexpr uint8_t Nop      = 0x90;
+
+	// A page directory without a single present entry
+	static constexpr PhysPt EmptyPageDirectory = 0x30000;
+
+	void SetUp() override
+	{
+		DOSBoxTestFixture::SetUp();
+		DEBUG_DeleteAllBreakpoints();
+		mem_writeb(Address, Nop);
+	}
+
+	void TearDown() override
+	{
+		DebugCall::active = false;
+		PAGING_Enable(false);
+		DEBUG_DeleteAllBreakpoints();
+		DOSBoxTestFixture::TearDown();
+	}
+
+	static Bitu OtherLoop()
+	{
+		return 1;
+	}
+};
+
+TEST_F(DebugCallGuardTest, MachineComesBackWhenTheBodyThrows)
+{
+	constexpr uint32_t EaxBefore   = 0x11111111;
+	constexpr uint16_t ErrorBefore = 5;
+	reg_eax                        = EaxBefore;
+	dos.errorcode                  = ErrorBefore;
+	const auto loop_before         = DOSBOX_GetLoop();
+	const auto decoder_before      = cpudecoder;
+
+	const auto body = [] {
+		reg_eax = 0x22222222;
+		mem_writeb(Address, 0x40);
+		dos.errorcode     = 18;
+		DebugCall::active = true;
+		cpudecoder        = &CPU_Core_Normal_Run;
+		DOSBOX_SetLoop(&OtherLoop);
+		throw std::runtime_error("handler failed");
+	};
+	EXPECT_THROW(DebugCall::RunGuarded(body), std::runtime_error);
+
+	EXPECT_EQ(reg_eax, EaxBefore);
+	EXPECT_EQ(mem_readb(Address), Nop);
+	EXPECT_EQ(dos.errorcode, ErrorBefore);
+	EXPECT_FALSE(DebugCall::active);
+	EXPECT_EQ(DOSBOX_GetLoop(), loop_before);
+	EXPECT_EQ(cpudecoder, decoder_before);
+}
+
+TEST_F(DebugCallGuardTest, BreakpointsAreOutOfTheWayAndComeBack)
+{
+	// The fixture's guest is not paused, so this one is armed
+	ASSERT_TRUE(DEBUG_AddExecuteBreakpoint(Segment, Offset).has_value());
+	ASSERT_TRUE(DEBUG_ListBreakpoints().front().active);
+
+	bool was_armed_inside    = true;
+	uint8_t code_seen_inside = 0;
+	DebugCall::RunGuarded([&] {
+		was_armed_inside = DEBUG_ListBreakpoints().front().active;
+		code_seen_inside = mem_readb(Address);
+	});
+	EXPECT_FALSE(was_armed_inside);
+	EXPECT_EQ(code_seen_inside, Nop);
+	EXPECT_TRUE(DEBUG_ListBreakpoints().front().active);
+
+	EXPECT_THROW(DebugCall::RunGuarded([] {
+		             throw std::runtime_error("handler failed");
+	             }),
+	             std::runtime_error);
+	EXPECT_TRUE(DEBUG_ListBreakpoints().front().active);
+#if !C_HEAVY_DEBUGGER
+	// The snapshot was taken without the patch and restoring it must
+	// not be the last word
+	constexpr uint8_t Int3 = 0xCC;
+	EXPECT_EQ(mem_readb(Address), Int3);
+#endif
+}
+
+TEST_F(DebugCallGuardTest, PagingSwitchComesBack)
+{
+	constexpr uint32_t Cr2Before = 0x00012345;
+	ASSERT_FALSE(PAGING_Enabled());
+	const auto cr3_before = paging.cr3;
+	paging.cr2            = Cr2Before;
+
+	bool was_paging_inside = false;
+	DebugCall::RunGuarded([&] {
+		for (PhysPt i = 0; i < 4096; i += 4) {
+			phys_writed(EmptyPageDirectory + i, 0);
+		}
+		PAGING_SetDirBase(EmptyPageDirectory);
+		PAGING_Enable(true);
+		paging.cr2        = 0xDEAD0000;
+		was_paging_inside = PAGING_Enabled();
+	});
+
+	EXPECT_TRUE(was_paging_inside);
+	EXPECT_FALSE(PAGING_Enabled());
+	EXPECT_EQ(paging.cr3, cr3_before);
+	EXPECT_EQ(paging.cr2, Cr2Before);
+	// Nothing of the routine's mapping is left in the TLB: with it,
+	// this address had no page
+	EXPECT_EQ(mem_readb(Address), Nop);
 }
 
 } // namespace

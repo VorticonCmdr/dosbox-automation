@@ -715,7 +715,23 @@ private:
 	std::vector<uint64_t> armed = {};
 };
 
+// One for the whole process, see take_snapshot()
+Snapshot& shared_snapshot()
+{
+	static Snapshot snapshot = {};
+	return snapshot;
+}
+
 } // namespace
+
+void RunGuarded(const std::function<void()>& body)
+{
+	const BreakpointRearmer rearmer;
+	auto& snapshot = shared_snapshot();
+	take_snapshot(snapshot);
+	const CaseRestorer restorer(snapshot);
+	body();
+}
 
 std::optional<CallKind> ParseCallKind(const std::string_view name)
 {
@@ -912,7 +928,7 @@ std::vector<CaseResult> Run(const Request& req, std::string& error)
 	ensure_sentinel();
 
 	const BreakpointRearmer rearmer;
-	static Snapshot snap = {};
+	auto& snap = shared_snapshot();
 	take_snapshot(snap);
 
 	state            = {};

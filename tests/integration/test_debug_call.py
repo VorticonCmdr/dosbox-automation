@@ -3,8 +3,9 @@
 Small hand-assembled real-mode routines are written into a DOS memory block,
 the debugger is paused, and each routine is called through the route. Checks
 the result registers and memory diffs, that the machine is exactly as before
-afterwards, that DOS answers the routine's INT 21h, that port I/O is
-reported as unrestored, and that a routine that never returns fails cleanly.
+afterwards (DOS's last error code included), that DOS answers the routine's
+INT 21h, that port I/O is reported as unrestored, and that a routine that
+never returns fails cleanly.
 Needs a binary built with the debugger (build-debugger/).
 """
 import base64
@@ -29,8 +30,18 @@ WAIT_TICK_RETF = bytes.fromhex("B840008EC0268B1E6C00263B1E6C0074F9CB")
 # mov ah,3Bh ; mov dx,0800h ; int 21h ; retf   (DOS chdir to DS:0800)
 CHDIR_RETF = bytes.fromhex("B43BBA0008CD21CB")
 
+# mov ah,59h ; xor bx,bx ; int 21h ; retf   (DOS get extended error: AX = last error)
+GET_ERROR_RETF = bytes.fromhex("B45931DBCD21CB")
+# mov ah,3Eh ; mov bx,0FFFFh ; int 21h ; retf   (DOS close of a handle that is not open)
+CLOSE_BAD_RETF = bytes.fromhex("B43EBBFFFFCD21CB")
+# mov ax,3D00h ; mov dx,0D00h ; int 21h ; retf   (DOS open of DS:0D00, a file that is not there)
+OPEN_MISSING_RETF = bytes.fromhex("B8003DBA000DCD21CB")
+
 OFF_BOX_RETF, OFF_BOX_RET, OFF_GETTIME, OFF_OUT, OFF_SPIN = 0x100, 0x200, 0x300, 0x400, 0x500
 OFF_STACK_ARG, OFF_CHDIR, OFF_PATH, OFF_WAIT_TICK = 0x600, 0x700, 0x800, 0x900
+OFF_GET_ERROR, OFF_CLOSE_BAD, OFF_OPEN_MISSING, OFF_MISSING_NAME = 0xA00, 0xB00, 0xC00, 0xD00
+DOS_FILE_NOT_FOUND, DOS_INVALID_HANDLE = 2, 6
+CARRY_FLAG = 0x1
 COUNTER = 0x2000
 BLOCK_BYTES = 0x3000
 
@@ -49,7 +60,9 @@ def routines(dosbox):
     assert base % 16 == 0
     for off, code in ((OFF_BOX_RETF, BOX_RETF), (OFF_BOX_RET, BOX_RET), (OFF_GETTIME, GETTIME_RETF),
                       (OFF_OUT, OUT_RETF), (OFF_SPIN, SPIN), (OFF_STACK_ARG, STACK_ARG_RETF),
-                      (OFF_CHDIR, CHDIR_RETF), (OFF_PATH, b"\\\0"), (OFF_WAIT_TICK, WAIT_TICK_RETF)):
+                      (OFF_CHDIR, CHDIR_RETF), (OFF_PATH, b"\\\0"), (OFF_WAIT_TICK, WAIT_TICK_RETF),
+                      (OFF_GET_ERROR, GET_ERROR_RETF), (OFF_CLOSE_BAD, CLOSE_BAD_RETF),
+                      (OFF_OPEN_MISSING, OPEN_MISSING_RETF), (OFF_MISSING_NAME, b"\\NOSUCH.FIL\0")):
         w = dosbox._put(f"/api/v1/memory/{base + off}", json={"data": b64(code)})
         assert w.status_code == 200, w.text
     zero = dosbox._put(f"/api/v1/memory/{base + COUNTER}", json={"data": b64(b"\0\0")})
@@ -208,6 +221,32 @@ def test_dos_calls_outside_the_allow_list_are_unrestored(dosbox, routines):
     (ok,) = call(dosbox, {"kind": "far16", "segment": seg, "offset": OFF_GETTIME}).json()["results"]
     assert {"handler": "DOS Int 21", "ah": 0x2C, "count": 1} in ok["handlers"]
     assert ok["unrestored"] == []
+
+
+def last_dos_error(dosbox, seg):
+    (res,) = call(dosbox, {"kind": "far16", "segment": seg, "offset": OFF_GET_ERROR}).json()["results"]
+    assert res["returned"], res
+    return res["registers"]["eax"] & 0xFFFF
+
+
+def test_dos_error_code_is_restored(dosbox, routines):
+    seg, _ = routines
+    before = last_dos_error(dosbox, seg)
+    # A DOS call that fails with a code other than the one already there
+    offset, expected = ((OFF_CLOSE_BAD, DOS_INVALID_HANDLE) if before != DOS_INVALID_HANDLE
+                        else (OFF_OPEN_MISSING, DOS_FILE_NOT_FOUND))
+    case = {"registers": {"ds": seg}}
+
+    # Twice in one request: the second case starts from the snapshot too
+    failed = call(dosbox, {"kind": "far16", "segment": seg, "offset": offset,
+                           "cases": [case, case]}).json()["results"]
+    assert len(failed) == 2
+    for res in failed:
+        assert res["returned"], res
+        assert res["registers"]["eflags"] & CARRY_FLAG
+        assert res["registers"]["eax"] & 0xFFFF == expected
+
+    assert last_dos_error(dosbox, seg) == before
 
 
 def test_timers_let_code_wait_on_the_timer(dosbox, routines):

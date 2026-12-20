@@ -110,6 +110,9 @@ static UINT8 must_do_size;   /* used with size of operand */
 static int wordop;           /* dealing with word or byte operand */
 
 static int instruction_offset;
+// What instruction_offset counts from: 0 when it is an IP, the segment's
+// base when it is a linear address.
+static UINT32 ip_base = 0;
 //static UINT16 instruction_segment;
 
 static char* ubufs;           /* start of buffer */
@@ -480,6 +483,29 @@ static char *addr_to_hex(UINT32 addr, int splitup) {
 static PhysPt getbyte_mac;
 static PhysPt startPtr;
 
+static int instruction_size()
+{
+	return (int)getbyte_mac - (int)startPtr;
+}
+
+// Where a relative branch goes, in the terms of instruction_offset. With a
+// 16-bit operand size the CPU loads IP and not EIP, so the target wraps
+// inside the 64K of the code segment: a jump at FFFE to $+10 lands on 0010,
+// not on 10010. An instruction that does not lie in those 64K itself (a
+// caller disassembling at a plain linear address) has no IP to wrap, and
+// keeps the plain sum.
+static UINT32 branch_target(const INT32 displacement)
+{
+	constexpr UINT32 IpMask = 0xFFFF;
+
+	const UINT32 from   = (UINT32)instruction_offset;
+	const UINT32 linear = from + (UINT32)instruction_size() + (UINT32)displacement;
+	if (opsize != 16 || from - ip_base > IpMask) {
+		return linear;
+	}
+	return ip_base + ((linear - ip_base) & IpMask);
+}
+
 // Set when a byte of the instruction could not be read
 static bool hit_unreadable_byte = false;
 
@@ -504,13 +530,19 @@ static UINT8 getbyte()
 		return 0;
 	}
 	const PhysPt address = getbyte_mac++;
-	if (const auto it = patched_bytes.find(address); it != patched_bytes.end()) {
-		return it->second;
-	}
-	const auto byte = Webserver::GuestMemory::ReadByte(address);
+	const auto byte      = Webserver::GuestMemory::ReadByte(address);
 	if (!byte) {
 		hit_unreadable_byte = true;
 		return 0;
+	}
+	// Only a 0xCC can be a breakpoint's. Anything else at a patched
+	// address is code the guest has written there since.
+	constexpr UINT8 Int3Opcode = 0xCC;
+	if (*byte == Int3Opcode) {
+		if (const auto it = patched_bytes.find(address);
+		    it != patched_bytes.end()) {
+			return it->second;
+		}
 	}
 	return *byte;
 }
@@ -882,8 +914,6 @@ static void floating_point(int e1)
 /*------------------------------------------------------------------------*/
 /* Main table driver                                                      */
 
-#define INSTRUCTION_SIZE (int)getbyte_mac - (int)startPtr
-
 static void percent(char type, char subtype)
 {
   INT32 vofs = 0;
@@ -926,13 +956,13 @@ static void percent(char type, char subtype)
        switch (bytes(subtype)) {              /* sizeof offset value */
        case 1:
             vofs = (INT8)getbyte();
-			name = addr_to_hex(vofs+instruction_offset+INSTRUCTION_SIZE,0);
+			name = addr_to_hex(branch_target(vofs),0);
             break;
        case 2:
             vofs = getbyte();
             vofs += getbyte()<<8;
             vofs = (INT16)vofs;
-			name = addr_to_hex(vofs+instruction_offset+INSTRUCTION_SIZE,0);
+			name = addr_to_hex(branch_target(vofs),0);
             break;
 			/* i386 */
        case 4:
@@ -940,12 +970,11 @@ static void percent(char type, char subtype)
             vofs |= (UINT32)getbyte() << 8;
             vofs |= (UINT32)getbyte() << 16;
             vofs |= (UINT32)getbyte() << 24;
-			name = addr_to_hex(vofs+instruction_offset+INSTRUCTION_SIZE,(addrsize == 32)?0:1);
+			name = addr_to_hex(branch_target(vofs),(addrsize == 32)?0:1);
             break;
        }
        has_relative_target  = true;
-       last_relative_target = static_cast<Bitu>(
-	       static_cast<UINT32>(vofs + instruction_offset + INSTRUCTION_SIZE));
+       last_relative_target = static_cast<Bitu>(branch_target(vofs));
        if (vofs < 0) {
 	       uprintf("%s ($-%x)", name, -vofs);
        } else {
@@ -1139,12 +1168,14 @@ static void ua_str(char const *str)
   }
 }
 
-Bitu DasmI386(char* buffer, size_t buffer_size, PhysPt pc, Bitu cur_ip, bool bit32)
+Bitu DasmI386(char* buffer, size_t buffer_size, PhysPt pc, Bitu cur_ip,
+              bool bit32, uint32_t cur_ip_base)
 {
   	Bitu c;
 
 
 	instruction_offset = cur_ip;
+	ip_base            = cur_ip_base;
 	/* input buffer */
 	startPtr	= pc;
 	getbyte_mac = pc;

@@ -910,12 +910,13 @@ void CPU_Interrupt(Bitu num, Bitu type, Bitu oldeip)
 //		E_Exit("Call to interrupt 0xCD this is BAD");
 #endif
 		break;
-	case 0x03:
-		if (DEBUG_Breakpoint()) {
-			CPU_Cycles = 0;
-			return;
-		}
 	};
+	// No breakpoint check for INT 3 here. A match can only be acted on
+	// by a core that returns debugCallback, and the cores that can
+	// (normal, simple, prefetch, full) have asked DEBUG_Breakpoint
+	// themselves by now. A match found from here never entered the
+	// debugger: the hit was counted, every breakpoint disarmed, and the
+	// guest ran on without them.
 #endif
 	if (!cpu.pmode) {
 		/* Save everything on a 16-bit stack */

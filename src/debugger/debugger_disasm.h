@@ -22,9 +22,16 @@
 // address size. Returns the number of bytes the instruction occupies (at
 // least 1, even for an unrecognized opcode, which decodes as `db xx`).
 //
+// A branch with a 16-bit operand size wraps inside its 64K segment, in the
+// text and in DasmLastRelativeTarget() alike. cur_ip_base tells where that
+// segment starts in the terms of cur_ip: 0 when cur_ip is the IP itself,
+// the segment's linear base when cur_ip is a linear address. No wrap is
+// applied when cur_ip lies more than 64K above it.
+//
 // Reading the instruction never faults the guest, and an armed breakpoint's
 // 0xCC decodes as the byte it replaced.
-Bitu DasmI386(char* buffer, size_t buffer_size, PhysPt pc, Bitu cur_ip, bool bit32);
+Bitu DasmI386(char* buffer, size_t buffer_size, PhysPt pc, Bitu cur_ip,
+              bool bit32, uint32_t cur_ip_base = 0);
 
 // The most guest bytes one DasmI386 call reads, starting at pc.
 constexpr uint32_t DasmMaxInstructionBytes = 32;

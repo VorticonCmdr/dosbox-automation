@@ -65,10 +65,77 @@ uint64_t StackAddress(const uint32_t offset)
 
 // A near call found to end right at a return address. For a direct call
 // (E8) the offset it calls is known, which is where the called routine
-// starts.
+// starts, unless the call goes to a thunk (see RoutineStart).
 struct NearCallSite {
 	std::optional<uint32_t> target_offset = {};
 };
+
+bool ReadCode(uint64_t address, std::span<uint8_t> out);
+
+// How many jumps in a row are followed from a call target
+constexpr int MaxThunkHops = 4;
+
+// Where the routine a call to `offset` runs really starts. Linkers, overlay
+// managers and import tables put a bare jump in between: the call goes to
+// the jump, which may sit anywhere, and the routine is where the jump
+// leads. Comparing the PC with the address of the jump says nothing about
+// which routine the PC is in.
+//
+// Nothing when the jump is indirect or leaves the segment: the routine
+// then starts somewhere this cannot tell.
+std::optional<uint32_t> RoutineStart(const uint16_t segment, uint32_t offset,
+                                     const bool bit32)
+{
+	constexpr uint8_t OpJmpShort    = 0xEB;
+	constexpr uint8_t OpJmpNear     = 0xE9;
+	constexpr uint8_t OpJmpFar      = 0xEA;
+	constexpr uint8_t OpGroup5      = 0xFF;
+	constexpr uint8_t ModRmRegShift = 3;
+	constexpr uint8_t ModRmRegMask  = 7;
+	constexpr uint8_t Group5JmpNear = 4;
+	constexpr uint8_t Group5JmpFar  = 5;
+
+	const uint32_t ip_mask = bit32 ? 0xFFFFFFFF : 0xFFFF;
+	for (int hop = 0; hop < MaxThunkHops; ++hop) {
+		// The longest of these is E9 with a 32-bit displacement
+		std::array<uint8_t, 5> code = {};
+		if (!ReadCode(CodeAddress(segment, offset), code)) {
+			return offset;
+		}
+		uint32_t next        = 0;
+		int32_t displacement = 0;
+		switch (code[0]) {
+		case OpJmpShort:
+			next         = offset + 2;
+			displacement = static_cast<int8_t>(code[1]);
+			break;
+		case OpJmpNear:
+			if (bit32) {
+				next         = offset + 5;
+				displacement = static_cast<int32_t>(
+				        code[1] | (code[2] << 8) | (code[3] << 16) |
+				        (static_cast<uint32_t>(code[4]) << 24));
+			} else {
+				next         = offset + 3;
+				displacement = static_cast<int16_t>(
+				        code[1] | (code[2] << 8));
+			}
+			break;
+		case OpJmpFar: return std::nullopt;
+		case OpGroup5: {
+			const auto operation = (code[1] >> ModRmRegShift) &
+			                       ModRmRegMask;
+			if (operation == Group5JmpNear || operation == Group5JmpFar) {
+				return std::nullopt;
+			}
+			return offset;
+		}
+		default: return offset;
+		}
+		offset = (next + static_cast<uint32_t>(displacement)) & ip_mask;
+	}
+	return offset;
+}
 
 // Backward-decodes candidate call sites ending exactly at return_offset
 // within `segment`, confirming a *near* call only - far calls (the CS
@@ -145,9 +212,11 @@ std::optional<NearCallSite> ConfirmNearCallSite(const uint16_t segment,
 			// call wraps inside the segment.
 			const auto target = static_cast<uint32_t>(
 			        DasmLastRelativeTarget());
-			site.target_offset = (DasmLastOperandSize() == 16)
-			                           ? (target & 0xFFFF)
-			                           : target;
+			site.target_offset = RoutineStart(segment,
+			                                  (DasmLastOperandSize() == 16)
+			                                          ? (target & 0xFFFF)
+			                                          : target,
+			                                  bit32);
 		}
 		return site;
 	}
@@ -183,9 +252,13 @@ bool ReadCode(const uint64_t address, const std::span<uint8_t> out)
 		return false;
 	}
 	const auto end = static_cast<PhysPt>(linear + out.size());
+	constexpr uint8_t Int3Opcode = 0xCC;
 	for (const auto& [patched, original] :
 	     DEBUG_GetOriginalBytesInRange(linear, end)) {
-		out[patched - linear] = original;
+		// Anything but 0xCC is code the guest wrote there since
+		if (out[patched - linear] == Int3Opcode) {
+			out[patched - linear] = original;
+		}
 	}
 	return true;
 }
