@@ -3323,7 +3323,7 @@
         "operationId": "debugStep",
         "responses": {
           "200": {
-            "description": "Stepped. status is 'not_paused' when the emulator wasn't stopped to begin with.",
+            "description": "Stepped. status is 'not_paused' when the emulator wasn't stopped to begin with, and 'pending' (no stop) when the step's stop was not published within the wait window - poll GET /debug/wait?since_stop_id=resumed_from_stop_id. A burst that runs into a breakpoint ends early with stop reason 'breakpoint'.",
             "content": {
               "application/json": {
                 "example": {
@@ -3355,7 +3355,7 @@
         "operationId": "debugStepOver",
         "responses": {
           "200": {
-            "description": "Armed a one-shot breakpoint past the current instruction, or fell back to a plain step when the current instruction isn't one of call/int/loop/rep. stop is only present when a step was published synchronously by this call - otherwise poll GET /debug/wait?since_stop_id=resumed_from_stop_id.",
+            "description": "Armed a one-shot breakpoint past the current instruction, or fell back to a plain step when the current instruction isn't one of call/int/loop/rep. stop is only present for the plain-step fallback once its stop was published (status 'pending' if it was not in time) - otherwise poll GET /debug/wait?since_stop_id=resumed_from_stop_id.",
             "content": {
               "application/json": {
                 "example": {

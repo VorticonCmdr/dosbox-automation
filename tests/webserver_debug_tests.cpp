@@ -6,8 +6,15 @@
 
 #include <gtest/gtest.h>
 #include <string>
+#include <vector>
 
 #include "json/json.h"
+
+#if C_DEBUGGER
+#include "cpu/paging.h"
+#include "dosbox_test_fixture.h"
+#include "hardware/memory.h"
+#endif
 
 using Webserver::DebugAddBreakpointCommand;
 using Webserver::DebugAddWatchCommand;
@@ -525,6 +532,150 @@ TEST(WebserverDebugValidation, StepRejectsCountAboveMax)
 	httplib::Response res;
 	EXPECT_THROW(DebugStepCommand::Post(req, res), std::invalid_argument);
 }
+
+// -- Breakpoint arming against real guest memory. The run entry points
+// themselves (continue, step, the skip of a conditional hit) need the
+// debugger loop and a CPU executing guest code; tests/integration/
+// test_debug_run.py covers those against a live instance.
+
+TEST(DebugRunRequests, RefusedWhenNotPaused)
+{
+	const auto breakpoints_before = DEBUG_ListBreakpoints().size();
+
+	EXPECT_FALSE(DEBUG_Resume());
+	EXPECT_FALSE(DEBUG_SingleStep());
+	EXPECT_FALSE(DEBUG_StepOver());
+	EXPECT_FALSE(DEBUG_StepOut());
+	EXPECT_FALSE(DEBUG_RunToAddress(0x2000, 0x0100));
+
+	// A refused run-to must not leave its one-shot breakpoint behind
+	EXPECT_EQ(DEBUG_ListBreakpoints().size(), breakpoints_before);
+	EXPECT_FALSE(DEBUG_IsDebugging());
+}
+
+#if !C_HEAVY_DEBUGGER
+
+class DebugBreakpointArmingTest : public DOSBoxTestFixture {
+protected:
+	static constexpr uint16_t Segment = 0x2000;
+	static constexpr uint32_t Offset  = 0x0100;
+	static constexpr PhysPt Address   = (Segment << 4) + Offset;
+	static constexpr uint8_t Nop      = 0x90;
+	static constexpr uint8_t Int3     = 0xCC;
+
+	// A page directory without a single present entry: with paging on,
+	// every linear address is unmapped.
+	static constexpr PhysPt EmptyPageDirectory = 0x30000;
+
+	void SetUp() override
+	{
+		DOSBoxTestFixture::SetUp();
+		DEBUG_DeleteAllBreakpoints();
+		mem_writeb(Address, Nop);
+	}
+
+	void TearDown() override
+	{
+		PAGING_Enable(false);
+		DEBUG_DeleteAllBreakpoints();
+		DOSBoxTestFixture::TearDown();
+	}
+
+	static void UnmapEverything()
+	{
+		for (PhysPt i = 0; i < 4096; i += 4) {
+			phys_writed(EmptyPageDirectory + i, 0);
+		}
+		PAGING_SetDirBase(EmptyPageDirectory);
+		PAGING_Enable(true);
+	}
+
+	static uint64_t AddBreakpoint()
+	{
+		DEBUG_AddExecuteBreakpoint(Segment, Offset);
+		// New breakpoints go to the front of the list
+		return DEBUG_ListBreakpoints().front().id;
+	}
+};
+
+TEST_F(DebugBreakpointArmingTest, AddingDoesNotPatchArmingDoes)
+{
+	const auto id = AddBreakpoint();
+	EXPECT_FALSE(DEBUG_ListBreakpoints().front().active);
+	EXPECT_EQ(mem_readb(Address), Nop);
+
+	DEBUG_RearmBreakpoints({id});
+	EXPECT_TRUE(DEBUG_ListBreakpoints().front().active);
+	EXPECT_EQ(mem_readb(Address), Int3);
+
+	const auto original = DEBUG_GetOriginalBytesInRange(Address, Address + 1);
+	ASSERT_EQ(original.count(Address), 1u);
+	EXPECT_EQ(original.at(Address), Nop);
+}
+
+TEST_F(DebugBreakpointArmingTest, DisarmingRestoresTheOriginalByte)
+{
+	const auto id = AddBreakpoint();
+	DEBUG_RearmBreakpoints({id});
+
+	EXPECT_EQ(DEBUG_DisarmBreakpoints(), std::vector<uint64_t>{id});
+	EXPECT_EQ(mem_readb(Address), Nop);
+	EXPECT_FALSE(DEBUG_ListBreakpoints().front().active);
+
+	// Disarming twice must not write a stale byte or report anything
+	EXPECT_TRUE(DEBUG_DisarmBreakpoints().empty());
+	EXPECT_EQ(mem_readb(Address), Nop);
+}
+
+TEST_F(DebugBreakpointArmingTest, TwoBreakpointsOnOneAddressShareThePatch)
+{
+	const auto first  = AddBreakpoint();
+	const auto second = AddBreakpoint();
+	DEBUG_RearmBreakpoints({first, second});
+	EXPECT_EQ(mem_readb(Address), Int3);
+
+	// The remaining one still needs the patch
+	EXPECT_TRUE(DEBUG_DeleteBreakpointById(second));
+	EXPECT_EQ(mem_readb(Address), Int3);
+
+	EXPECT_TRUE(DEBUG_DeleteBreakpointById(first));
+	EXPECT_EQ(mem_readb(Address), Nop);
+}
+
+// Arming used to read and write through the faulting accessors: on a
+// not-present page that raised a guest page fault from inside a Bridge
+// command, which never returns. It must leave the breakpoint unarmed.
+TEST_F(DebugBreakpointArmingTest, UnmappedPageStaysUnarmed)
+{
+	const auto id = AddBreakpoint();
+	UnmapEverything();
+
+	DEBUG_RearmBreakpoints({id});
+	EXPECT_FALSE(DEBUG_ListBreakpoints().front().active);
+	EXPECT_TRUE(DEBUG_DisarmBreakpoints().empty());
+
+	PAGING_Enable(false);
+	EXPECT_EQ(mem_readb(Address), Nop);
+}
+
+TEST_F(DebugBreakpointArmingTest, PatchOnAPageThatWentAwayIsRestoredLater)
+{
+	const auto id = AddBreakpoint();
+	DEBUG_RearmBreakpoints({id});
+	ASSERT_EQ(mem_readb(Address), Int3);
+
+	// Cannot be undone while the page is unmapped, and must not fault
+	UnmapEverything();
+	EXPECT_EQ(DEBUG_DisarmBreakpoints(), std::vector<uint64_t>{id});
+	EXPECT_FALSE(DEBUG_ListBreakpoints().front().active);
+
+	PAGING_Enable(false);
+	EXPECT_EQ(mem_readb(Address), Int3);
+	DEBUG_DisarmBreakpoints();
+	EXPECT_EQ(mem_readb(Address), Nop);
+}
+
+#endif // !C_HEAVY_DEBUGGER
 
 #endif // C_DEBUGGER
 

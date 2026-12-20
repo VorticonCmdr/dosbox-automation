@@ -347,6 +347,43 @@ DebugBreakpointCondition ParseCondition(const json& j)
 	return cond;
 }
 
+// A step is carried out by the debugger loop right after the Bridge pump
+// that accepted it (see DEBUG_SingleStep), so its stop does not exist yet
+// when the command completes. Wait for it here, on the web thread. It
+// normally shows up within one loop iteration; the timeout only matters
+// when the emulation thread is busy shutting down.
+constexpr uint32_t StepStopTimeoutMs = 2000;
+
+std::optional<DebugStopInfo> WaitForStepStop(const uint64_t since_stop_id)
+{
+	try {
+		auto result = DebugEvents::Instance().WaitFor(since_stop_id,
+		                                              StepStopTimeoutMs);
+		if (result.satisfied) {
+			return std::move(result.info);
+		}
+	} catch (const TooManyWaiters&) {
+		// Every wait slot is held by a debug/wait long poll. The step
+		// still happens; the client gets "pending" and polls for it.
+	}
+	return std::nullopt;
+}
+
+// Fills in the outcome of an accepted step: the stop it ended in, or
+// "pending" when that did not arrive in time and the client has to poll
+// debug/wait with resumed_from_stop_id.
+void AddStepOutcome(json& j, const uint64_t resumed_from_stop_id)
+{
+	if (const auto stop = WaitForStepStop(resumed_from_stop_id)) {
+		j["status"]    = "ok";
+		j["debugging"] = stop->debugging;
+		j["stop"]      = DebugStopToJson(*stop);
+	} else {
+		j["status"]    = "pending";
+		j["debugging"] = DEBUG_IsDebugging();
+	}
+}
+
 } // namespace
 
 void DebugStatusCommand::Execute()
@@ -391,11 +428,9 @@ void DebugPauseCommand::Post(const Request&, Response& res)
 
 void DebugContinueCommand::Execute()
 {
-	// Capture what we're resuming FROM before DEBUG_Resume() runs - it
-	// executes one instruction and arms breakpoints synchronously, but
-	// the actual next stop happens arbitrarily later, published by
-	// whatever runs next (DEBUG_Enable on a breakpoint hit, or nothing
-	// at all if it just keeps running).
+	// Capture what we're resuming FROM before DEBUG_Resume() runs - the
+	// next stop happens arbitrarily later, published by whatever causes
+	// it (a breakpoint hit, a pause), or never if it just keeps running.
 	resumed_from_stop_id = DebugEvents::Instance().Current().stop_id;
 	resumed              = DEBUG_Resume();
 	// Read back rather than assuming !resumed: DEBUG_Resume() returning
@@ -421,9 +456,10 @@ void DebugContinueCommand::Post(const Request&, Response& res)
 
 void DebugStepCommand::Execute()
 {
-	stepped   = DEBUG_SingleStep(count);
-	debugging = DEBUG_IsDebugging();
-	stop      = DebugEvents::Instance().Current();
+	stop                 = DebugEvents::Instance().Current();
+	resumed_from_stop_id = stop.stop_id;
+	stepped              = DEBUG_SingleStep(count);
+	debugging            = DEBUG_IsDebugging();
 }
 
 void DebugStepCommand::Post(const Request& req, Response& res)
@@ -443,21 +479,17 @@ void DebugStepCommand::Post(const Request& req, Response& res)
 	}
 
 	DebugStepCommand cmd(count);
-	// A single step uses the Bridge's own default; a multi-instruction
-	// burst gets the same raised deadline SearchMemoryCommand uses for
-	// its own bounded worst case (memory.cpp) - count is capped at
-	// DEBUG_MaxStepCount precisely so this stays a bounded wait, not an
-	// open-ended one, while the Bridge mutex is held for the whole call.
-	if (count > 1) {
-		cmd.WaitForCompletion(2000);
-	} else {
-		cmd.WaitForCompletion();
-	}
+	cmd.WaitForCompletion();
 
 	json j;
-	j["status"]    = cmd.stepped ? "ok" : "not_paused";
-	j["debugging"] = cmd.debugging;
-	j["stop"]      = DebugStopToJson(cmd.stop);
+	j["resumed_from_stop_id"] = cmd.resumed_from_stop_id;
+	if (cmd.stepped) {
+		AddStepOutcome(j, cmd.resumed_from_stop_id);
+	} else {
+		j["status"]    = "not_paused";
+		j["debugging"] = cmd.debugging;
+		j["stop"]      = DebugStopToJson(cmd.stop);
+	}
 	send_json(res, j);
 }
 
@@ -472,7 +504,6 @@ void DebugStepOverCommand::Execute()
 		stepped = DEBUG_SingleStep();
 	}
 	debugging = DEBUG_IsDebugging();
-	stop      = DebugEvents::Instance().Current();
 }
 
 void DebugStepOverCommand::Post(const Request&, Response& res)
@@ -481,20 +512,16 @@ void DebugStepOverCommand::Post(const Request&, Response& res)
 	cmd.WaitForCompletion();
 
 	json j;
-	j["status"] = (cmd.stepped_over || cmd.stepped) ? "ok" : "not_paused";
 	j["stepped_over"]         = cmd.stepped_over;
-	j["debugging"]            = cmd.debugging;
 	j["resumed_from_stop_id"] = cmd.resumed_from_stop_id;
-	// Only include stop when something was actually published during
-	// this call - the stepped fallback always publishes one, and the
-	// plant-and-resume path usually doesn't (the real stop happens later,
-	// poll debug/wait with resumed_from_stop_id), except in the rare case
-	// where the forced instruction itself hit a different already-armed
-	// breakpoint synchronously. Without this check, the field would
-	// otherwise silently carry a stale, unrelated prior stop on the
-	// common plant-and-resume path.
-	if (cmd.stop.stop_id != cmd.resumed_from_stop_id) {
-		j["stop"] = DebugStopToJson(cmd.stop);
+	if (cmd.stepped) {
+		// The plain-step fallback ends in a stop of its own. The
+		// plant-and-resume path does not: its stop happens later, poll
+		// debug/wait with resumed_from_stop_id.
+		AddStepOutcome(j, cmd.resumed_from_stop_id);
+	} else {
+		j["status"]    = cmd.stepped_over ? "ok" : "not_paused";
+		j["debugging"] = cmd.debugging;
 	}
 	send_json(res, j);
 }

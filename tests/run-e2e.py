@@ -29,6 +29,7 @@ Categories:
     openapi   openapi.json and doc-asset pre-auth exposure (test_openapi_docs.py)
     screen    Text-mode screen reading, route and per-machine (test_screen_text_route.py, test_screen_text_machines.py)
     graphics  Graphics mode switching (test_graphics_modes.py)
+    debug     Headless debugger: pause/continue/step and debug/call (test_debug_run.py, test_debug_call.py)
     helpers   Lua install-script generator unit tests, no live engine needed (test_e2e_helpers.py)
     e2e       Manifest-driven installer automation (test_e2e_installs.py)
     all       Everything (default)
@@ -61,6 +62,7 @@ CATEGORIES = {
     "openapi": ["test_openapi_docs.py"],
     "screen": ["test_screen_text_route.py", "test_screen_text_machines.py"],
     "graphics": ["test_graphics_modes.py"],
+    "debug": ["test_debug_run.py", "test_debug_call.py"],
     "helpers": ["test_e2e_helpers.py"],
     "e2e": ["test_e2e_installs.py"],
 }

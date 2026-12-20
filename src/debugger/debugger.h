@@ -35,15 +35,27 @@ void DEBUG_Enable(bool pressed);
 void DEBUG_CheckExecuteBreakpoint(uint16_t seg, uint32_t off);
 bool DEBUG_ExitLoop(void);
 bool DEBUG_IsDebugging();
+
+// Resume and step entry points for callers other than the interactive
+// debugger UI (the automation API). They only record the request and
+// return whether it was accepted (false when not paused, or when another
+// request is still waiting). The debugger loop carries it out right after
+// the Bridge pump that delivered it, so the instruction has not run yet
+// when these return. One rule holds for all of them: the instruction at
+// the current address executes for real, exactly once, also when a
+// breakpoint sits on it, and breakpoints are armed after that.
+//
+// After DEBUG_Resume the guest counts as running (DEBUG_IsDebugging() is
+// false) and the next stop is published by whatever causes it.
 bool DEBUG_Resume(void);
 
-// Runs `count` instructions (default 1) with breakpoints disarmed for the
-// burst - matches the interactive debugger's own numeric-run keys (1/5/6
-// etc.), not a new mechanism. Only breakpoints already active (patched
-// into memory by a prior continue/run) are honoured mid-burst; one added
-// since is invisible until the next continue. Capped by the caller at
-// DEBUG_MaxStepCount, since the whole call runs inside one Bridge Command
-// with the Bridge mutex held.
+// Runs `count` instructions (1..DEBUG_MaxStepCount) and stays paused. A
+// callback instruction (the stub behind an INT 21h, say) runs its handler
+// as part of the step. From the second instruction on a breakpoint ends
+// the burst early; that stop is published as "breakpoint", with the
+// instruction it sits on not yet executed. Everything else is published
+// as "step". The burst also ends early after a callback that ends a nested
+// machine loop. Callers wait for the stop like for any other.
 bool DEBUG_SingleStep(int32_t count = 1);
 constexpr int32_t DEBUG_MaxStepCount = 64;
 

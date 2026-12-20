@@ -64,7 +64,7 @@ struct DebugStopInfo {
 
 // Builds a full DebugStopInfo from live emulator state (registers, CPU
 // mode and core, 16 bytes at CS:EIP) and publishes it. Called from the
-// emulation thread (DEBUG_Enable, DEBUG_SingleStep) - callers only supply
+// emulation thread (the debugger's PublishStop) - callers only supply
 // the reason, whether the debugger is still paused (the caller already
 // knows this - it's the same state that decided the reason), and, for a
 // breakpoint-triggered stop, which breakpoint fired. Returns the assigned

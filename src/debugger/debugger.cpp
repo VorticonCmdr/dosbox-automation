@@ -16,6 +16,7 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "audio/mixer.h"
@@ -624,12 +625,24 @@ void CBreakpoint::Activate(bool _active)
 {
 #if !C_HEAVY_DEBUGGER
 	if (GetType() == BKPNT_PHYSICAL) {
+		// Checked accessors only: this runs from Bridge commands and
+		// from the debugger loop, where a guest page fault on a
+		// not-present page would start a nested machine loop instead
+		// of failing. A location that cannot be patched stays unarmed.
+		uint8_t data          = 0;
+		const bool unreadable = mem_readb_checked(location, &data);
 		if (_active) {
+			if (unreadable) {
+				active = false;
+				return;
+			}
 			// Set 0xCC and save old value
-			uint8_t data = mem_readb(location);
 			if (data != 0xCC) {
+				if (mem_writeb_checked(location, 0xCC)) {
+					active = false;
+					return;
+				}
 				oldData = data;
-				mem_writeb(location, 0xCC);
 			} else if (!active) {
 				// Another activate breakpoint is already here.
 				// Find it, and copy its oldData value
@@ -646,7 +659,10 @@ void CBreakpoint::Activate(bool _active)
 				}
 			}
 		} else {
-			if (mem_readb(location) == 0xCC) {
+			// An unreadable page keeps its 0xCC for now. oldData is
+			// kept as well, so a later deactivation with the page
+			// mapped again still restores the byte.
+			if (!unreadable && data == 0xCC) {
 				if (oldData == 0xCC) {
 					DEBUG_ShowMsg("DEBUG: Internal error while deactivating breakpoint.\n");
 				}
@@ -659,7 +675,7 @@ void CBreakpoint::Activate(bool _active)
 
 				// If so, remove 0xCC and set old value
 				if (!otherActive) {
-					mem_writeb(location, oldData);
+					mem_writeb_checked(location, oldData);
 				}
 			}
 		}
@@ -868,18 +884,14 @@ static Webserver::DebugStopBreakpoint ToDebugStopBreakpoint(const DebugBreakpoin
 // the same check). A plain file-static is safe here: every reader and
 // writer runs synchronously on the emulation thread.
 //
-// A match reaches this code from two structurally different places, and
-// only one of them means "a real, reportable breakpoint stop just
-// happened": the normal opcode-dispatch loop, where a match makes the
-// core return debugCallback, which the main loop (dosbox.cpp) routes
-// through DEBUG_EnableDebugger -> DEBUG_Enable - and DEBUG_Run's own
-// forced single-instruction execution (used by DEBUG_Resume and
-// DEBUG_SingleStep), where that same return value is simply discarded,
-// so a match there would never reach DEBUG_Enable at all. DEBUG_Resume
-// and DEBUG_SingleStep must each clear this themselves right after their
-// DEBUG_Run call for exactly that reason - left set, it would survive
-// undetected and get misattributed to a later, unrelated DEBUG_Enable
-// call (a manual pause reported as a breakpoint hit, with stale data).
+// A match leaves the matched instruction unexecuted and is consumed by
+// whoever ran the core: DEBUG_EnableDebugger for a hit in the running
+// guest (the core returns debugCallback and the loop dispatches it), or
+// StepGuest for a hit in the middle of a step burst. Both either report it
+// as the stop's breakpoint or, when a condition or ignore count says to
+// skip, run the instruction and carry on. A manual pause (DEBUG_Enable)
+// drops whatever is left here, so a match nobody consumed cannot be
+// reported as the reason for an unrelated stop.
 static std::optional<Webserver::DebugStopBreakpoint> pending_breakpoint_hit;
 
 // Checks if breakpoint is valid and should stop execution
@@ -2992,93 +3004,71 @@ int32_t DEBUG_Run(int32_t amount, bool quickexit)
 	return ret;
 }
 
-// DEBUG_Run's return value, when non-zero, is a callback id - the normal
-// opcode-dispatch loop (dosbox.cpp's normal_loop) and the interactive
-// debugger's own F5/F10/F11 handler (DEBUG_CheckKeys below) both route it
-// through Callback_Handlers, since that's how a breakpoint match reaches
-// debugCallback -> DEBUG_EnableDebugger -> DEBUG_Enable. DEBUG_Resume,
-// DEBUG_StepOver and DEBUG_RunToAddress each force exactly one
-// instruction via DEBUG_Run(1, false); without this dispatch, a match on
-// an already-armed breakpoint during that one instruction would be
-// silently dropped entirely - not just misattributed, but never reported
-// at all, leaving the emulator to run straight past a stop it should
-// have made while the caller is told the call succeeded. This is
-// reachable, not theoretical: a manual pause (DebugPauseCommand's
-// DEBUG_Enable) never deactivates breakpoints the way a real hit does,
-// so one armed by an earlier continue stays armed across it.
-static void DispatchDebugRunCallback(const int32_t ret)
+// What a headless client (the automation API) asked the paused debugger to
+// do next. The entry points below only record it. DEBUG_Loop carries it out
+// after the Bridge pump, the same way it acts on a key press: the
+// instruction to run may be a DOS or BIOS callback whose handler runs guest
+// code in a nested machine loop, and that loop pumps the Bridge again,
+// which cannot work from inside a Bridge command.
+struct RunRequest {
+	enum class Kind { None, Resume, Step };
+	Kind kind     = Kind::None;
+	int32_t steps = 0;
+};
+static RunRequest run_request = {};
+
+static bool CanAcceptRunRequest()
 {
-	if (ret > 0 && ret < CB_MAX) {
-		(*Callback_Handlers[ret])();
-	}
+	return debugging && run_request.kind == RunRequest::Kind::None;
 }
 
-// Resume/step entry points for callers other than the interactive debugger
-// UI (e.g. the automation API). Mirrors the F5/F11 key handlers in
-// DEBUG_CheckKeys() below, minus the ImGui redraw calls those do to show
-// "(Running)" before blocking -- callers here don't have a frame to draw.
+// The guest counts as running from here on, although its first instruction
+// only executes once DEBUG_Loop gets to the request.
+static void RequestResume()
+{
+	debugging        = false;
+	run_request.kind = RunRequest::Kind::Resume;
+}
+
 bool DEBUG_Resume(void)
 {
-	if (!debugging) {
+	if (!CanAcceptRunRequest()) {
 		return false;
 	}
-	debugging = false;
-	DispatchDebugRunCallback(DEBUG_Run(1, false));
-	// If the dispatch above matched a breakpoint, DEBUG_Enable already
-	// consumed and cleared pending_breakpoint_hit as part of reporting
-	// that stop - this is then a no-op. If nothing matched, it was
-	// already std::nullopt. Either way, nothing from this call's own
-	// forced instruction can survive to contaminate a later, unrelated
-	// stop.
-	pending_breakpoint_hit = std::nullopt;
+	RequestResume();
 	return true;
 }
 
 bool DEBUG_SingleStep(int32_t count)
 {
-	if (!debugging) {
+	if (!CanAcceptRunRequest() || count < 1 || count > DEBUG_MaxStepCount) {
 		return false;
 	}
-	exitLoop = false;
-	DEBUG_Run(count, true);
-	// Same reasoning as DEBUG_Resume above: a match set during this
-	// call's own forced instruction(s) is not this step's concern and
-	// must not survive to contaminate a later, unrelated stop. This
-	// applies just as much to count > 1: an already-armed breakpoint
-	// hit mid-burst still stops the CPU core's own dispatch loop early
-	// (see DEBUG_MaxStepCount's doc comment), but that match, like a
-	// single step's, was never routed through debugCallback either.
-	pending_breakpoint_hit = std::nullopt;
-	if (WEBSERVER_IsEnabled()) {
-		Webserver::PublishDebugStop("step", debugging, std::nullopt);
-	}
+	run_request.kind  = RunRequest::Kind::Step;
+	run_request.steps = count;
 	return true;
 }
 
 // See DEBUG_StepOver's declaration (debugger.h) for the caller-facing
-// contract. Mirrors the F10 key handler (DEBUG_CheckKeys below) exactly:
-// StepOver() plants the one-shot breakpoint and sets debugging=false,
-// then DEBUG_Run(1, false) both runs the call/int/loop/rep itself and
-// (via its quickexit=false branch) arms that breakpoint and leaves debug
-// mode - execution then continues in the background until the planted
-// breakpoint is hit, at which point the normal debugCallback ->
-// DEBUG_Enable chain reports it, same as any other breakpoint stop.
+// contract. Same as the F10 key handler (DEBUG_CheckKeys below):
+// StepOver() plants the one-shot breakpoint past the call/int/loop/rep,
+// then the guest is resumed and runs until that breakpoint (or any other)
+// is hit and reported through debugCallback -> DEBUG_EnableDebugger.
 bool DEBUG_StepOver()
 {
-	if (!debugging) {
+	if (!CanAcceptRunRequest()) {
 		return false;
 	}
 	if (!StepOver()) {
 		return false;
 	}
-	DispatchDebugRunCallback(DEBUG_Run(1, false));
-	pending_breakpoint_hit = std::nullopt;
+	RequestResume();
 	return true;
 }
 
 bool DEBUG_RunToAddress(const uint16_t seg, const uint32_t off)
 {
-	if (!debugging) {
+	if (!CanAcceptRunRequest()) {
 		return false;
 	}
 	// Don't add a temporary breakpoint if there's already one here -
@@ -3086,15 +3076,13 @@ bool DEBUG_RunToAddress(const uint16_t seg, const uint32_t off)
 	if (!CBreakpoint::FindPhysBreakpoint(seg, off, true)) {
 		CBreakpoint::AddBreakpoint(seg, off, true);
 	}
-	debugging = false;
-	DispatchDebugRunCallback(DEBUG_Run(1, false));
-	pending_breakpoint_hit = std::nullopt;
+	RequestResume();
 	return true;
 }
 
 bool DEBUG_StepOut()
 {
-	if (!debugging) {
+	if (!CanAcceptRunRequest()) {
 		return false;
 	}
 	// Only need the caller's frame (index 1) - DEBUG_Backtrace(2) is the
@@ -3109,7 +3097,7 @@ bool DEBUG_StepOut()
 
 // Breakpoints added here aren't armed immediately (matching the BP/BPINT
 // interactive commands): CBreakpoint::ActivateBreakpoints() only runs when
-// execution is resumed via DEBUG_Run(), i.e. on the next DEBUG_Resume().
+// execution is resumed, i.e. on the next DEBUG_Resume().
 void DEBUG_AddExecuteBreakpoint(uint16_t seg, uint32_t off, bool once,
                                 int32_t ignore_count,
                                 const DebugBreakpointCondition& condition)
@@ -3458,8 +3446,194 @@ uint32_t DEBUG_CheckKeys(void)
 	return ret;
 }
 
+// Consulted only for a genuine breakpoint hit (pending_breakpoint_hit set
+// by CheckBreakpoint/CheckIntBreakpoint's match sites) - a manual pause has
+// nothing to skip. hit_count is already incremented at the match site
+// regardless of what this returns: it counts every time execution reached
+// the breakpoint, not every time the debugger actually stopped there.
+static bool ShouldSkipBreakpointHit()
+{
+	if (!pending_breakpoint_hit) {
+		return false;
+	}
+	CBreakpoint* bp = CBreakpoint::FindById(pending_breakpoint_hit->id);
+	if (!bp) {
+		// Most likely a once-only breakpoint that already deleted
+		// itself as part of its own match-site bookkeeping (see
+		// CheckBreakpoint/CheckIntBreakpoint) - once-only breakpoints
+		// always stop on their first and only match, so there's
+		// nothing here to consult even if one somehow carried a
+		// condition or ignore_count (rejected at validation time,
+		// see DebugAddBreakpointCommand::Post).
+		return false;
+	}
+	if (!bp->EvaluateCondition()) {
+		return true;
+	}
+	return bp->ConsumeIgnore();
+}
+
+// Runs exactly the instruction at CS:EIP. Every breakpoint is disarmed
+// first: an execute breakpoint planted there would run its own 0xCC and
+// match again instead of the original byte, and an `int n` would match its
+// interrupt breakpoint again instead of reaching the handler. Whoever
+// calls this decides what gets armed afterwards.
+static Bits RunCurrentInstruction()
+{
+	CBreakpoint::DeactivateBreakpoints();
+	skipFirstInstruction = true;
+	// A skipped breakpoint hit gets here in the middle of a time slice;
+	// the rest of it goes back to the tick instead of being dropped.
+	CPU_CycleLeft += CPU_Cycles;
+	CPU_Cycles = 1;
+	return (*cpudecoder)();
+}
+
+// Acts on a core's return value the way normal_loop (dosbox.cpp) does: a
+// positive value is a callback to run, e.g. the DOS or BIOS handler behind
+// the callback opcode that was just executed. A non-zero result means the
+// machine loop that ran the core has to return it (CBRET_STOP ending a
+// nested DOSBOX_RunMachine, or a core asking to leave).
+static Bitu DispatchCoreReturn(const Bits ret)
+{
+	if (ret < 0) {
+		return 1;
+	}
+	if (ret == 0 || ret >= CB_MAX) {
+		return 0;
+	}
+	return (*Callback_Handlers[ret])();
+}
+
+// A loop function that hands a non-zero result to DOSBOX_RunMachine may be
+// running nested inside a callback that an outer normal_loop dispatched.
+// That outer loop has to return too, to pick up whichever loop is current
+// now, and must not run the rest of its time slice before it does. Same as
+// the tail of DEBUG_CheckKeys.
+static void LeaveOuterLoop()
+{
+	exitLoop   = true;
+	CPU_Cycles = CPU_CycleLeft = 0;
+}
+
+// Leaves the debugger: the current instruction runs once with its original
+// byte, then every breakpoint is armed, including one at the address just
+// left, and the normal loop takes over.
+static Bitu ResumeGuest()
+{
+	debugging      = false;
+	const Bits ret = RunCurrentInstruction();
+	CBreakpoint::ActivateBreakpoints();
+	DOSBOX_SetNormalLoop();
+
+	const Bitu result = DispatchCoreReturn(ret);
+	if (result) {
+		LeaveOuterLoop();
+	}
+	return result;
+}
+
+// Set while a step's callback handler runs. If that handler runs guest
+// code in a nested machine loop, the debugger stops in there, and the
+// nested DEBUG_Loop reports the step and clears this.
+static bool step_in_handler = false;
+
+static void PublishStop(const char* reason,
+                        const std::optional<Webserver::DebugStopBreakpoint>& breakpoint)
+{
+	// Guest memory holds no 0xCC while stopped, so code read, patched or
+	// disassembled by a client is the real code.
+	CBreakpoint::DeactivateBreakpoints();
+	SetCodeWinStart();
+	if (WEBSERVER_IsEnabled()) {
+		Webserver::PublishDebugStop(reason, debugging, breakpoint);
+	}
+}
+
+// Runs up to `count` instructions and stays in the debugger. The first one
+// always executes, breakpoint or not. From the second on, breakpoints are
+// armed: a hit ends the burst early and is reported as a breakpoint stop
+// with that instruction not yet executed, unless its condition or ignore
+// count says to pass over it.
+static Bitu StepGuest(const int32_t count)
+{
+	exitLoop               = false;
+	pending_breakpoint_hit = std::nullopt;
+
+	Bitu result       = 0;
+	bool is_reporting = true;
+	for (int32_t i = 0; i < count; ++i) {
+		Bits ret = 0;
+		if (i == 0) {
+			ret = RunCurrentInstruction();
+		} else {
+			CBreakpoint::ActivateBreakpoints();
+			skipFirstInstruction = false;
+			CPU_Cycles           = 1;
+			ret                  = (*cpudecoder)();
+
+			// Set by a match, which leaves the instruction
+			// unexecuted. Only filled in with the webserver on,
+			// which is also the only source of step requests.
+			if (pending_breakpoint_hit) {
+				if (!ShouldSkipBreakpointHit()) {
+					PublishStop("breakpoint",
+					            pending_breakpoint_hit);
+					pending_breakpoint_hit = std::nullopt;
+					return 0;
+				}
+				pending_breakpoint_hit = std::nullopt;
+				ret = RunCurrentInstruction();
+			}
+		}
+
+		// Only the heavy debugger's CPU log running out gets here:
+		// a breakpoint match was dealt with above. The handler is
+		// DEBUG_EnableDebugger, which reports that stop itself.
+		const bool is_debugger_entry = ret > 0 && static_cast<Bitu>(ret) ==
+		                                                  debugCallback;
+
+		step_in_handler = true;
+		result          = DispatchCoreReturn(ret);
+		is_reporting    = std::exchange(step_in_handler, false) &&
+		                  !is_debugger_entry;
+
+		// A handler that ends the current machine loop, or one that the
+		// debugger was stopped in and resumed from, ends the burst.
+		if (result || !is_reporting || !debugging) {
+			break;
+		}
+	}
+
+	if (result) {
+		LeaveOuterLoop();
+	}
+	if (is_reporting && debugging) {
+		PublishStop("step", std::nullopt);
+	}
+	return result;
+}
+
+static Bitu PerformRunRequest()
+{
+	const auto request = std::exchange(run_request, {});
+	switch (request.kind) {
+	case RunRequest::Kind::Resume:
+		SDL_RaiseWindow(GFX_GetWindow());
+		return ResumeGuest();
+	case RunRequest::Kind::Step: return StepGuest(request.steps);
+	case RunRequest::Kind::None: break;
+	}
+	return 0;
+}
+
 Bitu DEBUG_Loop(void)
 {
+	if (step_in_handler) {
+		step_in_handler = false;
+		PublishStop("step", std::nullopt);
+	}
+
 	// The debugger runs its own loop while paused, bypassing normal_loop()
 	// entirely. Without this, the automation API goes unresponsive for
 	// the whole time the emulator is stopped at a breakpoint.
@@ -3467,6 +3641,12 @@ Bitu DEBUG_Loop(void)
 		Webserver::Bridge::Instance().ProcessRequests();
 		LuaReapStalledWaits();
 		Webserver::EvaluateWaits(false);
+	}
+
+	// Recorded by a Bridge command, either just now or by one that ran in
+	// normal_loop's pump right after a pause.
+	if (run_request.kind != RunRequest::Kind::None) {
+		return PerformRunRequest();
 	}
 
 	// TODO Disable sound
@@ -3496,55 +3676,17 @@ Bitu DEBUG_Loop(void)
 	return DEBUG_CheckKeys();
 }
 
-// Consulted only for a genuine breakpoint hit (pending_breakpoint_hit set
-// by CheckBreakpoint/CheckIntBreakpoint's match sites) - a manual pause has
-// nothing to skip. hit_count is already incremented at the match site
-// regardless of what this returns: it counts every time execution reached
-// the breakpoint, not every time the debugger actually stopped there.
-static bool ShouldSkipBreakpointHit()
-{
-	if (!pending_breakpoint_hit) {
-		return false;
-	}
-	CBreakpoint* bp = CBreakpoint::FindById(pending_breakpoint_hit->id);
-	if (!bp) {
-		// Most likely a once-only breakpoint that already deleted
-		// itself as part of its own match-site bookkeeping (see
-		// CheckBreakpoint/CheckIntBreakpoint) - once-only breakpoints
-		// always stop on their first and only match, so there's
-		// nothing here to consult even if one somehow carried a
-		// condition or ignore_count (rejected at validation time,
-		// see DebugAddBreakpointCommand::Post).
-		return false;
-	}
-	if (!bp->EvaluateCondition()) {
-		return true;
-	}
-	return bp->ConsumeIgnore();
-}
-
 static bool debugger_window_enabled = true;
 
-void DEBUG_Enable(bool pressed)
+// Every way into the debugger ends up here: a manual pause (DEBUG_Enable,
+// from the webserver's DebugPauseCommand or the Pause hotkey) with no
+// breakpoint, and a breakpoint hit (DEBUG_EnableDebugger) with the one that
+// matched.
+static void EnterDebugger(const std::optional<Webserver::DebugStopBreakpoint>& breakpoint)
 {
-	if (!pressed) {
-		return;
-	}
-
-	if (ShouldSkipBreakpointHit()) {
-		// A condition or ignore count says this particular hit isn't a
-		// real stop. Force exactly the trapped instruction to genuinely
-		// execute and hand control back to the normal loop - the same
-		// DEBUG_Run(1, false) mechanism DEBUG_Resume uses for an
-		// external continue, just triggered automatically instead of
-		// by a client request. This still costs a full stop/resume
-		// cycle per skipped hit (documented on the breakpoint condition
-		// API - see debug.cpp), but skips every UI side effect below:
-		// there's nothing to show for a hit nobody will ever see.
-		DispatchDebugRunCallback(DEBUG_Run(1, false));
-		pending_breakpoint_hit = std::nullopt;
-		return;
-	}
+	// A run request that has not been carried out yet is void: whoever
+	// pauses now expects the guest to stay where it is.
+	run_request = {};
 
 	// Maybe construct the debugger's UI. This can fail in headless
 	// setups (e.g. no GPU device available for ImGui to render with,
@@ -3569,7 +3711,6 @@ void DEBUG_Enable(bool pressed)
 		SDL_ShowWindow(dbg.win_main);
 		SDL_RaiseWindow(dbg.win_main);
 	}
-	SetCodeWinStart();
 
 	// Maybe show help for the first time in the debugger
 	static bool was_help_shown = false;
@@ -3584,24 +3725,30 @@ void DEBUG_Enable(bool pressed)
 
 	KEYBOARD_ClrBuffer();
 
-	// This is the single choke point every path into "debugging" runs
-	// through: a manual pause (the webserver's DebugPauseCommand or the
-	// Pause hotkey via MAPPER_AddHandler) and a breakpoint hit reached
-	// through the normal opcode-dispatch loop (the CPU core's
-	// debugCallback -> DEBUG_EnableDebugger -> here) both end up calling
-	// DEBUG_Enable. pending_breakpoint_hit, set moments earlier by
-	// CheckBreakpoint/CheckIntBreakpoint's match sites, tells the two
-	// apart. It's safe to read here specifically because DEBUG_Resume and
-	// DEBUG_SingleStep clear it themselves right after their own
-	// DEBUG_Run call (see the comment on its declaration) - without that,
-	// a match from one of those paths would still be sitting here
-	// unconsumed and get misattributed to this, unrelated, pause.
-	if (WEBSERVER_IsEnabled()) {
-		Webserver::PublishDebugStop(pending_breakpoint_hit ? "breakpoint"
-		                                                   : "paused",
-		                            debugging,
-		                            pending_breakpoint_hit);
-		pending_breakpoint_hit = std::nullopt;
+	PublishStop(breakpoint ? "breakpoint" : "paused", breakpoint);
+}
+
+void DEBUG_Enable(bool pressed)
+{
+	if (!pressed) {
+		return;
+	}
+	const bool was_debugging = debugging;
+
+	// A manual pause is never a breakpoint hit. Anything still here is a
+	// match nobody consumed (cpu.cpp's CPU_Interrupt reaches the check
+	// without going through debugCallback).
+	pending_breakpoint_hit = std::nullopt;
+	EnterDebugger(std::nullopt);
+
+	// This runs in the middle of normal_loop: from its Bridge pump, or
+	// from event handling for the hotkey. The stop just published is
+	// only true if the guest executes nothing more before DEBUG_Loop
+	// takes over, so drop the rest of the time slice and have
+	// normal_loop return, as DEBUG_EnableDebugger does for a breakpoint.
+	if (!was_debugging) {
+		exitLoop   = true;
+		CPU_Cycles = CPU_CycleLeft = 0;
 	}
 }
 
@@ -4073,8 +4220,18 @@ void DEBUG_CheckExecuteBreakpoint(uint16_t seg, uint32_t off)
 
 Bitu DEBUG_EnableDebugger()
 {
+	if (ShouldSkipBreakpointHit()) {
+		// A condition or ignore count says this hit is not a stop. The
+		// trapped instruction still has to execute, so this costs a
+		// full leave-and-reenter of the normal loop per skipped hit
+		// (documented on the breakpoint condition API, see debug.cpp).
+		// No recursion from here: the instruction runs with everything
+		// disarmed and cannot match again.
+		pending_breakpoint_hit = std::nullopt;
+		return ResumeGuest();
+	}
 	exitLoop = true;
-	DEBUG_Enable(true);
+	EnterDebugger(std::exchange(pending_breakpoint_hit, std::nullopt));
 	CPU_Cycles = CPU_CycleLeft = 0;
 	return 0;
 }

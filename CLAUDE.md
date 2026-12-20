@@ -59,6 +59,7 @@ python3 tests/run-e2e.py                       # everything
 python3 tests/run-e2e.py --category api        # API contract tests
 python3 tests/run-e2e.py --category lua        # Lua REST endpoint + function tests
 python3 tests/run-e2e.py --category capture    # ZMBV capture endpoint tests
+python3 tests/run-e2e.py --category debug      # headless debugger run control and debug/call
 python3 tests/run-e2e.py --category e2e        # manifest-driven installer automation
 python3 tests/run-e2e.py --list                # list available tests
 python3 tests/run-e2e.py --list-games          # list game manifests / disk availability

@@ -47,9 +47,8 @@ public:
 
 	bool resumed   = false;
 	bool debugging = false;
-	// The stop being resumed FROM, not a new one - DEBUG_Resume executes
-	// one instruction and arms breakpoints synchronously, but the next
-	// actual stop happens arbitrarily later. Callers poll GET
+	// The stop being resumed FROM, not a new one - the next actual stop
+	// happens arbitrarily later. Callers poll GET
 	// /api/v1/debug/wait?since_stop_id=<this> for it.
 	uint64_t resumed_from_stop_id = 0;
 };
@@ -61,9 +60,13 @@ public:
 	void Execute() override;
 	static void Post(const httplib::Request&, httplib::Response& res);
 
-	bool stepped       = false;
-	bool debugging     = false;
-	DebugStopInfo stop = {};
+	bool stepped   = false;
+	bool debugging = false;
+	// The stop the step starts from. The step's own stop is published
+	// by the debugger loop after this command completes; Post() waits
+	// for one newer than resumed_from_stop_id on the web thread.
+	DebugStopInfo stop            = {};
+	uint64_t resumed_from_stop_id = 0;
 
 private:
 	// Only read by Execute()'s #if C_DEBUGGER body (debug.cpp) - the
@@ -77,9 +80,10 @@ private:
 // one-shot breakpoint and resume, so the actual stop happens arbitrarily
 // later (same reasoning as DebugContinueCommand::resumed_from_stop_id).
 // The immediate response only says whether the resume was armed;
-// DebugStepOverCommand additionally falls back to a plain step (with its
-// own synchronous stop record) when the current instruction isn't a
-// call/int/loop/rep, matching the F10 key handler's own fallthrough to F11.
+// DebugStepOverCommand additionally falls back to a plain step (whose
+// stop Post() waits for, like DebugStepCommand) when the current
+// instruction isn't a call/int/loop/rep, matching the F10 key handler's
+// own fallthrough to F11.
 class DebugStepOverCommand : public Command {
 public:
 	void Execute() override;
@@ -91,7 +95,6 @@ public:
 	bool stepped                  = false;
 	bool debugging                = false;
 	uint64_t resumed_from_stop_id = 0;
-	DebugStopInfo stop            = {};
 };
 
 // Never a Command: the wait itself blocks the calling httplib worker

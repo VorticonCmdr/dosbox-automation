@@ -124,6 +124,14 @@ static Bitu normal_loop()
 				Webserver::Bridge::Instance().ProcessRequests();
 				LuaReapStalledWaits();
 			}
+#if C_DEBUGGER
+			// A pause from the Bridge pump has published its stop
+			// already; the guest must not run on before the
+			// debugger loop takes over.
+			if (DEBUG_ExitLoop()) {
+				return 0;
+			}
+#endif
 
 			ret = (*cpudecoder)();
 			if (ret < 0) {
@@ -166,6 +174,12 @@ static Bitu normal_loop()
 			if (!GFX_PollAndHandleEvents()) {
 				return 0;
 			}
+#if C_DEBUGGER
+			// Same for a pause from the hotkey.
+			if (DEBUG_ExitLoop()) {
+				return 0;
+			}
+#endif
 			if (ticks.remain > 0) {
 				TIMER_AddTick();
 				--ticks.remain;
