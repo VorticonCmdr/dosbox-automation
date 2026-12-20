@@ -11,6 +11,7 @@
 #include "cpu/lazyflags.h"
 #include "cpu/paging.h"
 #include "cpu/registers.h"
+#include "dos/dos.h"
 #include "dosbox.h"
 #include "fpu/fpu.h"
 #include "hardware/memory.h"
@@ -127,6 +128,15 @@ struct Snapshot {
 	CPU_Decoder* decoder = nullptr;
 	LoopHandler* loop    = nullptr;
 
+	// The paging unit keeps its own copy of what CR0.PG, CR2 and CR3 say
+	// (cpu.cr0 itself is part of the CPU block)
+	bool paging_enabled = false;
+	uint32_t cr2        = 0;
+	uint32_t cr3        = 0;
+
+	// Set by the allow-listed DOS memory calls when they fail
+	uint16_t dos_errorcode = 0;
+
 	std::vector<uint8_t> ram     = {};
 	std::vector<uint8_t> vram    = {};
 	std::vector<uint8_t> fastmem = {};
@@ -239,7 +249,8 @@ void note_handler(const callback_number_t cb)
 // for the duration of the call, so a DOS or BIOS handler that runs guest
 // code through a nested DOSBOX_RunMachine() (CALLBACK_RunRealInt and
 // friends) stays inside the call's budget instead of pumping the Bridge
-// again - ProcessRequests() holds the Bridge mutex while we run.
+// again. The Bridge does not hold its lock while a command runs; a nested
+// ProcessRequests() sees a command executing and returns at once.
 Bitu call_loop()
 {
 	while (true) {
@@ -310,6 +321,11 @@ void take_snapshot(Snapshot& s)
 	s.decoder    = cpudecoder;
 	s.loop       = DOSBOX_GetLoop();
 
+	s.paging_enabled = paging.enabled;
+	s.cr2            = paging.cr2;
+	s.cr3            = paging.cr3;
+	s.dos_errorcode  = dos.errorcode;
+
 	// The buffers live for the whole process and only ever grow: one call
 	// request must not pay for allocating and freeing tens of megabytes
 	// (in an unoptimised build that alone is the bulk of a request).
@@ -347,6 +363,16 @@ void restore_snapshot(const Snapshot& s)
 	cpu           = s.cpu_block;
 	lflags        = s.lazy;
 	fpu           = s.fpu_state;
+	dos.errorcode = s.dos_errorcode;
+
+	// The routine may have switched paging on or loaded another page
+	// directory. Both calls drop the TLB entries made under the old
+	// setting. Done ahead of the cycle counters and the decoder, which
+	// PAGING_Enable adjusts when it has to leave the simple core.
+	paging.cr2 = s.cr2;
+	PAGING_SetDirBase(s.cr3);
+	PAGING_Enable(s.paging_enabled);
+
 	CPU_Cycles    = s.cycles;
 	CPU_CycleLeft = s.cycle_left;
 	cpudecoder    = s.decoder;
@@ -395,6 +421,31 @@ bool apply_register(const RegisterWrite& w, std::string& error)
 	case Register::Gs: return set_segment(SegNames::gs);
 	}
 	return false;
+}
+
+// True when the CPU fetches [address, address + length) straight from the
+// bytes at MemBase + address, so a raw store there is what it executes.
+// Not so for video memory, an EMS page frame or the HMA with A20 off: there
+// a handler or another physical page answers. Paging is off during a call,
+// which leaves the first megabyte's page map as the only remapping.
+bool is_plain_memory(const uint32_t address, const uint32_t length)
+{
+	const uint32_t first_page = address / MemPageSize;
+	const uint32_t last_page  = (address + length - 1) / MemPageSize;
+	for (uint32_t page = first_page; page <= last_page; ++page) {
+		const uint32_t phys_page = (page < LINK_START)
+		                                 ? paging.firstmb[page]
+		                                 : page;
+		if (phys_page != page) {
+			return false;
+		}
+		auto* handler = MEM_GetPageHandler(phys_page);
+		if (!(handler->flags & PFLAG_READABLE) ||
+		    handler->GetHostReadPt(phys_page) != MemBase + page * MemPageSize) {
+			return false;
+		}
+	}
+	return true;
 }
 
 bool remember(const uint32_t address, const uint32_t length)
@@ -464,6 +515,12 @@ bool prepare_call(const Request& req, std::string& error)
 		                      req.stub_offset;
 		if (!remember(stub, 4)) {
 			error = "the return stub would lie outside guest RAM";
+			return false;
+		}
+		if (!is_plain_memory(stub, 4)) {
+			error = "the return stub would lie in remapped memory "
+			        "(video memory, an EMS page, the HMA with A20 "
+			        "off): pick another stub_offset";
 			return false;
 		}
 		// The same 4-byte callback opcode CALLBACK_Setup emits (FE 38
@@ -619,6 +676,44 @@ CaseResult run_case(const Request& req, const Case& c)
 	}
 	return result;
 }
+
+// Puts the machine back as the snapshot has it when a case is over,
+// however it ends. A host-side handler can throw in the middle of the
+// routine (out of memory, a filesystem error). The Bridge catches that
+// further up, and without this the call loop would stay installed over a
+// half-run routine, with `active` set and guest RAM as the routine left it.
+class CaseRestorer {
+public:
+	explicit CaseRestorer(const Snapshot& snapshot) : snapshot(snapshot) {}
+	~CaseRestorer()
+	{
+		active = false;
+		restore_snapshot(snapshot);
+	}
+
+	CaseRestorer(const CaseRestorer&)            = delete;
+	CaseRestorer& operator=(const CaseRestorer&) = delete;
+
+private:
+	const Snapshot& snapshot;
+};
+
+// Breakpoints stay out of the way for the whole request and come back
+// when it is over, also when it ends in an exception.
+class BreakpointRearmer {
+public:
+	BreakpointRearmer() : armed(DEBUG_DisarmBreakpoints()) {}
+	~BreakpointRearmer()
+	{
+		DEBUG_RearmBreakpoints(armed);
+	}
+
+	BreakpointRearmer(const BreakpointRearmer&)            = delete;
+	BreakpointRearmer& operator=(const BreakpointRearmer&) = delete;
+
+private:
+	std::vector<uint64_t> armed = {};
+};
 
 } // namespace
 
@@ -816,7 +911,7 @@ std::vector<CaseResult> Run(const Request& req, std::string& error)
 	}
 	ensure_sentinel();
 
-	const auto armed     = DEBUG_DisarmBreakpoints();
+	const BreakpointRearmer rearmer;
 	static Snapshot snap = {};
 	take_snapshot(snap);
 
@@ -836,10 +931,9 @@ std::vector<CaseResult> Run(const Request& req, std::string& error)
 			results.push_back(std::move(skipped));
 			continue;
 		}
+		const CaseRestorer restorer(snap);
 		results.push_back(run_case(req, c));
-		restore_snapshot(snap);
 	}
-	DEBUG_RearmBreakpoints(armed);
 	return results;
 }
 

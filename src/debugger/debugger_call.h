@@ -23,12 +23,14 @@
 //
 // What is restored: guest RAM, VGA memory (linear, fastmem, latches), CPU
 // registers, segment state, the CPU block (mode, descriptor tables,
-// privilege), lazy flags, FPU, the cycle counters, the active decoder and
-// the main loop. What is not: other device state (PIC/PIT, DMA, sound,
-// VGA registers, keyboard, mouse) and DOSBox's own host-side structures
-// (open DOS file handles, EMS mappings). The call never hides touching
-// those: every port access and interrupt is counted, and anything that may
-// have changed state outside the snapshot is listed in `unrestored`.
+// privilege), the paging switch with CR2 and CR3, lazy flags, FPU, the
+// cycle counters, the active decoder, the main loop and DOS's last error
+// code. Restoring happens on every way out of a case, an exception thrown
+// by a host-side handler included. What is not: other device state (PIC/PIT,
+// DMA, sound, VGA registers, keyboard, mouse) and DOSBox's own host-side
+// structures (open DOS file handles, EMS mappings). The call never hides
+// touching those: every port access and interrupt is counted, and anything that
+// may have changed state outside the snapshot is listed in `unrestored`.
 //
 // Hardware interrupts are off by default: the PIC queue does not run, so
 // machine time stands still and the same inputs always give the same
@@ -108,7 +110,9 @@ struct Request {
 	ReturnMode return_mode = ReturnMode::Push;
 
 	// Near16 only: where the return stub is written inside CS. The stub
-	// is part of the snapshot, so it disappears on restore.
+	// is part of the snapshot, so it disappears on restore. Has to be
+	// ordinary memory the CPU executes as stored: not video memory, an
+	// EMS page or the HMA with A20 off.
 	uint16_t stub_offset = 0xfffc;
 
 	std::vector<Case> cases   = {};

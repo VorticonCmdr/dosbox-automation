@@ -18,7 +18,7 @@
 namespace Webserver {
 
 // Request caps. A call request makes the emulation thread run guest code
-// while it holds the Bridge, so both the work and the response size have
+// inside a Bridge command, so both the work and the response size have
 // hard upper bounds.
 constexpr size_t MaxCallCases              = 64;
 constexpr size_t MaxCallPatchesPerCase     = 256;
@@ -49,6 +49,9 @@ public:
 
 	std::vector<DebugCall::CaseResult> results = {};
 	bool not_paused                            = false;
+	// `error` is DebugCall::Run refusing the request, as opposed to an
+	// exception the Bridge caught
+	bool is_request_error = false;
 
 private:
 	DebugCall::Request request = {};

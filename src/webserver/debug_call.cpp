@@ -361,7 +361,8 @@ void DebugCallCommand::Execute()
 	if (err == "not_paused") {
 		not_paused = true;
 	} else if (!err.empty()) {
-		error = err;
+		error            = err;
+		is_request_error = true;
 	}
 }
 
@@ -372,7 +373,13 @@ void DebugCallCommand::Post(const Request& req, Response& res)
 	// timeout_ms; the extra second covers snapshot and restore.
 	cmd.WaitForCompletion(static_cast<uint32_t>(cmd.request.timeout_ms) + 1000);
 	if (!cmd.error.empty()) {
-		throw std::invalid_argument(cmd.error);
+		if (cmd.is_request_error) {
+			throw std::invalid_argument(cmd.error);
+		}
+		// An exception out of the routine's run, caught by the Bridge
+		// after the machine was put back. Its text may name host
+		// paths and stays out of the response (generic 500).
+		throw std::runtime_error(cmd.error);
 	}
 	json j;
 	if (cmd.not_paused) {
