@@ -6,6 +6,7 @@
 #include "lua/lua_debug_log.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
@@ -13,6 +14,8 @@
 #include <random>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -84,6 +87,55 @@ TEST_F(DebugLogTest, OpenAfterCloseReplacesThePathWithAFreshOne)
 	ASSERT_TRUE(log.Open(tmp_dir.string(), "second"));
 	EXPECT_NE(log.FilePath(), first_path);
 	EXPECT_NE(log.FilePath().find("second"), std::string::npos);
+}
+
+std::string ReadWholeFile(const std::string& path)
+{
+	std::ifstream in(path, std::ios::binary);
+	return {std::istreambuf_iterator<char>(in),
+	        std::istreambuf_iterator<char>()};
+}
+
+// The timestamp in the name has one-second resolution. Reopening under
+// the same script name within that second must not reuse the file.
+TEST_F(DebugLogTest, ReopeningInTheSameSecondDoesNotOverwriteTheEarlierLog)
+{
+	std::vector<std::string> paths = {};
+	for (int run = 0; run < 5; ++run) {
+		ASSERT_TRUE(log.Open(tmp_dir.string(), "same"));
+		log.Trace(0, "run %d", run);
+		log.Close();
+		paths.push_back(log.FilePath());
+	}
+
+	for (size_t run = 0; run < paths.size(); ++run) {
+		EXPECT_EQ(std::count(paths.begin(), paths.end(), paths[run]), 1);
+
+		const auto name = fs::path(paths[run]).filename().string();
+		EXPECT_TRUE(name.starts_with("lua-debug-")) << name;
+		EXPECT_TRUE(name.ends_with("-same.log")) << name;
+
+		EXPECT_NE(ReadWholeFile(paths[run]).find("run " + std::to_string(run)),
+		          std::string::npos);
+	}
+}
+
+TEST_F(DebugLogTest, ALogLeftByAnotherProcessIsNotTruncated)
+{
+	ASSERT_TRUE(log.Open(tmp_dir.string(), "shared"));
+	log.Trace(0, "first process");
+	log.Close();
+	const auto first_path = log.FilePath();
+
+	// A second instance knows nothing of the first one's files.
+	Lua::DebugLog other;
+	for (int attempt = 0; attempt < 3; ++attempt) {
+		ASSERT_TRUE(other.Open(tmp_dir.string(), "shared"));
+		EXPECT_NE(other.FilePath(), first_path);
+		other.Close();
+	}
+
+	EXPECT_NE(ReadWholeFile(first_path).find("first process"), std::string::npos);
 }
 
 TEST_F(DebugLogTest, NeverOpenedReportsNoPath)
@@ -437,13 +489,6 @@ TEST_F(ReadLogTailTest, OversizedFileKeepsOnlyTheTailAndReportsTruncated)
 
 // -- DebugLog bounds what a script can write --
 
-std::string ReadWholeFile(const std::string& path)
-{
-	std::ifstream in(path, std::ios::binary);
-	return {std::istreambuf_iterator<char>(in),
-	        std::istreambuf_iterator<char>()};
-}
-
 size_t CountLines(const std::string& text)
 {
 	return static_cast<size_t>(std::count(text.begin(), text.end(), '\n'));
@@ -732,6 +777,43 @@ TEST(ScriptRateLimiter, RefundGivesTheSlotBack)
 	// The accepted load never reached the emulation thread.
 	limiter.Refund();
 	EXPECT_FALSE(limiter.ShouldReject(retry_after_ms));
+	EXPECT_TRUE(limiter.ShouldReject(retry_after_ms));
+}
+
+TEST(ScriptRateLimiter, FailedLoadShortensTheWaitButKeepsAFloor)
+{
+	Lua::ScriptRateLimiter limiter;
+	int64_t retry_after_ms = 0;
+
+	ASSERT_FALSE(limiter.ShouldReject(retry_after_ms));
+	limiter.RefundFailedLoad();
+
+	// Hammering the compiler with broken scripts is still refused.
+	ASSERT_TRUE(limiter.ShouldReject(retry_after_ms));
+	EXPECT_GT(retry_after_ms, 0);
+	EXPECT_LE(retry_after_ms, Lua::ScriptRateLimiter::FailedLoadIntervalMs);
+
+	std::this_thread::sleep_for(std::chrono::milliseconds(
+	        Lua::ScriptRateLimiter::FailedLoadIntervalMs + 20));
+	EXPECT_FALSE(limiter.ShouldReject(retry_after_ms));
+
+	// That one was not refunded and holds the slot for the full interval.
+	ASSERT_TRUE(limiter.ShouldReject(retry_after_ms));
+	EXPECT_GT(retry_after_ms, Lua::ScriptRateLimiter::FailedLoadIntervalMs);
+}
+
+TEST(ScriptRateLimiter, FailedLoadDoesNotShortenTheWindowOfAnEarlierLoad)
+{
+	Lua::ScriptRateLimiter limiter;
+	int64_t retry_after_ms = 0;
+
+	// Nothing was ever accepted: a stray refund changes nothing.
+	limiter.RefundFailedLoad();
+	ASSERT_FALSE(limiter.ShouldReject(retry_after_ms));
+
+	// Nor does a second refund for the same load.
+	limiter.RefundFailedLoad();
+	limiter.RefundFailedLoad();
 	EXPECT_TRUE(limiter.ShouldReject(retry_after_ms));
 }
 

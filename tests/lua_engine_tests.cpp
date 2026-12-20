@@ -3,7 +3,10 @@
 //
 
 #include "lua/lua_engine.h"
+#include "lua/lua_guard.h"
 
+#include <new>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1130,6 +1133,211 @@ TEST(LuaEngine, ReloadScriptNeedsALoadedScript)
 
 	engine.Reset();
 	EXPECT_FALSE(engine.ReloadScript().ok);
+}
+
+// A source far beyond what the API accepts, made of distinct global
+// names so the compiled chunk is many times its own size.
+std::string SourceCompilingBeyond(const size_t bytes)
+{
+	std::string source = {};
+	for (int i = 0; source.size() < bytes / 8; ++i) {
+		source += "g" + std::to_string(i) + "=1\n";
+	}
+	return source;
+}
+
+TEST(LuaEngine, ReplaceScriptCompilesUnderTheCompileBudget)
+{
+	auto engine = Lua::LuaEngine();
+	ASSERT_GT(engine.MemoryCap(), Lua::LuaEngine::CompileBudgetBytes);
+	ASSERT_TRUE(engine.ReplaceScript("kept = true", "first").ok);
+	const auto generation = engine.StateGeneration();
+
+	const auto result = engine.ReplaceScript(
+	        SourceCompilingBeyond(Lua::LuaEngine::CompileBudgetBytes), "huge");
+	EXPECT_FALSE(result.ok);
+	EXPECT_NE(result.error.find("memory"), std::string::npos) << result.error;
+
+	EXPECT_TRUE(engine.HasLoadedScript());
+	EXPECT_EQ(engine.StateGeneration(), generation);
+}
+
+TEST(LuaEngine, ReplacedScriptRunsUnderTheFullMemoryCap)
+{
+	auto engine = Lua::LuaEngine();
+	ASSERT_TRUE(engine.ReplaceScript("return 1", "small").ok);
+
+	const auto beyond_budget = Lua::LuaEngine::CompileBudgetBytes + 1024 * 1024;
+	ASSERT_LT(beyond_budget, engine.MemoryCap());
+
+	const auto result = engine.RunScript("kept = string.rep('x', " +
+	                                             std::to_string(beyond_budget) + ")",
+	                                     "big-string");
+	EXPECT_TRUE(result.ok) << result.error;
+	EXPECT_GT(engine.MemoryUsage(), Lua::LuaEngine::CompileBudgetBytes);
+}
+
+TEST(LuaEngine, MissingStateCarriesItsReason)
+{
+	Lua::LuaEngine usable;
+	EXPECT_TRUE(usable.StateError().empty());
+
+	Lua::LuaEngine too_small(16);
+	ASSERT_EQ(too_small.GetState(), nullptr);
+	EXPECT_FALSE(too_small.StateError().empty());
+
+	const auto replaced = too_small.ReplaceScript("return 1", "no-state");
+	EXPECT_FALSE(replaced.ok);
+	EXPECT_NE(replaced.error.find(too_small.StateError()), std::string::npos)
+	        << replaced.error;
+}
+
+// -- Exceptions from host code called by Lua (lua_guard.h) --
+
+struct DestructionWitness {
+	bool* destroyed = nullptr;
+	~DestructionWitness()
+	{
+		*destroyed = true;
+	}
+};
+
+bool witness_destroyed = false;
+
+int ThrowsRuntimeError(lua_State* L)
+{
+	Lua::RunGuarded(L, "helper", [] {
+		const DestructionWitness witness = {&witness_destroyed};
+		const std::string text(64, 'x');
+		throw std::runtime_error("helper failed on " + text);
+	});
+	return 0;
+}
+
+int ThrowsBadAlloc(lua_State* L)
+{
+	Lua::RunGuarded(L, "helper", [] {
+		const std::vector<int> values(16, 1);
+		throw std::bad_alloc();
+	});
+	return 0;
+}
+
+int ThrowsNonException(lua_State* L)
+{
+	Lua::RunGuarded(L, "helper", [] { throw 42; });
+	return 0;
+}
+
+int ThrowsLongMessage(lua_State* L)
+{
+	Lua::RunGuarded(L, "helper", [] {
+		throw std::runtime_error(std::string(100000, 'm'));
+	});
+	return 0;
+}
+
+int ReturnsAHelperResult(lua_State* L)
+{
+	lua_Integer length = 0;
+	Lua::RunGuarded(L, "helper", [&] {
+		const std::string text = "four";
+		length                 = static_cast<lua_Integer>(text.size());
+	});
+	lua_pushinteger(L, length);
+	return 1;
+}
+
+class LuaGuardTest : public testing::Test {
+protected:
+	Lua::LuaEngine engine;
+
+	void Register(const char* name, const lua_CFunction function)
+	{
+		lua_pushcfunction(engine.GetState(), function);
+		lua_setglobal(engine.GetState(), name);
+	}
+
+	// The error message of script, empty when it ran.
+	std::string ErrorOf(const std::string& script)
+	{
+		const auto result = engine.RunScript(script, "guard");
+		return result.ok ? std::string() : result.error;
+	}
+};
+
+TEST_F(LuaGuardTest, ExceptionBecomesALuaError)
+{
+	Register("throws", ThrowsRuntimeError);
+	witness_destroyed = false;
+
+	const auto error = ErrorOf("throws()");
+	EXPECT_NE(error.find("helper: helper failed on xxx"), std::string::npos)
+	        << error;
+	EXPECT_TRUE(witness_destroyed);
+}
+
+TEST_F(LuaGuardTest, ScriptCanCatchTheErrorAndCarryOn)
+{
+	Register("throws", ThrowsRuntimeError);
+	Register("works", ReturnsAHelperResult);
+
+	const auto error = ErrorOf(
+	        "for i = 1, 100 do\n"
+	        "  local ok, message = pcall(throws)\n"
+	        "  assert(not ok)\n"
+	        "  assert(string.find(message, 'helper failed', 1, true))\n"
+	        "end\n"
+	        "assert(works() == 4)\n");
+	EXPECT_TRUE(error.empty()) << error;
+	EXPECT_EQ(lua_gettop(engine.GetState()), 0);
+}
+
+TEST_F(LuaGuardTest, OutOfHostMemoryBecomesALuaError)
+{
+	Register("throws", ThrowsBadAlloc);
+	const auto error = ErrorOf("throws()");
+	EXPECT_NE(error.find("helper: out of memory in the host"), std::string::npos)
+	        << error;
+}
+
+TEST_F(LuaGuardTest, NonStandardExceptionBecomesALuaError)
+{
+	Register("throws", ThrowsNonException);
+	const auto error = ErrorOf("throws()");
+	EXPECT_NE(error.find("helper: unknown error in the host"), std::string::npos)
+	        << error;
+}
+
+TEST_F(LuaGuardTest, ExceptionMessageIsCut)
+{
+	Register("throws", ThrowsLongMessage);
+	const auto error = ErrorOf("throws()");
+	EXPECT_NE(error.find("mmmm"), std::string::npos) << error;
+	EXPECT_LT(error.size(), Lua::HostFailure::MaxMessageBytes + 64);
+}
+
+TEST_F(LuaGuardTest, ErrorIsRaisedInsideACoroutineToo)
+{
+	Register("throws", ThrowsRuntimeError);
+	const auto error = ErrorOf(
+	        "local co = coroutine.create(function() throws() end)\n"
+	        "local ok, message = coroutine.resume(co)\n"
+	        "assert(not ok)\n"
+	        "assert(string.find(message, 'helper failed', 1, true))\n");
+	EXPECT_TRUE(error.empty()) << error;
+}
+
+TEST(LuaGuard, GuardedReportsSuccessAndFailure)
+{
+	int ran       = 0;
+	const auto ok = Lua::Guarded([&] { ++ran; });
+	EXPECT_FALSE(ok.failed);
+	EXPECT_EQ(ran, 1);
+
+	const auto failed = Lua::Guarded([] { throw std::out_of_range("gone"); });
+	EXPECT_TRUE(failed.failed);
+	EXPECT_EQ(std::string(failed.message.data()), "gone");
 }
 
 TEST(LuaEngine, InstructionLimitSurvivesAStateReplacement)

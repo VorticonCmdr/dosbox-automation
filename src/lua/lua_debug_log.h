@@ -32,6 +32,9 @@ public:
 	DebugLog(const DebugLog&)            = delete;
 	DebugLog& operator=(const DebugLog&) = delete;
 
+	// Creates lua-debug-<timestamp>-<script_name>.log in directory and
+	// never reuses an existing file: when the name is taken, the
+	// timestamp gets an ordinal (<timestamp>.2, .3, ...).
 	// Returns false when the directory or file cannot be created.
 	// Does not throw for file system errors.
 	bool Open(const std::string& directory, const std::string& script_name);

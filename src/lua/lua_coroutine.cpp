@@ -90,12 +90,9 @@ const char* LuaCoroutine::YieldRefusal(lua_State* L) const
 void LuaCoroutine::SetWaitForText(const std::string_view pattern,
                                   const bool ignorecase, const uint64_t deadline)
 {
-	waiting_for_text     = true;
-	wait_text_pattern    = pattern;
-	wait_text_ignorecase = ignorecase;
-	wait_text_deadline   = deadline;
-	wait_text_wall_deadline = std::chrono::steady_clock::now() + wall_ceiling;
-
+	// The copies can throw. The wait only counts as set once they are
+	// done, so a caller that gets an exception has nothing to undo.
+	wait_text_pattern = pattern;
 	if (ignorecase) {
 		wait_text_pattern_lower = wait_text_pattern;
 		std::transform(wait_text_pattern_lower.begin(),
@@ -107,15 +104,21 @@ void LuaCoroutine::SetWaitForText(const std::string_view pattern,
 	} else {
 		wait_text_pattern_lower.clear();
 	}
+
+	waiting_for_text     = true;
+	wait_text_ignorecase = ignorecase;
+	wait_text_deadline   = deadline;
+	wait_text_wall_deadline = std::chrono::steady_clock::now() + wall_ceiling;
 }
 
 void LuaCoroutine::QueueTypeInput(std::vector<KeyStroke> strokes,
                                   const int skipped_count)
 {
-	injecting_type     = true;
-	type_skipped_count = skipped_count;
+	// The copy can throw; see SetWaitForText.
 	pending_keys.assign(std::make_move_iterator(strokes.begin()),
 	                    std::make_move_iterator(strokes.end()));
+	injecting_type     = true;
+	type_skipped_count = skipped_count;
 	type_wall_deadline = std::chrono::steady_clock::now() + wall_ceiling;
 }
 

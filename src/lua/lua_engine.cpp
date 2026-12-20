@@ -6,6 +6,7 @@
 
 #include "misc/logging.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -485,7 +486,7 @@ static int OpenLibraries(lua_State* L)
 
 LuaEngine::LuaEngine(const size_t memory_cap) : memory_cap(memory_cap)
 {
-	AdoptState(NewState());
+	AdoptState(NewState(memory_cap));
 	SetInstructionLimit(DefaultInstructionLimit);
 }
 
@@ -495,12 +496,14 @@ LuaEngine::~LuaEngine()
 }
 
 // A state that could not be set up completely is closed again, so the
-// handle either holds a usable state or none.
-LuaEngine::StateHandle LuaEngine::NewState()
+// handle either holds a usable state or the reason there is none. The
+// reason is not logged here: every caller has someone to report it to,
+// and an engine with a cap too small for the libraries is not an event.
+LuaEngine::StateHandle LuaEngine::NewState(const size_t cap)
 {
 	StateHandle fresh = {};
 	fresh.alloc       = std::make_unique<AllocState>();
-	fresh.alloc->cap  = memory_cap;
+	fresh.alloc->cap  = cap;
 
 #if LUA_VERSION_NUM >= 505
 	fresh.state = lua_newstate(LuaAllocator, fresh.alloc.get(), 0);
@@ -508,6 +511,7 @@ LuaEngine::StateHandle LuaEngine::NewState()
 	fresh.state = lua_newstate(LuaAllocator, fresh.alloc.get());
 #endif
 	if (!fresh.state) {
+		fresh.error = "not enough memory";
 		return fresh;
 	}
 
@@ -516,10 +520,9 @@ LuaEngine::StateHandle LuaEngine::NewState()
 
 	const auto opened = CallProtected(fresh.state, OpenLibraries, nullptr);
 	if (!opened.ok) {
-		LOG_WARNING("LUA: Could not set up the Lua state: %s",
-		            opened.error.c_str());
 		lua_close(fresh.state);
 		fresh.state = nullptr;
+		fresh.error = opened.error;
 	}
 	return fresh;
 }
@@ -530,7 +533,12 @@ void LuaEngine::AdoptState(StateHandle fresh)
 
 	alloc_state = std::move(fresh.alloc);
 	state       = fresh.state;
+	state_error = std::move(fresh.error);
 	state_used  = false;
+
+	// A state compiled into under CompileBudgetBytes runs under the
+	// full cap.
+	alloc_state->cap = memory_cap;
 	++state_generation;
 }
 
@@ -586,7 +594,7 @@ void LuaEngine::Reset()
 {
 	// The old state goes first so the two never exist side by side.
 	DestroyState();
-	AdoptState(NewState());
+	AdoptState(NewState(memory_cap));
 
 	instructions_executed = 0;
 	has_loaded_script     = false;
@@ -744,9 +752,14 @@ ScriptResult LuaEngine::LoadScript(const std::string& source, const std::string&
 ScriptResult LuaEngine::ReplaceScript(const std::string& source,
                                       const std::string& name)
 {
-	auto fresh = NewState();
+	// The current state has to outlive the compile: a failed load keeps
+	// the loaded script, and status still reads the output table of its
+	// last run. So two states exist until the swap, and the new one gets
+	// a smaller cap for that time, which bounds the pair at
+	// memory_cap + CompileBudgetBytes instead of twice memory_cap.
+	auto fresh = NewState(std::min(memory_cap, CompileBudgetBytes));
 	if (!fresh.state) {
-		return {false, "could not create a Lua state"};
+		return {false, "could not create a Lua state: " + fresh.error};
 	}
 
 	auto result = Compile(fresh.state, source, name);

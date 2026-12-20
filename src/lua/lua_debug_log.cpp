@@ -5,6 +5,7 @@
 #include "lua/lua_debug_log.h"
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdarg>
 #include <cstdio>
@@ -13,6 +14,10 @@
 #include <system_error>
 
 namespace Lua {
+
+// Logs one process, or several sharing a config directory, can start
+// under the same script name within one second.
+constexpr int MaxSameSecondLogs = 1000;
 
 std::string EscapeControlChars(const std::string_view text)
 {
@@ -70,16 +75,31 @@ bool DebugLog::Open(const std::string& directory, const std::string& script_name
 	char timestamp[32] = {};
 	std::strftime(timestamp, sizeof(timestamp), "%Y%m%d-%H%M%S", &tm_buf);
 
-	file_path = (std::filesystem::path(directory) /
-	             ("lua-debug-" + std::string(timestamp) + "-" + script_name + ".log"))
-	                    .string();
-
+	// "x" makes the open fail when the file exists. The timestamp has
+	// one-second resolution, so a reload or a restarted process inside
+	// the same second would otherwise truncate the log written just
+	// before. A taken name gets an ordinal after the timestamp.
+	//
 	// Binary mode: script/log (lua_bridge_commands.cpp) reads this file
 	// back with a second, independent "rb" handle. Text mode would let
 	// Windows' CRT translate every "\n" Trace() writes into "\r\n" on
 	// disk, so the API's content field would carry an extra \r per line
 	// only on Windows for otherwise byte-identical Trace() calls.
-	file = std::fopen(file_path.c_str(), "wb");
+	for (int ordinal = 1; ordinal <= MaxSameSecondLogs && !file; ++ordinal) {
+		auto name = "lua-debug-" + std::string(timestamp);
+		if (ordinal > 1) {
+			name += "." + std::to_string(ordinal);
+		}
+		name += "-" + script_name + ".log";
+
+		file_path = (std::filesystem::path(directory) / name).string();
+
+		errno = 0;
+		file  = std::fopen(file_path.c_str(), "wbx");
+		if (!file && errno != EEXIST) {
+			break;
+		}
+	}
 	if (!file) {
 		file_path.clear();
 		return false;

@@ -6,6 +6,7 @@
 
 #include "lua/lua_coroutine.h"
 #include "lua/lua_debug_log.h"
+#include "lua/lua_guard.h"
 #include "lua/text_input.h"
 
 #include "capture/capture.h"
@@ -196,6 +197,12 @@ constexpr size_t MaxOsdTextBytes = 256;
 // called by Lua therefore keep only plain values in scope and do their
 // argument checks and Lua allocations before or after a helper, never
 // while one of its objects is alive.
+//
+// The helpers and the emulator calls can throw in turn (std::bad_alloc
+// at the least), and an exception must not reach Lua's C frames either.
+// Each function runs them inside RunGuarded (lua_guard.h), which turns
+// an exception into a Lua error. Nothing inside a guarded section may
+// call into Lua in a way that can raise.
 
 static std::optional<KBD_KEYS> FindKey(const std::string_view name)
 {
@@ -248,7 +255,9 @@ static int TraceLength(const std::string_view text)
 static void RequireScope(lua_State* L, const Webserver::TokenScope scope,
                          const char* fn_name)
 {
-	if (Webserver::ScopeAllowed(scope)) {
+	bool allowed = false;
+	RunGuarded(L, fn_name, [&] { allowed = Webserver::ScopeAllowed(scope); });
+	if (allowed) {
 		return;
 	}
 
@@ -274,7 +283,8 @@ static int LuaKey(lua_State* L)
 	const bool pressed = lua_toboolean(L, 2);
 
 	const std::string_view name_view(name, name_len);
-	const auto key = FindKey(name_view);
+	std::optional<KBD_KEYS> key = {};
+	RunGuarded(L, "key", [&] { key = FindKey(name_view); });
 	if (!key) {
 		return luaL_error(L, "unknown key name: %s", name);
 	}
@@ -282,15 +292,20 @@ static int LuaKey(lua_State* L)
 	const auto frame = CurrentFrame(L);
 	auto* dl         = GetDebugLog(L);
 
-	if (pressed) {
-		ShowCommand("key: ", name_view, frame);
-	}
+	RunGuarded(L, "key", [&] {
+		if (pressed) {
+			ShowCommand("key: ", name_view, frame);
+		}
 
-	KEYBOARD_AddKey(*key, pressed);
+		KEYBOARD_AddKey(*key, pressed);
 
-	if (dl && dl->IsOpen()) {
-		dl->Trace(frame, "dosbox.key(%s, %s)", name, pressed ? "true" : "false");
-	}
+		if (dl && dl->IsOpen()) {
+			dl->Trace(frame,
+			          "dosbox.key(%s, %s)",
+			          name,
+			          pressed ? "true" : "false");
+		}
+	});
 
 	return 0;
 }
@@ -344,12 +359,16 @@ static int LuaType(lua_State* L)
 		return luaL_error(L, "type: %s", refusal);
 	}
 
-	int skipped       = 0;
-	const auto queued = QueueTyping(*co,
-	                                std::string_view(text, text_len),
-	                                co->CurrentFrame(),
-	                                GetDebugLog(L),
-	                                skipped);
+	auto* dl      = GetDebugLog(L);
+	int skipped   = 0;
+	size_t queued = 0;
+	RunGuarded(L, "type", [&] {
+		queued = QueueTyping(*co,
+		                     std::string_view(text, text_len),
+		                     co->CurrentFrame(),
+		                     dl,
+		                     skipped);
+	});
 
 	// Nothing mappable to send: return without yielding so an empty or
 	// all-unsupported string is a no-op rather than a stalled wait.
@@ -381,12 +400,16 @@ static int LuaMouseMove(lua_State* L)
 		                  static_cast<int>(Webserver::MaxMouseDelta));
 	}
 
-	MOUSE_InjectMoved(static_cast<float>(dx), static_cast<float>(dy));
+	const auto frame = CurrentFrame(L);
+	auto* dl         = GetDebugLog(L);
 
-	auto* dl = GetDebugLog(L);
-	if (dl && dl->IsOpen()) {
-		dl->Trace(CurrentFrame(L), "dosbox.mouse_move(%.1f, %.1f)", dx, dy);
-	}
+	RunGuarded(L, "mouse_move", [&] {
+		MOUSE_InjectMoved(static_cast<float>(dx), static_cast<float>(dy));
+
+		if (dl && dl->IsOpen()) {
+			dl->Trace(frame, "dosbox.mouse_move(%.1f, %.1f)", dx, dy);
+		}
+	});
 
 	return 0;
 }
@@ -398,18 +421,25 @@ static int LuaMouseClick(lua_State* L)
 	size_t name_len  = 0;
 	const char* name = luaL_checklstring(L, 1, &name_len);
 
-	const auto button = FindButton(std::string_view(name, name_len));
+	std::optional<MouseButtonId> button = {};
+	RunGuarded(L, "mouse_click", [&] {
+		button = FindButton(std::string_view(name, name_len));
+	});
 	if (!button) {
 		return luaL_error(L, "unknown mouse button: %s", name);
 	}
 
-	MOUSE_InjectButton(*button, true);
-	MOUSE_InjectButton(*button, false);
+	const auto frame = CurrentFrame(L);
+	auto* dl         = GetDebugLog(L);
 
-	auto* dl = GetDebugLog(L);
-	if (dl && dl->IsOpen()) {
-		dl->Trace(CurrentFrame(L), "dosbox.mouse_click(%s)", name);
-	}
+	RunGuarded(L, "mouse_click", [&] {
+		MOUSE_InjectButton(*button, true);
+		MOUSE_InjectButton(*button, false);
+
+		if (dl && dl->IsOpen()) {
+			dl->Trace(frame, "dosbox.mouse_click(%s)", name);
+		}
+	});
 
 	return 0;
 }
@@ -477,24 +507,34 @@ static int LuaMemRead(lua_State* L)
 
 	ValidateMemRange(L, addr, len);
 
+	const auto seg   = static_cast<int>(lua_tointeger(L, 1));
+	const auto off   = static_cast<int>(lua_tointeger(L, 2));
+	const auto frame = CurrentFrame(L);
+	auto* dl         = GetDebugLog(L);
+
 	// Read straight into a Lua buffer rather than a std::string, so
 	// nothing with a destructor is alive if the error below is raised.
 	luaL_Buffer buffer;
 	char* dest = luaL_buffinitsize(L, &buffer, len);
-	if (!Webserver::GuestMemory::Read(
-	            addr, std::span<uint8_t>(reinterpret_cast<uint8_t*>(dest), len))) {
+
+	bool mapped = false;
+	RunGuarded(L, "mem_read", [&] {
+		mapped = Webserver::GuestMemory::Read(
+		        addr,
+		        std::span<uint8_t>(reinterpret_cast<uint8_t*>(dest), len));
+
+		if (mapped && dl && dl->IsOpen()) {
+			dl->Trace(frame,
+			          "dosbox.mem_read(0x%04x, 0x%04x, %d)",
+			          seg,
+			          off,
+			          static_cast<int>(len));
+		}
+	});
+	if (!mapped) {
 		return RaisePageNotPresent(L, "mem_read", addr, len);
 	}
 	luaL_pushresultsize(&buffer, len);
-
-	auto* dl = GetDebugLog(L);
-	if (dl && dl->IsOpen()) {
-		dl->Trace(CurrentFrame(L),
-		          "dosbox.mem_read(0x%04x, 0x%04x, %d)",
-		          static_cast<int>(lua_tointeger(L, 1)),
-		          static_cast<int>(lua_tointeger(L, 2)),
-		          static_cast<int>(len));
-	}
 
 	return 1;
 }
@@ -513,17 +553,26 @@ static int LuaMemWrite(lua_State* L)
 
 	ValidateMemRange(L, addr, len);
 
-	if (!Webserver::GuestMemory::Write(addr, std::string_view(data, len))) {
-		return RaisePageNotPresent(L, "mem_write", addr, len);
-	}
+	const auto seg   = static_cast<int>(lua_tointeger(L, 1));
+	const auto off   = static_cast<int>(lua_tointeger(L, 2));
+	const auto frame = CurrentFrame(L);
+	auto* dl         = GetDebugLog(L);
 
-	auto* dl = GetDebugLog(L);
-	if (dl && dl->IsOpen()) {
-		dl->Trace(CurrentFrame(L),
-		          "dosbox.mem_write(0x%04x, 0x%04x, %d bytes)",
-		          static_cast<int>(lua_tointeger(L, 1)),
-		          static_cast<int>(lua_tointeger(L, 2)),
-		          static_cast<int>(len));
+	bool mapped = false;
+	RunGuarded(L, "mem_write", [&] {
+		mapped = Webserver::GuestMemory::Write(addr,
+		                                       std::string_view(data, len));
+
+		if (mapped && dl && dl->IsOpen()) {
+			dl->Trace(frame,
+			          "dosbox.mem_write(0x%04x, 0x%04x, %d bytes)",
+			          seg,
+			          off,
+			          static_cast<int>(len));
+		}
+	});
+	if (!mapped) {
+		return RaisePageNotPresent(L, "mem_write", addr, len);
 	}
 
 	return 0;
@@ -535,7 +584,10 @@ static int LuaMemReadByte(lua_State* L)
 	RequireScope(L, Webserver::TokenScope::Read, "mem_read_byte");
 	const auto addr = ResolveAddress(L, 1, 2);
 	ValidateMemRange(L, addr, 1);
-	const auto value = Webserver::GuestMemory::ReadByte(addr);
+	std::optional<uint8_t> value = {};
+	RunGuarded(L, "mem_read_byte", [&] {
+		value = Webserver::GuestMemory::ReadByte(addr);
+	});
 	if (!value) {
 		return RaisePageNotPresent(L, "mem_read_byte", addr, 1);
 	}
@@ -549,7 +601,10 @@ static int LuaMemReadWord(lua_State* L)
 	RequireScope(L, Webserver::TokenScope::Read, "mem_read_word");
 	const auto addr = ResolveAddress(L, 1, 2);
 	ValidateMemRange(L, addr, 2);
-	const auto value = Webserver::GuestMemory::ReadWord(addr);
+	std::optional<uint16_t> value = {};
+	RunGuarded(L, "mem_read_word", [&] {
+		value = Webserver::GuestMemory::ReadWord(addr);
+	});
 	if (!value) {
 		return RaisePageNotPresent(L, "mem_read_word", addr, 2);
 	}
@@ -679,18 +734,23 @@ static int LuaScreenText(lua_State* L)
 	luaL_Buffer buffer;
 	char* dest = luaL_buffinitsize(L, &buffer, MaxScreenTextBytes);
 
-	TextGeometry geometry = {};
-	const auto length     = ReadScreenTextInto(
-	        std::span<char, MaxScreenTextBytes>(dest, MaxScreenTextBytes),
-	        geometry);
-	luaL_pushresultsize(&buffer, length);
+	const auto frame = CurrentFrame(L);
+	auto* dl         = GetDebugLog(L);
 
-	auto* dl = GetDebugLog(L);
-	if (dl && dl->IsOpen()) {
-		dl->Trace(CurrentFrame(L),
-		          "dosbox.screen_text() -> %d bytes",
-		          static_cast<int>(length));
-	}
+	size_t length = 0;
+	RunGuarded(L, "screen_text", [&] {
+		TextGeometry geometry = {};
+		length = ReadScreenTextInto(std::span<char, MaxScreenTextBytes>(
+		                                    dest, MaxScreenTextBytes),
+		                            geometry);
+
+		if (dl && dl->IsOpen()) {
+			dl->Trace(frame,
+			          "dosbox.screen_text() -> %d bytes",
+			          static_cast<int>(length));
+		}
+	});
+	luaL_pushresultsize(&buffer, length);
 
 	return 1;
 }
@@ -784,18 +844,23 @@ static int LuaScreenMatch(lua_State* L)
 	const auto pattern    = CheckScreenPattern(L, 1, "screen_match");
 	const bool ignorecase = OptIgnoreCase(L, 2);
 
-	const bool match = ScreenContains(pattern, ignorecase);
-	lua_pushboolean(L, match);
+	const auto frame = CurrentFrame(L);
+	auto* dl         = GetDebugLog(L);
 
-	auto* dl = GetDebugLog(L);
-	if (dl && dl->IsOpen()) {
-		dl->Trace(CurrentFrame(L),
-		          "dosbox.screen_match('%.*s'%s) -> %s",
-		          TraceLength(pattern),
-		          pattern.data(),
-		          ignorecase ? ", ignorecase" : "",
-		          match ? "true" : "false");
-	}
+	bool match = false;
+	RunGuarded(L, "screen_match", [&] {
+		match = ScreenContains(pattern, ignorecase);
+
+		if (dl && dl->IsOpen()) {
+			dl->Trace(frame,
+			          "dosbox.screen_match('%.*s'%s) -> %s",
+			          TraceLength(pattern),
+			          pattern.data(),
+			          ignorecase ? ", ignorecase" : "",
+			          match ? "true" : "false");
+		}
+	});
+	lua_pushboolean(L, match);
 
 	return 1;
 }
@@ -804,15 +869,20 @@ static int LuaScreenMatch(lua_State* L)
 static int LuaIsTextMode(lua_State* L)
 {
 	RequireScope(L, Webserver::TokenScope::Media, "is_text_mode");
-	const bool text_mode = IsTextMode();
-	lua_pushboolean(L, text_mode);
+	const auto frame = CurrentFrame(L);
+	auto* dl         = GetDebugLog(L);
 
-	auto* dl = GetDebugLog(L);
-	if (dl && dl->IsOpen()) {
-		dl->Trace(CurrentFrame(L),
-		          "dosbox.is_text_mode() -> %s",
-		          text_mode ? "true" : "false");
-	}
+	bool text_mode = false;
+	RunGuarded(L, "is_text_mode", [&] {
+		text_mode = IsTextMode();
+
+		if (dl && dl->IsOpen()) {
+			dl->Trace(frame,
+			          "dosbox.is_text_mode() -> %s",
+			          text_mode ? "true" : "false");
+		}
+	});
+	lua_pushboolean(L, text_mode);
 
 	return 1;
 }
@@ -856,29 +926,44 @@ static int LuaWaitForText(lua_State* L)
 
 	const auto frame = co->CurrentFrame();
 	auto* dl         = GetDebugLog(L);
-	if (dl && dl->IsOpen()) {
-		dl->Trace(frame,
-		          "dosbox.wait_for_text('%.*s', %lld%s)",
-		          TraceLength(pattern),
-		          pattern.data(),
-		          static_cast<long long>(timeout),
-		          ignorecase ? ", ignorecase" : "");
-	}
 
-	if (ScreenContains(pattern, ignorecase)) {
-		lua_pushboolean(L, true);
-
+	bool found = false;
+	RunGuarded(L, "wait_for_text", [&] {
 		if (dl && dl->IsOpen()) {
-			dl->Trace(frame, "dosbox.wait_for_text -> true (immediate)");
+			dl->Trace(frame,
+			          "dosbox.wait_for_text('%.*s', %lld%s)",
+			          TraceLength(pattern),
+			          pattern.data(),
+			          static_cast<long long>(timeout),
+			          ignorecase ? ", ignorecase" : "");
 		}
 
+		found = ScreenContains(pattern, ignorecase);
+
+		if (found && dl && dl->IsOpen()) {
+			dl->Trace(frame, "dosbox.wait_for_text -> true (immediate)");
+		}
+	});
+	if (found) {
+		lua_pushboolean(L, true);
 		return 1;
 	}
 
 	// From here the yield cannot fail, so the overlay and the wait state
-	// are only ever set for a wait the host will resolve.
-	ShowWaitOverlay(pattern);
-	co->SetWaitForText(pattern, ignorecase, frame + static_cast<uint64_t>(timeout));
+	// are only ever set for a wait the host will resolve. The overlay
+	// comes first because it can be taken back: SetWaitForText changes
+	// nothing when it throws, and the overlay is removed again then.
+	RunGuarded(L, "wait_for_text", [&] { ShowWaitOverlay(pattern); });
+
+	const auto failure = Guarded([&] {
+		co->SetWaitForText(pattern,
+		                   ignorecase,
+		                   frame + static_cast<uint64_t>(timeout));
+	});
+	if (failure.failed) {
+		RunGuarded(L, "wait_for_text", [] { OSD_ClearCommand(); });
+		return RaiseHostFailure(L, "wait_for_text", failure);
+	}
 
 	return lua_yield(L, 0);
 }
@@ -891,12 +976,16 @@ static int LuaWaitForText(lua_State* L)
 static int LuaMountLock(lua_State* L)
 {
 	RequireScope(L, Webserver::TokenScope::Control, "mount_lock");
-	MountPolicy::Lock();
+	const auto frame = CurrentFrame(L);
+	auto* dl         = GetDebugLog(L);
 
-	auto* dl = GetDebugLog(L);
-	if (dl && dl->IsOpen()) {
-		dl->Trace(CurrentFrame(L), "dosbox.mount_lock()");
-	}
+	RunGuarded(L, "mount_lock", [&] {
+		MountPolicy::Lock();
+
+		if (dl && dl->IsOpen()) {
+			dl->Trace(frame, "dosbox.mount_lock()");
+		}
+	});
 
 	return 0;
 }
@@ -1029,11 +1118,16 @@ static int LuaOsd(lua_State* L)
 	const auto frame = CurrentFrame(L);
 	auto* dl         = GetDebugLog(L);
 
-	ShowOsd(request, text_view);
+	RunGuarded(L, "osd", [&] {
+		ShowOsd(request, text_view);
 
-	if (dl && dl->IsOpen()) {
-		dl->Trace(frame, "dosbox.osd(\"%.*s\")", TraceLength(text_view), text);
-	}
+		if (dl && dl->IsOpen()) {
+			dl->Trace(frame,
+			          "dosbox.osd(\"%.*s\")",
+			          TraceLength(text_view),
+			          text);
+		}
+	});
 
 	return 0;
 }
@@ -1041,12 +1135,16 @@ static int LuaOsd(lua_State* L)
 // dosbox.osd_clear()
 static int LuaOsdClear(lua_State* L)
 {
-	OSD::OsdManager::Instance().ClearByTag("lua-osd");
+	const auto frame = CurrentFrame(L);
+	auto* dl         = GetDebugLog(L);
 
-	auto* dl = GetDebugLog(L);
-	if (dl && dl->IsOpen()) {
-		dl->Trace(CurrentFrame(L), "dosbox.osd_clear()");
-	}
+	RunGuarded(L, "osd_clear", [&] {
+		OSD::OsdManager::Instance().ClearByTag("lua-osd");
+
+		if (dl && dl->IsOpen()) {
+			dl->Trace(frame, "dosbox.osd_clear()");
+		}
+	});
 
 	return 0;
 }
@@ -1076,11 +1174,16 @@ static int LuaLog(lua_State* L)
 	const auto frame = CurrentFrame(L);
 	auto* dl         = GetDebugLog(L);
 
-	LogScriptMessage(msg_view);
+	RunGuarded(L, "log", [&] {
+		LogScriptMessage(msg_view);
 
-	if (dl && dl->IsOpen()) {
-		dl->Trace(frame, "dosbox.log(\"%.*s\")", TraceLength(msg_view), msg);
-	}
+		if (dl && dl->IsOpen()) {
+			dl->Trace(frame,
+			          "dosbox.log(\"%.*s\")",
+			          TraceLength(msg_view),
+			          msg);
+		}
+	});
 
 	return 0;
 }
@@ -1093,9 +1196,11 @@ static int LuaDebugMsg(lua_State* L)
 
 	const auto frame = CurrentFrame(L);
 	auto* dl         = GetDebugLog(L);
-	if (dl && dl->IsOpen()) {
-		dl->TraceMessage(frame, std::string_view(msg, msg_len));
-	}
+	RunGuarded(L, "debugmsg", [&] {
+		if (dl && dl->IsOpen()) {
+			dl->TraceMessage(frame, std::string_view(msg, msg_len));
+		}
+	});
 
 	return 0;
 }
@@ -1105,10 +1210,14 @@ static int LuaAbort(lua_State* L)
 {
 	const char* msg = luaL_checkstring(L, 1);
 
-	auto* dl = GetDebugLog(L);
-	if (dl && dl->IsOpen()) {
-		dl->Trace(CurrentFrame(L), "dosbox.abort(\"%s\")", msg);
-	}
+	const auto frame = CurrentFrame(L);
+	auto* dl         = GetDebugLog(L);
+
+	RunGuarded(L, "abort", [&] {
+		if (dl && dl->IsOpen()) {
+			dl->Trace(frame, "dosbox.abort(\"%s\")", msg);
+		}
+	});
 
 	return luaL_error(L, "%s", msg);
 }
@@ -1138,12 +1247,14 @@ static int LuaCaptureStart(lua_State* L)
 	const auto frame = CurrentFrame(L);
 	auto* dl         = GetDebugLog(L);
 
-	ShowCommand("capture_start", {}, frame);
-	CAPTURE_StartVideoCapture(mode);
+	RunGuarded(L, "capture_start", [&] {
+		ShowCommand("capture_start", {}, frame);
+		CAPTURE_StartVideoCapture(mode);
 
-	if (dl && dl->IsOpen()) {
-		dl->Trace(frame, "dosbox.capture_start(\"%s\")", mode_str);
-	}
+		if (dl && dl->IsOpen()) {
+			dl->Trace(frame, "dosbox.capture_start(\"%s\")", mode_str);
+		}
+	});
 	return 0;
 }
 
@@ -1155,12 +1266,14 @@ static int LuaCaptureStop(lua_State* L)
 	const auto frame = CurrentFrame(L);
 	auto* dl         = GetDebugLog(L);
 
-	ShowCommand("capture_stop", {}, frame);
-	CAPTURE_StopVideoCapture();
+	RunGuarded(L, "capture_stop", [&] {
+		ShowCommand("capture_stop", {}, frame);
+		CAPTURE_StopVideoCapture();
 
-	if (dl && dl->IsOpen()) {
-		dl->Trace(frame, "dosbox.capture_stop()");
-	}
+		if (dl && dl->IsOpen()) {
+			dl->Trace(frame, "dosbox.capture_stop()");
+		}
+	});
 	return 0;
 }
 

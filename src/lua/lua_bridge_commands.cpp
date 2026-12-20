@@ -12,8 +12,10 @@
 #include "misc/cross.h"
 #include "misc/logging.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <optional>
+#include <utility>
 
 extern "C" {
 #include "lua.h"
@@ -29,6 +31,16 @@ ScriptManager& ScriptManager::Instance()
 {
 	static ScriptManager instance;
 	return instance;
+}
+
+ScriptManager::ScriptManager()
+{
+	if (!engine.GetState()) {
+		LOG_WARNING(
+		        "LUA: Could not set up the Lua state, scripts will "
+		        "not load: %s",
+		        engine.StateError().c_str());
+	}
 }
 
 void ScriptManager::ReportStateTransition(const uint64_t frame_number,
@@ -95,23 +107,38 @@ bool ScriptRateLimiter::ShouldReject(int64_t& retry_after_ms)
 {
 	std::lock_guard<std::mutex> lock(mtx);
 	const auto now = Clock::now();
-	const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-	        now - last_load);
 
-	if (last_load != Clock::time_point{} && elapsed.count() < MinIntervalMs) {
-		retry_after_ms = MinIntervalMs - elapsed.count();
+	if (now < next_allowed) {
+		// Rounded up: a caller told to wait 0 ms would be rejected again.
+		const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
+		        next_allowed - now);
+		retry_after_ms = remaining.count();
 		return true;
 	}
 
-	previous_load = last_load;
-	last_load     = now;
+	previous_next_allowed = next_allowed;
+	next_allowed          = now + std::chrono::milliseconds(MinIntervalMs);
+	accepted_at           = now;
+	refundable            = true;
 	return false;
 }
 
 void ScriptRateLimiter::Refund()
 {
 	std::lock_guard<std::mutex> lock(mtx);
-	last_load = previous_load;
+	if (std::exchange(refundable, false)) {
+		next_allowed = previous_next_allowed;
+	}
+}
+
+void ScriptRateLimiter::RefundFailedLoad()
+{
+	std::lock_guard<std::mutex> lock(mtx);
+	if (std::exchange(refundable, false)) {
+		next_allowed = std::max(previous_next_allowed,
+		                        accepted_at + std::chrono::milliseconds(
+		                                              FailedLoadIntervalMs));
+	}
 }
 
 // -- LuaLoadCommand --
@@ -212,6 +239,7 @@ void LuaLoadCommand::Post(const httplib::Request& req, httplib::Response& res)
 	}
 
 	if (!cmd.error.empty()) {
+		rate_limiter.RefundFailedLoad();
 		res.status = 400;
 		json err;
 		err["error"] = cmd.error;

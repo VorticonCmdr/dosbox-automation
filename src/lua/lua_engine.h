@@ -43,6 +43,13 @@ ScriptResult CallProtected(lua_State* L, ProtectedFn fn, void* arg);
 class LuaEngine {
 public:
 	static constexpr size_t DefaultMemoryCapBytes    = 16 * 1024 * 1024;
+
+	// Cap of a new state while ReplaceScript compiles into it. The
+	// largest source the API accepts (ScriptValidator::MaxBodySize,
+	// 256 KB) compiles in about 4 MB at worst: a chunk of nothing but
+	// distinct global names or string constants.
+	static constexpr size_t CompileBudgetBytes = 8 * 1024 * 1024;
+
 	static constexpr int64_t DefaultInstructionLimit = 1000000;
 	static constexpr int64_t DefaultWallClockLimitMs = 5000;
 
@@ -58,7 +65,8 @@ public:
 
 	// Compiles source into a new state and switches to it only when that
 	// worked. On failure the current state and its loaded script are
-	// untouched.
+	// untouched. The compiled chunk has to fit in CompileBudgetBytes;
+	// once loaded, the script runs under the full cap.
 	ScriptResult ReplaceScript(const std::string& source, const std::string& name);
 
 	// ReplaceScript with the source of the loaded script: the same script
@@ -110,6 +118,13 @@ public:
 		return state;
 	}
 
+	// Why GetState() is null: the cap leaves no room for a state with
+	// the libraries, or the host is out of memory. Empty otherwise.
+	const std::string& StateError() const
+	{
+		return state_error;
+	}
+
 	bool HasLoadedScript() const
 	{
 		return has_loaded_script;
@@ -146,6 +161,7 @@ private:
 	struct StateHandle {
 		std::unique_ptr<AllocState> alloc = {};
 		lua_State* state                  = nullptr;
+		std::string error                 = {};
 	};
 
 	static void* LuaAllocator(void* ud, void* ptr, size_t osize, size_t nsize);
@@ -155,6 +171,7 @@ private:
 	size_t memory_cap = DefaultMemoryCapBytes;
 	std::unique_ptr<AllocState> alloc_state = std::make_unique<AllocState>();
 	lua_State* state              = nullptr;
+	std::string state_error                 = {};
 	uint64_t state_generation     = 0;
 	bool state_used               = false;
 	std::string loaded_source     = {};
@@ -166,7 +183,7 @@ private:
 	bool has_loaded_script        = false;
 	const char* limit_error       = nullptr;
 
-	StateHandle NewState();
+	StateHandle NewState(size_t cap);
 	void AdoptState(StateHandle fresh);
 	void DestroyState();
 	void RearmLimits();

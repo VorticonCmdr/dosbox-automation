@@ -60,7 +60,7 @@ public:
 	void ReapStalledWaits();
 
 private:
-	ScriptManager() = default;
+	ScriptManager();
 
 	// Shared post-step bookkeeping: OSD running icon and state transition log.
 	void ReportStateTransition(uint64_t frame_number, ScriptState prev_state,
@@ -84,12 +84,26 @@ public:
 	// never reached the emulation thread.
 	void Refund();
 
-private:
-	using Clock                            = std::chrono::steady_clock;
-	static constexpr int64_t MinIntervalMs = 2000;
+	// Same for a load the engine refused, a compile error mostly: the
+	// caller wants to fix the script and try again, not sit out the
+	// full interval. Each attempt still cost a compile, so a short
+	// interval since it was accepted stays in force.
+	void RefundFailedLoad();
 
-	Clock::time_point last_load     = {};
-	Clock::time_point previous_load = {};
+	static constexpr int64_t MinIntervalMs        = 2000;
+	static constexpr int64_t FailedLoadIntervalMs = 100;
+
+private:
+	using Clock = std::chrono::steady_clock;
+
+	// When the next load is accepted, and what that was before the
+	// last accepted call moved it.
+	Clock::time_point next_allowed          = {};
+	Clock::time_point previous_next_allowed = {};
+	Clock::time_point accepted_at           = {};
+
+	// A slot is given back once, whichever refund comes first.
+	bool refundable = false;
 	std::mutex mtx;
 };
 

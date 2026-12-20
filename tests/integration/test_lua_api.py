@@ -4,6 +4,7 @@
 
 """Integration tests for the Lua scripting REST endpoints."""
 
+import os
 import time
 
 import pytest
@@ -156,6 +157,23 @@ def test_script_load_bad_content_type_does_not_consume_the_rate_limit_slot(dosbo
     assert r2.status_code == 200
 
 
+def test_script_load_compile_error_gives_the_rate_limit_slot_back(dosbox):
+    # A load that fails to compile keeps only a 100 ms floor, so fixing
+    # a typo does not cost the full 2 s interval.
+    time.sleep(2.1)
+
+    r1 = dosbox.script_load("this is not valid lua (((", name="typo")
+    assert r1.status_code == 400
+
+    time.sleep(0.3)
+    r2 = dosbox.script_load("dosbox.log('fixed')", name="fixed")
+    assert r2.status_code == 200
+
+    # The load that worked holds the slot as before.
+    r3 = dosbox.script_load("dosbox.log('again')", name="again")
+    assert r3.status_code == 429
+
+
 def test_script_log_requires_a_debug_load(dosbox):
     time.sleep(2.1)
     dosbox.script_load("dosbox.output.x = 1", name="no-debug")
@@ -203,6 +221,29 @@ def test_script_log_survives_after_the_script_completes(dosbox):
     r = dosbox.script_log()
     assert r.status_code == 200
     assert "completed" in r.json()["content"]
+
+
+def test_restart_in_the_same_second_keeps_the_earlier_debug_log(dosbox):
+    # Log names carry a timestamp with one-second resolution. A second
+    # start right after the first run used to reopen, and truncate, the
+    # first run's file.
+    time.sleep(2.1)
+    dosbox.script_load("dosbox.debugmsg('marker')", name="twice", debug=True)
+
+    paths = []
+    for _run in range(3):
+        assert dosbox.script_start().status_code == 200
+        assert dosbox.wait_script_done()["state"] == "completed"
+        paths.append(dosbox.script_status().json()["log_path"])
+
+    assert len(set(paths)) == len(paths)
+    for path in paths:
+        assert os.path.basename(path).startswith("lua-debug-")
+        assert path.endswith("-twice.log")
+        with open(path, encoding="utf-8") as log:
+            content = log.read()
+        assert "marker" in content
+        assert "completed" in content
 
 
 def test_failed_reload_keeps_the_loaded_script_and_its_log(dosbox):
