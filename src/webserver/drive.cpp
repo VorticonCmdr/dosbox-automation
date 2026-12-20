@@ -4,6 +4,7 @@
 
 #include "drive.h"
 #include "bridge.h"
+#include "guest_memory.h"
 #include "webserver.h"
 
 #include "config/setup.h"
@@ -76,6 +77,12 @@ InstallFailure DescribeInstallFailure(const DriveInstallResult result)
 		return {httplib::StatusCode::BadRequest_400,
 		        "unknown_geometry",
 		        "Cannot determine the disk geometry of this hard disk image"};
+	case DriveInstallResult::LowMemoryUnmapped:
+		return {httplib::StatusCode::Conflict_409,
+		        GuestMemory::PageNotPresentCode,
+		        "The guest has paging on and part of its first megabyte "
+		        "is not mapped (page not present), so the DOS drive "
+		        "tables cannot be updated right now"};
 	}
 	return {httplib::StatusCode::InternalServerError_500, "unknown", "Unknown error"};
 }
@@ -160,7 +167,117 @@ FatGeometry FindFatGeometry(const std::string& image_path)
 	        static_cast<uint32_t>(probe.geometry.cylinders)};
 }
 
+void SendInvalidDriveLetter(Response& res)
+{
+	res.status = httplib::StatusCode::BadRequest_400;
+	json err;
+	err["error"] =
+	        "Invalid drive letter: 'drive' must be a single "
+	        "letter A-Z";
+	err["error_code"] = "invalid_drive_letter";
+	err["retryable"]  = false;
+	send_json(res, err);
+}
+
+// True when a symlink on the path leads nowhere, or part of the path
+// cannot be examined. weakly_canonical() takes a dangling symlink for a
+// name that does not exist yet and leaves it in place, so a link to a
+// missing target outside the roots would pass for a missing entry inside
+// them, and the answer would tell whether the target exists.
+bool HasUnresolvableSymlink(const std::filesystem::path& absolute)
+{
+	using std::filesystem::file_type;
+
+	std::filesystem::path prefix = {};
+	for (const auto& component : absolute) {
+		prefix /= component;
+
+		std::error_code ec = {};
+		const auto entry = std::filesystem::symlink_status(prefix, ec);
+		if (entry.type() == file_type::not_found) {
+			// Nothing past here exists, so nothing past here is a link
+			return false;
+		}
+		if (entry.type() == file_type::none) {
+			return true;
+		}
+		if (entry.type() == file_type::symlink &&
+		    !std::filesystem::exists(std::filesystem::status(prefix, ec))) {
+			return true;
+		}
+	}
+	return false;
+}
+
+// The roots an API image mount may come from, as ValidateImagePath
+// assembles them.
+std::vector<std::filesystem::path> ImageRoots()
+{
+	auto roots = MountPolicy::AllowedImageRoots();
+	if (const auto anchor = MountPolicy::ConfAnchor(); !anchor.empty()) {
+		roots.push_back(anchor);
+	}
+	return roots;
+}
+
 } // namespace
+
+std::optional<char> ParseDriveLetter(std::string_view text)
+{
+	if (text.size() == 2 && text[1] == ':') {
+		text.remove_suffix(1);
+	}
+	if (text.size() != 1) {
+		return std::nullopt;
+	}
+	const auto c = text[0];
+	if (c >= 'a' && c <= 'z') {
+		return static_cast<char>(c - 'a' + 'A');
+	}
+	if (c >= 'A' && c <= 'Z') {
+		return c;
+	}
+	return std::nullopt;
+}
+
+bool IsInsideAllowedRoots(const std::string& raw_path,
+                          const std::vector<std::filesystem::path>& roots)
+{
+	// The OS would stop reading at a NUL and look up a different path
+	// than the one compared here.
+	if (raw_path.empty() || raw_path.contains('\0')) {
+		return false;
+	}
+
+	try {
+		std::error_code ec  = {};
+		const auto absolute = std::filesystem::absolute(
+		        std::filesystem::path(raw_path), ec);
+		if (ec) {
+			return false;
+		}
+		if (!MountPolicy::IsUnderAnyRoot(absolute.lexically_normal(), roots)) {
+			return false;
+		}
+
+		if (HasUnresolvableSymlink(absolute)) {
+			return false;
+		}
+		// Catches a symlink below a root that leads out of it. Resolves
+		// as much of the path as exists and folds the rest, so a
+		// missing leaf behind such a link is still seen to be outside.
+		const auto resolved = std::filesystem::weakly_canonical(absolute, ec);
+		return !ec && MountPolicy::IsUnderAnyRoot(resolved, roots);
+	} catch (const std::exception&) {
+		// A path the platform cannot represent
+		return false;
+	}
+}
+
+bool FitsLocalDrivePath(const std::string_view host_path)
+{
+	return host_path.size() < CROSS_LEN;
+}
 
 bool IsCdRomImage(const std::filesystem::path& image_path)
 {
@@ -202,6 +319,13 @@ DriveInstallResult InstallDrive(const int drive_index,
 		return DriveInstallResult::VirtualDrive;
 	}
 
+	// Unmounting (MSCDEX) and the media ID table below reach into the
+	// guest's first megabyte with the plain accessors.
+	if (!GuestMemory::RealModeAreaMapped()) {
+		return DriveInstallResult::LowMemoryUnmapped;
+	}
+	const GuestMemory::AccessScope low_memory(0, GuestMemory::RealModeAreaBytes);
+
 	if (Drives.at(drive_index)) {
 		// Return codes are those of DOS_Drive::UnMount(): 1 from the
 		// virtual drive, 2 when MSCDEX keeps the drive.
@@ -220,10 +344,12 @@ DriveInstallResult InstallDrive(const int drive_index,
 	DriveManager::RegisterFilesystemImage(drive_index, new_drive);
 	Drives.at(drive_index) = new_drive;
 
-	constexpr PhysPt MediaIdEntrySize = 9;
-	mem_writeb(RealToPhysical(dos.tables.mediaid) +
-	                   static_cast<PhysPt>(drive_index) * MediaIdEntrySize,
-	           new_drive->GetMediaByte());
+	// Cannot fail: the table is in the area checked above.
+	constexpr PhysPt MediaIdEntrySize       = 9;
+	const std::array<uint8_t, 1> media_byte = {new_drive->GetMediaByte()};
+	GuestMemory::Write(RealToPhysical(dos.tables.mediaid) +
+	                           static_cast<PhysPt>(drive_index) * MediaIdEntrySize,
+	                   media_byte);
 
 	return DriveInstallResult::Ok;
 }
@@ -237,6 +363,9 @@ DriveInstallResult InstallFatImage(const int drive_index,
 	// the image.
 	if (IsVirtualDrive(drive_index)) {
 		return DriveInstallResult::VirtualDrive;
+	}
+	if (!GuestMemory::RealModeAreaMapped()) {
+		return DriveInstallResult::LowMemoryUnmapped;
 	}
 
 	const auto geometry = FindFatGeometry(image_path);
@@ -294,6 +423,17 @@ void DriveSwapCommand::Execute()
 		locked = true;
 		error  = "mount is locked";
 		LOG_WARNING("DRIVE-SWAP: Blocked - locked");
+		return;
+	}
+
+	// Decided before the policy looks the path up, which reports what it
+	// finds: whether a path exists, and what it is, is only told for
+	// paths inside the roots.
+	if (!IsInsideAllowedRoots(image_path, ImageRoots())) {
+		deny_reason = DenyReason::OutsideWhitelist;
+		error       = "Blocked by mount policy";
+		LOG_WARNING("DRIVE-SWAP: Blocked - policy violation (%s)",
+		            std::string(DriveDenyReasonCode(deny_reason)).c_str());
 		return;
 	}
 
@@ -367,15 +507,9 @@ void DriveSwapCommand::Post(const Request& req, Response& res)
 		return;
 	}
 
-	const auto drive_str = body["drive"].get<std::string>();
-	if (drive_str.empty() ||
-	    !std::isalpha(static_cast<unsigned char>(drive_str[0]))) {
-		res.status = httplib::StatusCode::BadRequest_400;
-		json err;
-		err["error"]      = "Invalid drive letter";
-		err["error_code"] = "invalid_drive_letter";
-		err["retryable"]  = false;
-		send_json(res, err);
+	const auto drive = ParseDriveLetter(body["drive"].get<std::string>());
+	if (!drive) {
+		SendInvalidDriveLetter(res);
 		return;
 	}
 
@@ -389,7 +523,7 @@ void DriveSwapCommand::Post(const Request& req, Response& res)
 		return;
 	}
 
-	DriveSwapCommand cmd(drive_str[0], body["image"].get<std::string>());
+	DriveSwapCommand cmd(*drive, body["image"].get<std::string>());
 	cmd.WaitForCompletion(5000);
 
 	if (!cmd.error.empty()) {
@@ -430,10 +564,7 @@ void DriveSwapCommand::Post(const Request& req, Response& res)
 
 	json result;
 	result["status"] = "ok";
-	result["drive"]  = std::string(1,
-	                               static_cast<char>(std::toupper(
-	                                       static_cast<unsigned char>(
-	                                               drive_str[0]))));
+	result["drive"]  = std::string(1, *drive);
 	send_json(res, result);
 }
 
@@ -461,6 +592,16 @@ void DriveMountCommand::Execute()
 	// API-driven mount, so conf_anchor is empty - ValidateDirectoryMount
 	// already treats that as "no conf-relative root", not as "allow
 	// everything".
+	// As in DriveSwapCommand: nothing is told about a path outside the
+	// allowed bases beyond that it is outside.
+	if (!IsInsideAllowedRoots(host_path, MountPolicy::AllowedBases())) {
+		deny_reason = DenyReason::OutsideWhitelist;
+		error       = "Blocked by mount policy";
+		LOG_WARNING("DRIVE-MOUNT: Blocked - policy violation (%s)",
+		            std::string(DriveDenyReasonCode(deny_reason)).c_str());
+		return;
+	}
+
 	const auto verdict = MountPolicy::ValidateDirectoryMount(
 	        std::filesystem::path(host_path),
 	        /*conf_anchor=*/{},
@@ -498,6 +639,13 @@ void DriveMountCommand::Execute()
 	auto final_path = resolved.string();
 	if (!final_path.empty() && final_path.back() != CROSS_FILESPLIT) {
 		final_path += CROSS_FILESPLIT;
+	}
+	if (!FitsLocalDrivePath(final_path)) {
+		path_too_long = true;
+		error = "Path is too long to mount: the resolved directory "
+		        "can be at most " +
+		        std::to_string(CROSS_LEN - 1) + " bytes";
+		return;
 	}
 
 	// Geometry left at the engine's own defaults (0,0,0,0 = autodetect
@@ -552,15 +700,9 @@ void DriveMountCommand::Post(const Request& req, Response& res)
 		return;
 	}
 
-	const auto drive_str = body["drive"].get<std::string>();
-	if (drive_str.empty() ||
-	    !std::isalpha(static_cast<unsigned char>(drive_str[0]))) {
-		res.status = httplib::StatusCode::BadRequest_400;
-		json err;
-		err["error"]      = "Invalid drive letter";
-		err["error_code"] = "invalid_drive_letter";
-		err["retryable"]  = false;
-		send_json(res, err);
+	const auto drive = ParseDriveLetter(body["drive"].get<std::string>());
+	if (!drive) {
+		SendInvalidDriveLetter(res);
 		return;
 	}
 
@@ -581,10 +723,7 @@ void DriveMountCommand::Post(const Request& req, Response& res)
 	const auto readonly = body.value("readonly", false);
 	const auto label    = body.value("label", std::string{});
 
-	DriveMountCommand cmd(drive_str[0],
-	                      body["path"].get<std::string>(),
-	                      readonly,
-	                      label);
+	DriveMountCommand cmd(*drive, body["path"].get<std::string>(), readonly, label);
 	cmd.WaitForCompletion(5000);
 
 	if (!cmd.error.empty()) {
@@ -603,6 +742,9 @@ void DriveMountCommand::Post(const Request& req, Response& res)
 		} else if (cmd.not_a_directory) {
 			res.status        = httplib::StatusCode::BadRequest_400;
 			err["error_code"] = "not_a_directory";
+		} else if (cmd.path_too_long) {
+			res.status        = httplib::StatusCode::BadRequest_400;
+			err["error_code"] = "path_too_long";
 		} else if (cmd.invalid_drive) {
 			res.status        = httplib::StatusCode::BadRequest_400;
 			err["error_code"] = "invalid_drive_letter";
@@ -620,10 +762,7 @@ void DriveMountCommand::Post(const Request& req, Response& res)
 
 	json result;
 	result["status"] = "ok";
-	result["drive"]  = std::string(1,
-	                               static_cast<char>(std::toupper(
-	                                       static_cast<unsigned char>(
-	                                               drive_str[0]))));
+	result["drive"]  = std::string(1, *drive);
 	send_json(res, result);
 }
 
@@ -957,8 +1096,25 @@ void MountHandlers::GetDirectories(const Request& req, Response& res)
 		return;
 	}
 
-	const auto canonical = MountPolicy::CanonicalizeExisting(
-	        req.get_param_value("path"));
+	const auto send_outside_whitelist = [&res] {
+		res.status = httplib::StatusCode::Forbidden_403;
+		json err;
+		err["error"]      = "path is outside every allowed mount base";
+		err["error_code"] = "outside_whitelist";
+		err["retryable"]  = false;
+		send_json(res, err);
+	};
+
+	// First, and with one answer for everything outside: the checks
+	// below say whether a path exists and what it is, which is only to
+	// be told about paths inside the allowed bases.
+	const auto path_param = req.get_param_value("path");
+	if (!IsInsideAllowedRoots(path_param, MountPolicy::AllowedBases())) {
+		send_outside_whitelist();
+		return;
+	}
+
+	const auto canonical = MountPolicy::CanonicalizeExisting(path_param);
 	if (!canonical) {
 		res.status = httplib::StatusCode::BadRequest_400;
 		json err;
@@ -969,22 +1125,19 @@ void MountHandlers::GetDirectories(const Request& req, Response& res)
 		return;
 	}
 
+	// Again on what was actually resolved: a symlink can have been
+	// swapped in since the check above.
+	if (!MountPolicy::IsUnderAnyRoot(*canonical, MountPolicy::AllowedBases())) {
+		send_outside_whitelist();
+		return;
+	}
+
 	std::error_code dir_ec;
 	if (!std::filesystem::is_directory(*canonical, dir_ec) || dir_ec) {
 		res.status = httplib::StatusCode::BadRequest_400;
 		json err;
 		err["error"]      = "path is not a directory";
 		err["error_code"] = "not_a_directory";
-		err["retryable"]  = false;
-		send_json(res, err);
-		return;
-	}
-
-	if (!MountPolicy::IsUnderAnyRoot(*canonical, MountPolicy::AllowedBases())) {
-		res.status = httplib::StatusCode::Forbidden_403;
-		json err;
-		err["error"]      = "path is outside every allowed mount base";
-		err["error_code"] = "outside_whitelist";
 		err["retryable"]  = false;
 		send_json(res, err);
 		return;

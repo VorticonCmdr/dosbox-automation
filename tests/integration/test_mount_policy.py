@@ -683,3 +683,178 @@ def test_drive_mount_rejected_after_lock(dosbox_e2e, tmp_path):
     r = inst.client.drive_mount("W", str(data_dir))
     assert r.status_code == 403
     assert r.json().get("error_code") == "mount_locked"
+
+
+# -----------------------------------------------------------------------
+# Paths outside the allowed roots: one answer, whatever is there
+# -----------------------------------------------------------------------
+
+def outside_paths(inside: Path, elsewhere: Path) -> list[str]:
+    """Paths outside `inside`: real and missing, plain, dotted and linked.
+
+    `elsewhere` holds a directory `secret` and an image `secret.img`.
+    Three symlinks are planted in `inside`: to a directory, to a file and
+    to nothing, all pointing out of it.
+    """
+    (inside / "link_dir").symlink_to(elsewhere)
+    (inside / "link_file").symlink_to(elsewhere / "secret.img")
+    (inside / "link_dangling").symlink_to(elsewhere / "no_such_target")
+    return [
+        str(elsewhere),
+        str(elsewhere / "secret"),
+        str(elsewhere / "secret.img"),
+        str(elsewhere / "no_such_entry"),
+        str(elsewhere / "no" / "such" / "tree"),
+        str(inside / ".." / elsewhere.name),
+        str(inside / ".." / elsewhere.name / "secret.img"),
+        str(inside / ".." / "no_such_sibling"),
+        str(inside / "link_dir"),
+        str(inside / "link_dir" / "secret"),
+        str(inside / "link_dir" / "secret.img"),
+        str(inside / "link_dir" / "no_such_entry"),
+        str(inside / "link_file"),
+        str(inside / "link_dangling"),
+        str(inside) + "_other",
+        "/",
+        "/etc",
+        "/etc/passwd",
+        "/no/such/path/anywhere",
+        "../../../../../../../../etc/passwd",
+    ]
+
+
+def make_outside_tree(tmp_path: Path) -> Path:
+    elsewhere = (tmp_path / "elsewhere").resolve()
+    (elsewhere / "secret").mkdir(parents=True)
+    write_floppy_image(elsewhere / "secret.img")
+    return elsewhere
+
+
+def assert_same_answer(responses: dict, status: int) -> None:
+    """Every response has `status`, error_code outside_whitelist, one body."""
+    bodies = {path: r.text for path, r in responses.items()}
+    for path, r in responses.items():
+        assert r.status_code == status, f"{path}: {r.status_code} {r.text}"
+        assert r.json().get("error_code") == "outside_whitelist", f"{path}: {r.text}"
+    assert len(set(bodies.values())) == 1, f"answers differ: {bodies}"
+
+
+def test_mount_directories_outside_paths_are_indistinguishable(dosbox_e2e, tmp_path):
+    """The directory browser tells nothing about paths outside allowed_bases."""
+    game_dir = (tmp_path / "game").resolve()
+    game_dir.mkdir()
+    data_dir = (tmp_path / "data").resolve()
+    data_dir.mkdir()
+    elsewhere = make_outside_tree(tmp_path)
+
+    inst = dosbox_e2e(conf_dir=game_dir, allowed_bases=[data_dir])
+    responses = {
+        path: inst.client._get("/api/v1/mount/directories", params={"path": path})
+        for path in outside_paths(data_dir, elsewhere)
+    }
+    assert_same_answer(responses, 403)
+
+    # Inside the base the browser still says what is wrong.
+    r = inst.client._get("/api/v1/mount/directories",
+                         params={"path": str(data_dir / "no_such_entry")})
+    assert r.status_code == 400
+    assert r.json().get("error_code") == "does_not_resolve"
+
+
+def test_drive_mount_outside_paths_are_indistinguishable(dosbox_e2e, tmp_path):
+    """drive/mount tells nothing about paths outside allowed_bases."""
+    game_dir = (tmp_path / "game").resolve()
+    game_dir.mkdir()
+    data_dir = (tmp_path / "data").resolve()
+    data_dir.mkdir()
+    elsewhere = make_outside_tree(tmp_path)
+
+    inst = dosbox_e2e(conf_dir=game_dir, allowed_bases=[data_dir])
+    responses = {
+        path: inst.client.drive_mount("W", path)
+        for path in outside_paths(data_dir, elsewhere)
+    }
+    assert_same_answer(responses, 400)
+
+    listing = inst.client.drive_list().json()
+    entry = next(d for d in listing["drives"] if d["letter"] == "W")
+    assert entry["mounted"] is False
+
+
+def test_drive_swap_outside_paths_are_indistinguishable(dosbox_e2e, tmp_path):
+    """drive/swap tells nothing about paths outside the image roots."""
+    game_dir = (tmp_path / "game").resolve()
+    game_dir.mkdir()
+    elsewhere = make_outside_tree(tmp_path)
+
+    inst = dosbox_e2e(conf_dir=game_dir)
+    responses = {
+        path: inst.client.drive_swap("A", path)
+        for path in outside_paths(game_dir, elsewhere)
+    }
+    assert_same_answer(responses, 400)
+
+
+# -----------------------------------------------------------------------
+# Drive letter: one letter, not the first character of anything
+# -----------------------------------------------------------------------
+
+@pytest.mark.parametrize("drive", ["CDROM", "AB", "W:\\", "W::", " W", "", "1", ":"])
+def test_drive_letter_must_be_a_single_letter(dosbox_e2e, tmp_path, drive):
+    """"CDROM" used to mount on C: because only its first character counted."""
+    game_dir = (tmp_path / "game").resolve()
+    game_dir.mkdir()
+    data_dir = (tmp_path / "data").resolve()
+    data_dir.mkdir()
+    disk = write_floppy_image(game_dir / "disk.img")
+
+    inst = dosbox_e2e(conf_dir=game_dir, allowed_bases=[data_dir])
+    before = inst.client.drive_list().json()
+
+    r = inst.client.drive_mount(drive, str(data_dir))
+    assert r.status_code == 400, f"Expected 400, got {r.status_code}: {r.text}"
+    assert r.json().get("error_code") == "invalid_drive_letter"
+
+    r = inst.client.drive_swap(drive, str(disk))
+    assert r.status_code == 400, f"Expected 400, got {r.status_code}: {r.text}"
+    assert r.json().get("error_code") == "invalid_drive_letter"
+
+    assert inst.client.drive_list().json() == before
+
+
+@pytest.mark.parametrize("drive", ["w", "W:", "w:"])
+def test_drive_letter_accepts_lower_case_and_a_colon(dosbox_e2e, tmp_path, drive):
+    game_dir = (tmp_path / "game").resolve()
+    game_dir.mkdir()
+    data_dir = (tmp_path / "data").resolve()
+    data_dir.mkdir()
+
+    inst = dosbox_e2e(conf_dir=game_dir, allowed_bases=[data_dir])
+    r = inst.client.drive_mount(drive, str(data_dir))
+    assert r.status_code == 200, f"Expected 200, got {r.status_code}: {r.text}"
+    assert r.json().get("drive") == "W"
+
+
+def test_drive_mount_rejects_a_path_too_long_for_the_drive(dosbox_e2e, tmp_path):
+    """A path past the drive's 511 byte buffer is refused, not cut short."""
+    game_dir = (tmp_path / "game").resolve()
+    game_dir.mkdir()
+    data_dir = (tmp_path / "data").resolve()
+    data_dir.mkdir()
+
+    deep = data_dir
+    while len(str(deep)) < 520:
+        deep = deep / ("d" * 100)
+    try:
+        deep.mkdir(parents=True)
+    except OSError:
+        pytest.skip("host filesystem does not take a path this long")
+
+    inst = dosbox_e2e(conf_dir=game_dir, allowed_bases=[data_dir])
+    r = inst.client.drive_mount("W", str(deep))
+    assert r.status_code == 400, f"Expected 400, got {r.status_code}: {r.text}"
+    assert r.json().get("error_code") == "path_too_long"
+
+    listing = inst.client.drive_list().json()
+    entry = next(d for d in listing["drives"] if d["letter"] == "W")
+    assert entry["mounted"] is False

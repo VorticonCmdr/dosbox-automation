@@ -19,9 +19,12 @@
 
 #include <gtest/gtest.h>
 
+#include "cpu/cpu.h"
+#include "cpu/paging.h"
 #include "dos/dos.h"
 #include "dos/drives.h"
 #include "dos/programs/mount.h"
+#include "dos/programs/mount_policy.h"
 #include "dosbox_test_fixture.h"
 #include "hardware/memory.h"
 #include "ints/bios_disk.h"
@@ -387,46 +390,333 @@ TEST_F(ScanDirectoryTest, BoundsRawEntriesWalkedNotJustAcceptedSubdirectories)
 	EXPECT_TRUE(result.truncated);
 }
 
-// -- MountHandlers::GetDirectories: HTTP-level request handling --
-//
-// MountPolicy::AllowedBases()/AllowedImageRoots() assert() that
-// InitPolicyConfig() has already run - a one-way, process-wide init this
-// test binary never performs (the same reason no test here calls
-// GetPolicy or GetImages directly either). That rules out unit-testing
-// the no-path listing branch and the whitelist check, both of which call
-// AllowedBases(); only the branches that respond before reaching it are
-// covered here, mirroring the split DriveMountPost above already
-// documents. The excluded branches are live-verified instead.
+// -- ParseDriveLetter --
 
-TEST(MountHandlersGetDirectories, RejectsPathThatDoesNotResolve)
+TEST(ParseDriveLetterTest, AcceptsOneLetterInEitherCase)
 {
-	httplib::Request req;
-	req.params.emplace("path", "/does/not/exist/anywhere");
-	httplib::Response res;
-	MountHandlers::GetDirectories(req, res);
-
-	EXPECT_EQ(res.status, 400);
-	const auto j = nlohmann::json::parse(res.body);
-	EXPECT_EQ(j.at("error_code").get<std::string>(), "does_not_resolve");
+	EXPECT_EQ(ParseDriveLetter("A"), 'A');
+	EXPECT_EQ(ParseDriveLetter("Z"), 'Z');
+	EXPECT_EQ(ParseDriveLetter("c"), 'C');
+	EXPECT_EQ(ParseDriveLetter("z"), 'Z');
 }
 
-TEST(MountHandlersGetDirectories, RejectsPathThatIsARegularFileNotADirectory)
+TEST(ParseDriveLetterTest, AcceptsASingleTrailingColon)
 {
-	std::error_code ec;
-	const auto tmp_file = fs::temp_directory_path() /
-	                      "mount_directories_not_a_dir_test.txt";
-	std::ofstream(tmp_file) << "x";
+	EXPECT_EQ(ParseDriveLetter("C:"), 'C');
+	EXPECT_EQ(ParseDriveLetter("w:"), 'W');
+}
 
-	httplib::Request req;
-	req.params.emplace("path", tmp_file.string());
-	httplib::Response res;
-	MountHandlers::GetDirectories(req, res);
+TEST(ParseDriveLetterTest, RejectsAnythingLongerThanALetter)
+{
+	// Used to mount on C: because only the first character was looked at.
+	EXPECT_FALSE(ParseDriveLetter("CDROM").has_value());
+	EXPECT_FALSE(ParseDriveLetter("AB").has_value());
+	EXPECT_FALSE(ParseDriveLetter("C:\\").has_value());
+	EXPECT_FALSE(ParseDriveLetter("C::").has_value());
+	EXPECT_FALSE(ParseDriveLetter("C:/").has_value());
+	EXPECT_FALSE(ParseDriveLetter("C ").has_value());
+	EXPECT_FALSE(ParseDriveLetter(" C").has_value());
+	EXPECT_FALSE(ParseDriveLetter(std::string_view("C\0", 2)).has_value());
+	EXPECT_FALSE(ParseDriveLetter(std::string_view("C\0:", 3)).has_value());
+}
 
-	fs::remove(tmp_file, ec);
+TEST(ParseDriveLetterTest, RejectsNonLetters)
+{
+	EXPECT_FALSE(ParseDriveLetter("").has_value());
+	EXPECT_FALSE(ParseDriveLetter(":").has_value());
+	EXPECT_FALSE(ParseDriveLetter("::").has_value());
+	EXPECT_FALSE(ParseDriveLetter("1").has_value());
+	EXPECT_FALSE(ParseDriveLetter("1:").has_value());
+	EXPECT_FALSE(ParseDriveLetter("@").has_value());
+	EXPECT_FALSE(ParseDriveLetter("[").has_value());
+	EXPECT_FALSE(ParseDriveLetter("`").has_value());
+	EXPECT_FALSE(ParseDriveLetter("{").has_value());
+	EXPECT_FALSE(ParseDriveLetter(std::string_view("\0", 1)).has_value());
+	// Latin-1 and UTF-8 letters that std::isalpha may accept under some
+	// locales, and that would index past the drive table.
+	EXPECT_FALSE(ParseDriveLetter("\xe9").has_value());
+	EXPECT_FALSE(ParseDriveLetter("\xc3\xa9").has_value());
+}
 
-	EXPECT_EQ(res.status, 400);
+// -- FitsLocalDrivePath --
+
+TEST(FitsLocalDrivePathTest, LimitIsTheDriveBufferWithItsTerminator)
+{
+	EXPECT_TRUE(FitsLocalDrivePath(""));
+	EXPECT_TRUE(FitsLocalDrivePath("/games/"));
+	EXPECT_TRUE(FitsLocalDrivePath(std::string(CROSS_LEN - 1, 'a')));
+	EXPECT_FALSE(FitsLocalDrivePath(std::string(CROSS_LEN, 'a')));
+	EXPECT_FALSE(FitsLocalDrivePath(std::string(CROSS_LEN * 4, 'a')));
+}
+
+TEST(FitsLocalDrivePathTest, APathThatFitsIsWhatTheDriveKeeps)
+{
+	const auto longest = "/" + std::string(CROSS_LEN - 3, 'a') + "/";
+	ASSERT_TRUE(FitsLocalDrivePath(longest));
+
+	const localDrive drive(
+	        longest.c_str(), 512, 32, 32765, 16000, MediaId::HardDisk, false);
+	EXPECT_EQ(drive.GetBasedir(), longest);
+}
+
+// -- IsInsideAllowedRoots and the routes that rely on it --
+//
+// A caller with a token must not be able to learn from the answers
+// whether some path outside the allowed roots exists, or what it is.
+
+class AllowedRootsTest : public testing::Test {
+protected:
+	// allowed/                 the one allowed root
+	//   sub/
+	//   file.txt
+	// outside/                 not allowed
+	//   secret/
+	//   secret.txt
+	fs::path tmp_dir = {};
+	fs::path allowed = {};
+	fs::path outside = {};
+
+	void SetUp() override
+	{
+		std::random_device rd = {};
+		auto dist          = std::uniform_int_distribution<uint64_t>();
+		std::error_code ec = {};
+		const auto raw = fs::temp_directory_path() /
+		                 ("allowed_roots_" + std::to_string(dist(rd)));
+		ASSERT_TRUE(fs::create_directory(raw, ec));
+		tmp_dir = fs::canonical(raw, ec);
+		ASSERT_FALSE(ec);
+
+		allowed = tmp_dir / "allowed";
+		outside = tmp_dir / "outside";
+		fs::create_directories(allowed / "sub");
+		fs::create_directories(outside / "secret");
+		std::ofstream(allowed / "file.txt") << "x";
+		std::ofstream(outside / "secret.txt") << "x";
+	}
+
+	void TearDown() override
+	{
+		std::error_code ec = {};
+		fs::remove_all(tmp_dir, ec);
+	}
+
+	// False when this environment does not allow symlinks.
+	static bool Symlink(const fs::path& target, const fs::path& link)
+	{
+		std::error_code ec = {};
+		fs::create_symlink(target, link, ec);
+		return !ec;
+	}
+
+	bool Inside(const fs::path& path) const
+	{
+		return IsInsideAllowedRoots(path.string(), {allowed});
+	}
+
+	// Paths that are outside `allowed`, some real and some not, some
+	// only once ".." or a symlink has been followed.
+	std::vector<std::string> OutsidePaths() const
+	{
+		std::vector<std::string> paths = {
+		        outside.string(),
+		        (outside / "secret").string(),
+		        (outside / "secret.txt").string(),
+		        (outside / "no_such_entry").string(),
+		        (outside / "no" / "such" / "tree").string(),
+		        tmp_dir.string(),
+		        (tmp_dir / "no_such_sibling").string(),
+		        (allowed / ".." / "outside").string(),
+		        (allowed / ".." / "outside" / "secret.txt").string(),
+		        (allowed / ".." / "no_such_sibling").string(),
+		        (allowed / "sub" / ".." / ".." / "outside" / "secret").string(),
+		        (allowed / "no_such_dir" / ".." / ".." / "outside").string(),
+		        // Shares the root's name as a prefix without being
+		        // under it
+		        allowed.string() + "_other",
+		        allowed.string() + "x/sub",
+		        "/",
+		        "/etc",
+		        "/etc/passwd",
+		        "/no/such/path/anywhere",
+		        "..",
+		        "../../../../../../../../etc/passwd",
+		        "no_such_relative_entry",
+		        std::string(8192, 'a'),
+		        "/" + std::string(8192, '/'),
+		};
+		if (Symlink(outside, allowed / "link_out")) {
+			paths.push_back((allowed / "link_out").string());
+			paths.push_back((allowed / "link_out" / "secret").string());
+			paths.push_back(
+			        (allowed / "link_out" / "secret.txt").string());
+			paths.push_back(
+			        (allowed / "link_out" / "no_such_entry").string());
+			paths.push_back(
+			        (allowed / "link_out" / ".." / "outside").string());
+		}
+		if (Symlink(outside / "secret.txt", allowed / "link_file")) {
+			paths.push_back((allowed / "link_file").string());
+		}
+		if (Symlink(outside / "no_such_target", allowed / "link_dangling")) {
+			paths.push_back((allowed / "link_dangling").string());
+			paths.push_back(
+			        (allowed / "link_dangling" / "below").string());
+		}
+		return paths;
+	}
+};
+
+TEST_F(AllowedRootsTest, AcceptsTheRootAndWhatIsUnderIt)
+{
+	EXPECT_TRUE(Inside(allowed));
+	EXPECT_TRUE(Inside(allowed / "sub"));
+	EXPECT_TRUE(Inside(allowed / "file.txt"));
+	EXPECT_TRUE(Inside(allowed.string() + "/"));
+	EXPECT_TRUE(Inside(allowed / "." / "sub"));
+	EXPECT_TRUE(Inside(allowed / "sub" / ".." / "file.txt"));
+}
+
+TEST_F(AllowedRootsTest, AcceptsAMissingPathUnderTheRoot)
+{
+	// Inside is inside whether or not it exists; saying it does not
+	// exist gives nothing away about the rest of the disk.
+	EXPECT_TRUE(Inside(allowed / "no_such_entry"));
+	EXPECT_TRUE(Inside(allowed / "no" / "such" / "tree"));
+}
+
+TEST_F(AllowedRootsTest, RejectsEveryOutsidePathExistingOrNot)
+{
+	for (const auto& path : OutsidePaths()) {
+		EXPECT_FALSE(Inside(path)) << path.substr(0, 200);
+	}
+}
+
+TEST_F(AllowedRootsTest, RejectsAPathThatOnlyLooksInsideUpToANulByte)
+{
+	using namespace std::string_literals;
+	// The OS would stop at the NUL and open the allowed directory.
+	EXPECT_FALSE(Inside(allowed.string() + "\0/../../etc"s));
+	EXPECT_FALSE(Inside(allowed.string() + "/sub\0"s));
+	EXPECT_FALSE(Inside("\0"s));
+	EXPECT_FALSE(Inside(""));
+}
+
+TEST_F(AllowedRootsTest, ASymlinkStayingInsideTheRootIsNotAnEscape)
+{
+	if (!Symlink(allowed / "sub", allowed / "link_in")) {
+		GTEST_SKIP() << "symlink creation not permitted in this environment";
+	}
+	EXPECT_TRUE(Inside(allowed / "link_in"));
+	EXPECT_TRUE(Inside(allowed / "link_in" / "no_such_entry"));
+}
+
+TEST_F(AllowedRootsTest, AnAliasOfTheRootThroughASymlinkIsOutside)
+{
+	// Reaching the root by another name is refused as written, before
+	// anything is looked up, like every other path not under a root.
+	if (!Symlink(allowed, tmp_dir / "alias")) {
+		GTEST_SKIP() << "symlink creation not permitted in this environment";
+	}
+	EXPECT_FALSE(Inside(tmp_dir / "alias"));
+	EXPECT_FALSE(Inside(tmp_dir / "alias" / "sub"));
+}
+
+TEST_F(AllowedRootsTest, NoRootsMeansNothingIsInside)
+{
+	EXPECT_FALSE(IsInsideAllowedRoots(allowed.string(), {}));
+	EXPECT_FALSE(IsInsideAllowedRoots("/", {}));
+}
+
+// -- MountHandlers::GetDirectories: HTTP-level request handling --
+//
+// MountPolicy keeps its roots process-wide. They are pointed at this
+// test's directory and emptied again afterwards.
+
+class MountDirectoriesTest : public AllowedRootsTest {
+protected:
+	void SetUp() override
+	{
+		AllowedRootsTest::SetUp();
+		// The policy looks up the bundled drives directory.
+		init_config_dir();
+		const auto conf = tmp_dir / "policy.conf";
+		std::ofstream(conf) << "[webserver]\nmount_allowed_bases = "
+		                    << allowed.string() << "\n";
+		MountPolicy::InitPolicyConfig(conf);
+	}
+
+	void TearDown() override
+	{
+		MountPolicy::InitPolicyConfig(tmp_dir / "no_such.conf");
+		AllowedRootsTest::TearDown();
+	}
+
+	static httplib::Response Get(const std::string& path)
+	{
+		httplib::Request req;
+		req.params.emplace("path", path);
+		httplib::Response res;
+		MountHandlers::GetDirectories(req, res);
+		return res;
+	}
+};
+
+TEST_F(MountDirectoriesTest, ListsADirectoryInsideAnAllowedBase)
+{
+	const auto res = Get(allowed.string());
+
+	EXPECT_EQ(res.status, -1) << res.body;
 	const auto j = nlohmann::json::parse(res.body);
-	EXPECT_EQ(j.at("error_code").get<std::string>(), "not_a_directory");
+	EXPECT_EQ(j.at("path").get<std::string>(), allowed.string());
+	ASSERT_EQ(j.at("entries").size(), 1u);
+	EXPECT_EQ(j.at("entries")[0].at("name").get<std::string>(), "sub");
+}
+
+TEST_F(MountDirectoriesTest, EveryOutsidePathGetsTheSameAnswer)
+{
+	const auto paths = OutsidePaths();
+	ASSERT_GT(paths.size(), 20u);
+
+	const auto reference = Get(paths.front());
+	EXPECT_EQ(reference.status, 403);
+	EXPECT_EQ(nlohmann::json::parse(reference.body).at("error_code").get<std::string>(),
+	          "outside_whitelist");
+
+	for (const auto& path : paths) {
+		const auto res = Get(path);
+		EXPECT_EQ(res.status, reference.status) << path.substr(0, 200);
+		EXPECT_EQ(res.body, reference.body) << path.substr(0, 200);
+	}
+}
+
+TEST_F(MountDirectoriesTest, AnswerDoesNotEchoThePath)
+{
+	const auto res = Get((outside / "secret.txt").string());
+	EXPECT_EQ(res.body.find("secret"), std::string::npos);
+	EXPECT_EQ(res.body.find(tmp_dir.string()), std::string::npos);
+}
+
+TEST_F(MountDirectoriesTest, InsideTheBasesTheAnswerSaysWhatIsWrong)
+{
+	const auto missing = Get((allowed / "no_such_entry").string());
+	EXPECT_EQ(missing.status, 400);
+	EXPECT_EQ(nlohmann::json::parse(missing.body).at("error_code").get<std::string>(),
+	          "does_not_resolve");
+
+	const auto file = Get((allowed / "file.txt").string());
+	EXPECT_EQ(file.status, 400);
+	EXPECT_EQ(nlohmann::json::parse(file.body).at("error_code").get<std::string>(),
+	          "not_a_directory");
+}
+
+TEST_F(MountDirectoriesTest, ParentStopsAtTheAllowedBase)
+{
+	const auto sub = nlohmann::json::parse(Get((allowed / "sub").string()).body);
+	EXPECT_EQ(sub.at("parent").get<std::string>(), allowed.string());
+
+	const auto base = nlohmann::json::parse(Get(allowed.string()).body);
+	EXPECT_EQ(base.at("parent").get<std::string>(), "");
 }
 
 constexpr int64_t SectorSize = 512;
@@ -604,6 +894,50 @@ TEST(DriveMountPost, RejectsNonAlphabeticDriveLetter)
 	EXPECT_EQ(res.status, 400);
 	const auto j = nlohmann::json::parse(res.body);
 	EXPECT_EQ(j.at("error_code").get<std::string>(), "invalid_drive_letter");
+}
+
+// Both routes answer before a command is queued, so a bad letter never
+// reaches the emulation thread.
+TEST(DriveMountPost, RejectsADriveFieldThatIsMoreThanALetter)
+{
+	// Spelled as they go into the JSON body.
+	for (const auto* drive :
+	     {"CDROM", "AB", R"(C:\\)", "C::", " C", R"(\u0000)"}) {
+		httplib::Request req;
+		req.body = std::string(R"({"drive": ")") + drive +
+		           R"(", "path": "/some/dir"})";
+		httplib::Response res;
+		DriveMountCommand::Post(req, res);
+
+		EXPECT_EQ(res.status, 400) << drive;
+		const auto j = nlohmann::json::parse(res.body);
+		EXPECT_EQ(j.at("error_code").get<std::string>(), "invalid_drive_letter")
+		        << drive;
+	}
+}
+
+TEST(DriveSwapPost, RejectsADriveFieldThatIsMoreThanALetter)
+{
+	for (const auto* drive : {"CDROM", "AB", "", "1", R"(A:\\)", R"(\u00e9)"}) {
+		httplib::Request req;
+		req.body = std::string(R"({"drive": ")") + drive +
+		           R"(", "image": "/some/disk.img"})";
+		httplib::Response res;
+		DriveSwapCommand::Post(req, res);
+
+		EXPECT_EQ(res.status, 400) << drive;
+		const auto j = nlohmann::json::parse(res.body);
+		EXPECT_EQ(j.at("error_code").get<std::string>(), "invalid_drive_letter")
+		        << drive;
+	}
+}
+
+TEST(DriveMountPost, RejectsADriveFieldThatIsNotAString)
+{
+	httplib::Request req;
+	req.body = R"({"drive": 2, "path": "/some/dir"})";
+	httplib::Response res;
+	EXPECT_THROW(DriveMountCommand::Post(req, res), nlohmann::json::exception);
 }
 
 // -- InstallDrive / InstallFatImage --
@@ -1009,6 +1343,136 @@ TEST_F(DriveInstallTest, BinFileIsCdRomUnlessItHasFatBootSignature)
 
 	EXPECT_TRUE(IsCdRomImage(raw_cd));
 	EXPECT_FALSE(IsCdRomImage(fat));
+}
+
+// -- InstallDrive with guest paging on --
+//
+// Mounting writes the media ID table, and unmounting lets the old drive
+// reach into DOS memory. Over a page that is not present, or one ring 3
+// may not touch, the plain accessors would raise a page fault in the
+// guest from inside a Bridge command.
+
+class DriveInstallPagingTest : public DriveInstallTest {
+protected:
+	static constexpr uint32_t DirectoryPhys = 0x200000;
+	static constexpr uint32_t TablePhys     = 0x201000;
+	static constexpr uint32_t Present       = 0x1;
+	static constexpr uint32_t Writable      = 0x2;
+	static constexpr uint32_t UserAccess    = 0x4;
+	static constexpr uint32_t LowPages      = 0x100;
+
+	void SetUp() override
+	{
+		DriveInstallTest::SetUp();
+		ASSERT_GE(MEM_TotalPages(), 0x400u)
+		        << "test needs at least 4 MiB of emulated memory";
+		saved_cpl = cpu.cpl;
+		saved_mpl = cpu.mpl;
+	}
+
+	void TearDown() override
+	{
+		PAGING_Enable(false);
+		cpu.cpl = saved_cpl;
+		cpu.mpl = saved_mpl;
+		DriveInstallTest::TearDown();
+	}
+
+	// Identity map of the first 4 MiB, the first megabyte with
+	// `low_flags`.
+	static void EnablePaging(const uint32_t low_flags)
+	{
+		for (uint32_t i = 0; i < 1024; ++i) {
+			const auto flags = (i < LowPages)
+			                         ? low_flags
+			                         : (Present | Writable | UserAccess);
+			phys_writed(DirectoryPhys + i * 4, 0);
+			phys_writed(TablePhys + i * 4, (i << 12) | flags);
+		}
+		phys_writed(DirectoryPhys,
+		            TablePhys | Present | Writable | UserAccess);
+		PAGING_SetDirBase(DirectoryPhys);
+		PAGING_Enable(true);
+	}
+
+	static uint32_t MediaTablePage()
+	{
+		return RealToPhysical(dos.tables.mediaid) >> 12;
+	}
+
+	static uint8_t MediaByteInPhysicalMemory(const int drive_index)
+	{
+		return phys_readb(RealToPhysical(dos.tables.mediaid) +
+		                  static_cast<PhysPt>(drive_index) * 9);
+	}
+
+	Bitu saved_cpl = 0;
+	Bitu saved_mpl = 0;
+};
+
+TEST_F(DriveInstallPagingTest, InstallsWithLowMemoryMapped)
+{
+	EnablePaging(Present | Writable | UserAccess);
+	const auto drive = MakeLocalDrive();
+
+	EXPECT_EQ(InstallDrive(TestDriveIndex, drive), DriveInstallResult::Ok);
+	EXPECT_EQ(Drives.at(TestDriveIndex), drive);
+	EXPECT_EQ(MediaByteInPhysicalMemory(TestDriveIndex), MediaId::HardDisk);
+}
+
+TEST_F(DriveInstallPagingTest, InstallsFromRing3OverSupervisorOnlyReadOnlyLowMemory)
+{
+	EnablePaging(Present);
+	cpu.cpl          = 3;
+	cpu.mpl          = 3;
+	const auto drive = MakeLocalDrive();
+
+	EXPECT_EQ(InstallDrive(TestDriveIndex, drive), DriveInstallResult::Ok);
+	EXPECT_EQ(Drives.at(TestDriveIndex), drive);
+	EXPECT_EQ(MediaByteInPhysicalMemory(TestDriveIndex), MediaId::HardDisk);
+
+	// And replacing it again, which unmounts the first one.
+	const auto second = MakeLocalDrive();
+	EXPECT_EQ(InstallDrive(TestDriveIndex, second), DriveInstallResult::Ok);
+	EXPECT_EQ(Drives.at(TestDriveIndex), second);
+
+	EXPECT_EQ(cpu.cpl, Bitu{3});
+	EXPECT_EQ(cpu.mpl, Bitu{3});
+}
+
+TEST_F(DriveInstallPagingTest, RefusesWhileLowMemoryIsNotMappedAndChangesNothing)
+{
+	EnablePaging(Present | Writable | UserAccess);
+	const auto old_drive = MakeLocalDrive();
+	ASSERT_EQ(InstallDrive(TestDriveIndex, old_drive), DriveInstallResult::Ok);
+
+	const auto media_before = MediaByteInPhysicalMemory(TestDriveIndex);
+	phys_writed(TablePhys + MediaTablePage() * 4, 0);
+	PAGING_ClearTLB();
+
+	constexpr uint32_t Cr2Sentinel = 0xcafe0000;
+	paging.cr2                     = Cr2Sentinel;
+
+	EXPECT_EQ(InstallDrive(TestDriveIndex, MakeLocalDrive()),
+	          DriveInstallResult::LowMemoryUnmapped);
+
+	EXPECT_EQ(Drives.at(TestDriveIndex), old_drive);
+	EXPECT_EQ(DriveManager::GetFilesystemImages(TestDriveIndex).size(), 1u);
+	EXPECT_EQ(MediaByteInPhysicalMemory(TestDriveIndex), media_before);
+	EXPECT_EQ(paging.cr2, Cr2Sentinel);
+}
+
+TEST_F(DriveInstallPagingTest, FatImageIsRefusedBeforeItIsOpened)
+{
+	EnablePaging(Present | Writable | UserAccess);
+	phys_writed(TablePhys, 0);
+	PAGING_ClearTLB();
+
+	// The image does not exist: ImageRejected would mean it was tried.
+	const auto missing_image = host_dir + "drive_install_paging_missing.img";
+	EXPECT_EQ(InstallFatImage(TestDriveIndex, missing_image, true),
+	          DriveInstallResult::LowMemoryUnmapped);
+	EXPECT_EQ(Drives.at(TestDriveIndex), nullptr);
 }
 
 } // namespace

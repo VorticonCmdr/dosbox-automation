@@ -15,6 +15,7 @@
 #include <cstring>
 #include <ctime>
 #include <limits>
+#include <string_view>
 #include <sys/types.h>
 
 #include "audio/disk_noise.h"
@@ -566,6 +567,10 @@ localDrive::localDrive(const char* startdir, uint16_t _bytes_sector,
           allocation{_bytes_sector, _sectors_cluster, _total_clusters, _free_clusters, _mediaid}
 {
 	type = DosDriveType::Local;
+	if (std::string_view(startdir).size() >= sizeof(basedir)) {
+		LOG_WARNING("DOS: Mount path is longer than %d bytes and was cut short",
+		            static_cast<int>(sizeof(basedir) - 1));
+	}
 	safe_strcpy(basedir, startdir);
 	safe_strcpy(info, startdir);
 	dirCache.SetBaseDir(basedir);

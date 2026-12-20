@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -40,7 +41,38 @@ enum class DriveInstallResult {
 	// A hard disk image whose CHS geometry cannot be worked out, the
 	// same images IMGMOUNT refuses without an explicit geometry.
 	UnknownGeometry,
+	// The guest has paging on and part of its first megabyte is not
+	// mapped. Mounting updates DOS tables there, which would raise a
+	// page fault in the guest.
+	LowMemoryUnmapped,
 };
+
+// The drive letter in a request's "drive" field: exactly one letter, in
+// either case, optionally followed by a single colon. Returned in upper
+// case. Anything else is nullopt, so "CDROM" is not taken for C.
+//
+// Exposed for testing.
+std::optional<char> ParseDriveLetter(std::string_view text);
+
+// Whether a path from a request lies under one of `roots`, which are
+// canonical. It has to pass twice: as written (made absolute and with
+// "." and ".." folded, nothing looked up on disk), and again with every
+// symlink in its existing part resolved. A path that fails the first
+// test is never looked up, and one that does not exist is judged by
+// where it would be, so the answer for anything outside the roots is
+// the same whether or not it exists. Callers report that answer before
+// any other detail about the path.
+//
+// Exposed for testing.
+bool IsInsideAllowedRoots(const std::string& raw_path,
+                          const std::vector<std::filesystem::path>& roots);
+
+// Whether localDrive can hold this base directory. It copies the path
+// into a fixed CROSS_LEN buffer and cuts off what does not fit, which
+// would mount some other directory than the one validated.
+//
+// Exposed for testing.
+bool FitsLocalDrivePath(std::string_view host_path);
 
 // True for CD-ROM images: .iso, .cue, .mds and .ccd files, and any file with
 // an ISO 9660 volume descriptor but no FAT boot signature. A .bin file is one
@@ -120,6 +152,7 @@ private:
 	DenyReason deny_reason            = DenyReason::None;
 	bool invalid_drive                = false;
 	bool not_a_directory              = false;
+	bool path_too_long                = false;
 	DriveInstallResult install_result = DriveInstallResult::Ok;
 };
 
@@ -198,7 +231,8 @@ struct DirListing {
 
 // Lists the immediate, non-symlink subdirectories of `path` - the
 // caller (MountHandlers::GetDirectories) has already confirmed `path`
-// itself lies under one of the configured allowed_bases, so nothing
+// itself lies under one of the configured allowed_bases
+// (IsInsideAllowedRoots), so nothing
 // here needs to re-derive that; a directory entry yielded by iterating
 // `path` is inherently a physical child of it once symlinks are
 // excluded. Mirrors ScanImageRoot's walk otherwise: the same
