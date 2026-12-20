@@ -4,6 +4,7 @@
 
 #include "private/memory_snapshot.h"
 #include "guest_memory.h"
+#include "private/json_int.h"
 #include "webserver.h"
 
 #include "private/memory.h"
@@ -80,19 +81,54 @@ SnapshotRegistry& SnapshotRegistry::Instance()
 	return instance;
 }
 
-void SnapshotRegistry::EvictLocked(const size_t bytes_needed)
+void SnapshotRegistry::EvictLocked(const size_t bytes_needed, const size_t new_entries,
+                                   const std::optional<uint64_t> keep)
 {
-	while (!entries.empty() && (total_bytes + bytes_needed > MaxTotalBytes ||
-	                            entries.size() >= MaxEntries)) {
-		auto oldest = entries.begin();
+	const auto over_budget = [&] {
+		return total_bytes + bytes_needed > MaxTotalBytes ||
+		       entries.size() + new_entries > MaxEntries;
+	};
+
+	while (over_budget()) {
+		auto oldest = entries.end();
 		for (auto it = entries.begin(); it != entries.end(); ++it) {
-			if (it->second.last_touch < oldest->second.last_touch) {
+			if (keep && it->first == *keep) {
+				continue;
+			}
+			if (oldest == entries.end() ||
+			    it->second.last_touch < oldest->second.last_touch) {
 				oldest = it;
 			}
+		}
+		if (oldest == entries.end()) {
+			return;
 		}
 		total_bytes -= oldest->second.byte_size;
 		entries.erase(oldest);
 	}
+}
+
+void SnapshotRegistry::ResizeEntryLocked(const uint64_t handle, Entry& entry,
+                                         const size_t new_byte_size)
+{
+	if (new_byte_size > entry.byte_size) {
+		// Checked before evicting anything, like Create does.
+		if (new_byte_size > MaxTotalBytes) {
+			throw std::invalid_argument(
+			        "diff result exceeds the total snapshot budget (" +
+			        std::to_string(MaxTotalBytes) + " bytes)");
+		}
+		EvictLocked(new_byte_size - entry.byte_size, 0, handle);
+	}
+
+	total_bytes     = total_bytes - entry.byte_size + new_byte_size;
+	entry.byte_size = new_byte_size;
+}
+
+size_t SnapshotRegistry::TotalBytes() const
+{
+	std::lock_guard<std::mutex> lock(mtx);
+	return total_bytes;
 }
 
 uint64_t SnapshotRegistry::Create(const uint32_t start, const uint32_t end,
@@ -112,7 +148,7 @@ uint64_t SnapshotRegistry::Create(const uint32_t start, const uint32_t end,
 		        std::to_string(MaxTotalBytes) + " bytes)");
 	}
 
-	EvictLocked(new_bytes);
+	EvictLocked(new_bytes, 1, std::nullopt);
 
 	const uint64_t handle = next_handle++;
 
@@ -196,16 +232,21 @@ std::optional<DiffResult> SnapshotRegistry::DiffDense(
 	result.truncated  = result.total > result.matches.size();
 	result.candidates = candidates.size();
 
-	total_bytes -= entry.byte_size;
+	// A small dense snapshot can come out of its first diff larger than
+	// it went in: every byte of a 64 KiB range can turn into a candidate
+	// costing ApproxSparseEntryOverheadBytes. Make room for that the
+	// same way Create does, before the entry is touched.
+	ResizeEntryLocked(handle,
+	                  entry,
+	                  candidates.size() * ApproxSparseEntryOverheadBytes);
+
 	entry.mode = SnapshotMode::Sparse;
 	entry.dense_bytes.clear();
 	entry.dense_bytes.shrink_to_fit();
 	entry.width         = width;
 	entry.sparse_values = std::move(candidates);
-	entry.byte_size = entry.sparse_values.size() * ApproxSparseEntryOverheadBytes;
-	entry.last_touch = next_touch++;
+	entry.last_touch    = next_touch++;
 	entry.generation += 1;
-	total_bytes += entry.byte_size;
 
 	if (entry.sparse_values.empty()) {
 		entries.erase(it);
@@ -256,12 +297,13 @@ std::optional<DiffResult> SnapshotRegistry::DiffSparse(
 	result.truncated  = result.total > result.matches.size();
 	result.candidates = candidates.size();
 
-	total_bytes -= entry.byte_size;
+	ResizeEntryLocked(handle,
+	                  entry,
+	                  candidates.size() * ApproxSparseEntryOverheadBytes);
+
 	entry.sparse_values = std::move(candidates);
-	entry.byte_size = entry.sparse_values.size() * ApproxSparseEntryOverheadBytes;
-	entry.last_touch = next_touch++;
+	entry.last_touch    = next_touch++;
 	entry.generation += 1;
-	total_bytes += entry.byte_size;
 
 	if (entry.sparse_values.empty()) {
 		entries.erase(it);
@@ -405,8 +447,10 @@ void MemorySnapshotHandlers::Post(const Request& req, Response& res)
 {
 	auto j = json::parse(req.body);
 
-	const uint32_t start = j.at("start").get<uint32_t>();
-	const uint32_t end   = j.at("end").get<uint32_t>();
+	RequireJsonObject(j);
+
+	const auto start = RequireJsonInt<uint32_t>(j, "start");
+	const auto end   = RequireJsonInt<uint32_t>(j, "end");
 
 	if (end <= start || end - start > MaxSearchSpanBytes) {
 		throw std::invalid_argument("snapshot span must be 1.." +
@@ -440,9 +484,14 @@ void MemoryDiffHandlers::Post(const Request& req, Response& res)
 {
 	auto j = json::parse(req.body);
 
-	const uint64_t handle = j.at("handle").get<uint64_t>();
-	const DiffOp op       = ParseDiffOp(j.at("op").get<std::string>());
-	const uint32_t limit  = j.value("limit", DefaultSearchLimit);
+	RequireJsonObject(j);
+
+	// Handles count up from 1, so the positive int64 range covers every
+	// one that can exist.
+	const auto handle = static_cast<uint64_t>(
+	        RequireJsonInt<int64_t>(j, "handle", 0));
+	const DiffOp op = ParseDiffOp(RequireJsonString(j, "op"));
+	const auto limit = OptionalJsonInt<uint32_t>(j, "limit", DefaultSearchLimit);
 
 	if (limit < 1 || limit > MaxSearchLimit) {
 		throw std::invalid_argument("limit must be 1.." +
@@ -456,7 +505,7 @@ void MemoryDiffHandlers::Post(const Request& req, Response& res)
 	}
 
 	if (plan->mode == SnapshotMode::Dense) {
-		const int width = j.value("width", 1);
+		const auto width = OptionalJsonInt<int>(j, "width", 1);
 		if (width != 1 && width != 2 && width != 4) {
 			throw std::invalid_argument("width must be 1, 2, or 4");
 		}
@@ -481,7 +530,7 @@ void MemoryDiffHandlers::Post(const Request& req, Response& res)
 		return;
 	}
 
-	if (j.contains("width") && j.at("width").get<int>() != plan->width) {
+	if (OptionalJsonInt<int>(j, "width", plan->width) != plan->width) {
 		throw std::invalid_argument(
 		        "width is locked to " + std::to_string(plan->width) +
 		        " for this handle once refinement has started");

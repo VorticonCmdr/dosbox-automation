@@ -141,6 +141,11 @@ public:
 	// diffed this same handle first) - the comparison would otherwise
 	// mix this caller's freshly-read data with a candidate set it never
 	// actually observed.
+	//
+	// The Sparse form can be larger than the Dense bytes it replaces
+	// (see ApproxSparseEntryOverheadBytes), so this evicts other
+	// least-recently-used entries like Create does. The entry being
+	// diffed is never evicted.
 	std::optional<DiffResult> DiffDense(uint64_t handle, uint64_t generation,
 	                                    DiffOp op, int width, size_t limit,
 	                                    const std::vector<uint8_t>& fresh_bytes);
@@ -157,6 +162,10 @@ public:
 	        const std::vector<std::optional<uint32_t>>& fresh_values);
 
 	void Clear();
+
+	// What all live snapshots are accounted at; never above
+	// MaxTotalBytes.
+	size_t TotalBytes() const;
 
 private:
 	struct Entry {
@@ -183,15 +192,26 @@ private:
 	size_t total_bytes                          = 0;
 
 	// Assumes mtx already held. Evicts least-recently-touched entries
-	// until adding `bytes_needed` more would fit under MaxTotalBytes,
-	// or until nothing is left to evict. A full scan per eviction
+	// until `bytes_needed` more bytes and `new_entries` more entries fit
+	// under MaxTotalBytes/MaxEntries, or until nothing is left to
+	// evict. `keep` is never evicted: it is the entry a diff is in the
+	// middle of rewriting. A full scan per eviction
 	// (O(evicted_count * remaining_count), worst case O(MaxEntries^2)
 	// when the registry is entirely evicted in one call) rather than a
 	// proper LRU structure - bounded by MaxEntries either way (a few
 	// million cheap uint64_t comparisons at the extreme, not
 	// unbounded), and simple/obviously-correct beats a hand-rolled
 	// intrusive LRU list for a cap this size.
-	void EvictLocked(size_t bytes_needed);
+	void EvictLocked(size_t bytes_needed, size_t new_entries,
+	                 std::optional<uint64_t> keep);
+
+	// Assumes mtx already held. Re-accounts `entry` (stored under
+	// `handle`) at `new_byte_size`, evicting other entries when it
+	// grows. Every change to an entry's size goes through here, so no
+	// path can push total_bytes past MaxTotalBytes. Throws
+	// std::invalid_argument, with the registry untouched, when the
+	// entry would not fit even on its own.
+	void ResizeEntryLocked(uint64_t handle, Entry& entry, size_t new_byte_size);
 };
 
 // Reads [start, end) as one contiguous block - used both to create a

@@ -10,6 +10,8 @@
 #include <vector>
 
 using Webserver::DiffOp;
+using Webserver::MemoryDiffHandlers;
+using Webserver::MemorySnapshotHandlers;
 using Webserver::ParseDiffOp;
 using Webserver::SnapshotMode;
 using Webserver::SnapshotRegistry;
@@ -376,6 +378,162 @@ TEST_F(SnapshotRegistryTest, ClearRemovesEverything)
 	const auto h = reg.Create(0x1000, 0x1004, {1, 2, 3, 4});
 	reg.Clear();
 	EXPECT_FALSE(reg.GetReadPlan(h).has_value());
+}
+
+// --- Byte budget across diffs ---
+
+TEST_F(SnapshotRegistryTest, FirstDiffOfSmallSnapshotsStaysWithinTheByteBudget)
+{
+	// 512 snapshots of 64 KiB fill the budget exactly. Diffing each one
+	// with every byte changed turns it into 65536 candidates, about
+	// 3 MiB as accounted, which used to add up to roughly 1.6 GiB with
+	// nothing evicted.
+	constexpr uint32_t Span = 64 * 1024;
+	const std::vector<uint8_t> before(Span, 0x00);
+	const std::vector<uint8_t> after(Span, 0x01);
+
+	std::vector<uint64_t> handles;
+	for (size_t i = 0; i < SnapshotRegistry::MaxTotalBytes / Span; ++i) {
+		handles.push_back(reg.Create(0, Span, before));
+	}
+	ASSERT_EQ(reg.TotalBytes(), SnapshotRegistry::MaxTotalBytes);
+
+	for (const auto handle : handles) {
+		// Evicted by an earlier diff's growth: nothing to do.
+		if (!reg.GetReadPlan(handle)) {
+			continue;
+		}
+		const auto result = reg.DiffDense(
+		        handle, FreshGeneration, DiffOp::Changed, 1, 16, after);
+		ASSERT_TRUE(result.has_value());
+		EXPECT_EQ(result->candidates, SnapshotRegistry::MaxCandidates);
+		EXPECT_LE(reg.TotalBytes(), SnapshotRegistry::MaxTotalBytes);
+	}
+}
+
+TEST_F(SnapshotRegistryTest, GrowingDiffEvictsOthersButNeverTheEntryBeingDiffed)
+{
+	constexpr uint32_t Span = 64 * 1024;
+	const std::vector<uint8_t> before(Span, 0x00);
+	const std::vector<uint8_t> after(Span, 0x01);
+
+	// The oldest entry is first in line for eviction and is the one
+	// diffed.
+	const auto oldest = reg.Create(0, Span, before);
+	std::vector<uint64_t> others;
+	for (size_t i = 1; i < SnapshotRegistry::MaxTotalBytes / Span; ++i) {
+		others.push_back(reg.Create(0, Span, before));
+	}
+
+	const auto result = reg.DiffDense(
+	        oldest, FreshGeneration, DiffOp::Changed, 1, 16, after);
+	ASSERT_TRUE(result.has_value());
+	EXPECT_LE(reg.TotalBytes(), SnapshotRegistry::MaxTotalBytes);
+
+	const auto plan = reg.GetReadPlan(oldest);
+	ASSERT_TRUE(plan.has_value());
+	EXPECT_EQ(plan->mode, SnapshotMode::Sparse);
+	EXPECT_EQ(plan->addresses.size(), SnapshotRegistry::MaxCandidates);
+
+	// Room was made at the expense of the least recently used others.
+	EXPECT_FALSE(reg.GetReadPlan(others.front()).has_value());
+	EXPECT_TRUE(reg.GetReadPlan(others.back()).has_value());
+}
+
+TEST_F(SnapshotRegistryTest, ShrinkingDiffEvictsNothing)
+{
+	const auto small = reg.Create(0x1000, 0x1004, {1, 2, 3, 4});
+	const std::vector<uint8_t> big(20 * 1024 * 1024, 0xAA);
+	const auto large = reg.Create(0, 20 * 1024 * 1024, big);
+
+	// Every byte of `large` unchanged except one: 20 MiB dense becomes
+	// one candidate.
+	auto fresh        = big;
+	fresh[5]          = 0xAB;
+	const auto result = reg.DiffDense(
+	        large, FreshGeneration, DiffOp::Changed, 1, 16, fresh);
+	ASSERT_TRUE(result.has_value());
+	EXPECT_EQ(result->candidates, 1u);
+
+	EXPECT_TRUE(reg.GetReadPlan(small).has_value());
+	EXPECT_EQ(reg.TotalBytes(),
+	          4 + SnapshotRegistry::ApproxSparseEntryOverheadBytes);
+}
+
+TEST_F(SnapshotRegistryTest, TotalBytesFollowsRefinementAndRemoval)
+{
+	const auto h = reg.Create(0x1000, 0x1004, {1, 2, 3, 4});
+	EXPECT_EQ(reg.TotalBytes(), 4u);
+
+	reg.DiffDense(h, FreshGeneration, DiffOp::Changed, 1, 16, {9, 9, 3, 4});
+	EXPECT_EQ(reg.TotalBytes(),
+	          2 * SnapshotRegistry::ApproxSparseEntryOverheadBytes);
+
+	const auto plan = reg.GetReadPlan(h);
+	ASSERT_TRUE(plan.has_value());
+	// Nothing changes any more, so no candidate survives and the handle
+	// goes away.
+	const std::vector<std::optional<uint32_t>> same(plan->addresses.size(),
+	                                                std::optional<uint32_t>(9));
+	reg.DiffSparse(h, plan->generation, DiffOp::Changed, 16, plan->addresses, same);
+	EXPECT_EQ(reg.TotalBytes(), 0u);
+	EXPECT_FALSE(reg.GetReadPlan(h).has_value());
+}
+
+// --- HTTP handlers: request parsing ---
+
+void ExpectSnapshotRejected(const char* body)
+{
+	httplib::Request req;
+	req.body = body;
+	httplib::Response res;
+	EXPECT_THROW(MemorySnapshotHandlers::Post(req, res), std::invalid_argument)
+	        << body;
+}
+
+void ExpectDiffRejected(const char* body)
+{
+	httplib::Request req;
+	req.body = body;
+	httplib::Response res;
+	EXPECT_THROW(MemoryDiffHandlers::Post(req, res), std::invalid_argument)
+	        << body;
+}
+
+TEST(MemorySnapshotHandler, RejectsRangesThatWouldWrapInto32Bits)
+{
+	// 2^32 + 0x100 .. 2^32 + 0x200 used to snapshot 0x100..0x200.
+	ExpectSnapshotRejected(R"({"start": 4294967552, "end": 4294967808})");
+	ExpectSnapshotRejected(R"({"start": 0, "end": 4294967312})");
+	ExpectSnapshotRejected(R"({"start": -16, "end": 16})");
+	ExpectSnapshotRejected(R"({"start": 0, "end": 18446744073709551615})");
+}
+
+TEST(MemorySnapshotHandler, RejectsNonIntegerNumbersAndWrongTypes)
+{
+	ExpectSnapshotRejected(R"({"start": 0.5, "end": 16})");
+	ExpectSnapshotRejected(R"({"start": 0, "end": 16.5})");
+	ExpectSnapshotRejected(R"({"start": 0, "end": 1e300})");
+	ExpectSnapshotRejected(R"({"start": true, "end": 16})");
+	ExpectSnapshotRejected(R"({"start": 0, "end": "16"})");
+	ExpectSnapshotRejected(R"({"start": 0})");
+	ExpectSnapshotRejected("[]");
+}
+
+TEST(MemoryDiffHandler, RejectsBadHandleLimitAndOp)
+{
+	ExpectDiffRejected(R"({"handle": -1, "op": "changed"})");
+	ExpectDiffRejected(R"({"handle": 1.5, "op": "changed"})");
+	ExpectDiffRejected(R"({"handle": true, "op": "changed"})");
+	ExpectDiffRejected(R"({"handle": "1", "op": "changed"})");
+	ExpectDiffRejected(R"({"handle": 18446744073709551615, "op": "changed"})");
+	ExpectDiffRejected(R"({"handle": 18446744073709551616, "op": "changed"})");
+	ExpectDiffRejected(R"({"handle": 1, "op": 5})");
+	ExpectDiffRejected(R"({"handle": 1, "op": "changed", "limit": 0})");
+	ExpectDiffRejected(R"({"handle": 1, "op": "changed", "limit": 1.5})");
+	ExpectDiffRejected(R"({"handle": 1, "op": "changed", "limit": -1})");
+	ExpectDiffRejected(R"({"handle": 1, "op": "changed", "limit": 4294967297})");
+	ExpectDiffRejected("[]");
 }
 
 } // namespace
