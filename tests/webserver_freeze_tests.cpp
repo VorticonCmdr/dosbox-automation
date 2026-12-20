@@ -12,6 +12,7 @@
 
 using Webserver::FreezeHandlers;
 using Webserver::FreezeRegistry;
+using Webserver::ParseFreezeDeleteTarget;
 using Webserver::ValidateFreezeRange;
 
 namespace {
@@ -258,6 +259,112 @@ TEST_F(FreezeHandlersTest, DeleteWithAddressNotFoundReturns404)
 	EXPECT_EQ(res.status, 404);
 	const auto j = nlohmann::json::parse(res.body);
 	EXPECT_EQ(j.at("error").get<std::string>(), "no freeze at that address");
+}
+
+void ExpectFreezePostRejected(const char* body)
+{
+	httplib::Request req;
+	req.body = body;
+	httplib::Response res;
+	EXPECT_THROW(FreezeHandlers::Post(req, res), std::invalid_argument) << body;
+	EXPECT_TRUE(FreezeRegistry::Instance().List().empty()) << body;
+}
+
+TEST_F(FreezeHandlersTest, PostRejectsNumbersThatWouldBeConverted)
+{
+	// -1 used to become address 0xFFFFFFFF.
+	ExpectFreezePostRejected(R"({"address": -1, "value": 1})");
+	ExpectFreezePostRejected(R"({"address": 4294971392, "value": 1})");
+	ExpectFreezePostRejected(R"({"address": 18446744073709551615, "value": 1})");
+	ExpectFreezePostRejected(R"({"address": 4096.5, "value": 1})");
+	ExpectFreezePostRejected(R"({"address": true, "value": 1})");
+	ExpectFreezePostRejected(R"({"address": "4096", "value": 1})");
+	ExpectFreezePostRejected(R"({"address": 4096, "value": 1.5})");
+	ExpectFreezePostRejected(R"({"address": 4096, "value": -1})");
+	ExpectFreezePostRejected(R"({"address": 4096, "value": 1, "width": 2.9})");
+	ExpectFreezePostRejected(R"({"address": 4096, "value": 1, "width": true})");
+	ExpectFreezePostRejected(
+	        R"({"address": 4096, "value": 1, "width": 4294967297})");
+	ExpectFreezePostRejected("[]");
+}
+
+TEST_F(FreezeHandlersTest, PostRejectsAValueWiderThanTheWidth)
+{
+	ExpectFreezePostRejected(R"({"address": 4096, "value": 256})");
+	ExpectFreezePostRejected(R"({"address": 4096, "value": 65536, "width": 2})");
+	ExpectFreezePostRejected(
+	        R"({"address": 4096, "value": 4294967296, "width": 4})");
+}
+
+TEST(ParseFreezeDeleteTarget, EmptyBodyAndEmptyObjectMeanAll)
+{
+	EXPECT_FALSE(ParseFreezeDeleteTarget("").has_value());
+	EXPECT_FALSE(ParseFreezeDeleteTarget("{}").has_value());
+}
+
+TEST(ParseFreezeDeleteTarget, AddressNamesOneFreeze)
+{
+	EXPECT_EQ(ParseFreezeDeleteTarget(R"({"address": 4660})"), 4660u);
+	EXPECT_EQ(ParseFreezeDeleteTarget(R"({"address": 0})"), 0u);
+}
+
+TEST(ParseFreezeDeleteTarget, RejectsAnythingThatIsNotOneOfTheTwo)
+{
+	// Each of these used to clear every freeze.
+	EXPECT_THROW(ParseFreezeDeleteTarget(R"({"adress": 4660})"),
+	             std::invalid_argument);
+	EXPECT_THROW(ParseFreezeDeleteTarget("[]"), std::invalid_argument);
+	EXPECT_THROW(ParseFreezeDeleteTarget("5"), std::invalid_argument);
+	EXPECT_THROW(ParseFreezeDeleteTarget("null"), std::invalid_argument);
+	EXPECT_THROW(ParseFreezeDeleteTarget("\"all\""), std::invalid_argument);
+	EXPECT_THROW(ParseFreezeDeleteTarget(R"({"Address": 4660})"),
+	             std::invalid_argument);
+	EXPECT_THROW(ParseFreezeDeleteTarget(R"({"address": 4660, "all": true})"),
+	             std::invalid_argument);
+
+	EXPECT_THROW(ParseFreezeDeleteTarget(R"({"address": -1})"),
+	             std::invalid_argument);
+	EXPECT_THROW(ParseFreezeDeleteTarget(R"({"address": 4294971392})"),
+	             std::invalid_argument);
+	EXPECT_THROW(ParseFreezeDeleteTarget(R"({"address": 4660.5})"),
+	             std::invalid_argument);
+	EXPECT_THROW(ParseFreezeDeleteTarget(R"({"address": null})"),
+	             std::invalid_argument);
+	EXPECT_THROW(ParseFreezeDeleteTarget(R"({"address": "4660"})"),
+	             std::invalid_argument);
+
+	EXPECT_THROW(ParseFreezeDeleteTarget("{not json"), nlohmann::json::exception);
+}
+
+TEST_F(FreezeHandlersTest, DeleteWithEmptyObjectClearsAll)
+{
+	FreezeRegistry::Instance().Add(0x1000, 1, 1);
+	FreezeRegistry::Instance().Add(0x2000, 2, 1);
+
+	httplib::Request req;
+	req.body = "{}";
+	httplib::Response res;
+	FreezeHandlers::Delete(req, res);
+
+	EXPECT_EQ(nlohmann::json::parse(res.body).at("status").get<std::string>(),
+	          "cleared");
+	EXPECT_TRUE(FreezeRegistry::Instance().List().empty());
+}
+
+TEST_F(FreezeHandlersTest, DeleteWithAMisspeltKeyClearsNothing)
+{
+	FreezeRegistry::Instance().Add(0x1000, 1, 1);
+	FreezeRegistry::Instance().Add(0x2000, 2, 1);
+
+	for (const char* body :
+	     {R"({"adress": 4096})", "[]", "5", R"({"address": -1})"}) {
+		httplib::Request req;
+		req.body = body;
+		httplib::Response res;
+		EXPECT_THROW(FreezeHandlers::Delete(req, res), std::invalid_argument)
+		        << body;
+		EXPECT_EQ(FreezeRegistry::Instance().List().size(), 2u) << body;
+	}
 }
 
 } // namespace

@@ -9,6 +9,8 @@
 
 #include <cstdint>
 #include <mutex>
+#include <optional>
+#include <string_view>
 #include <vector>
 
 #include "http/http.h"
@@ -44,6 +46,12 @@ void ApplyFreezes();
 // fit uint32_t/int, but address + width computed in 32-bit arithmetic
 // wraps for an address near UINT32_MAX.
 bool ValidateFreezeRange(uint32_t address, int width, uint64_t mem_total);
+
+// Which freeze a DELETE body asks to remove. nullopt means all of them,
+// and only an empty body or {} says that. {"address": n} names one
+// freeze. Anything else (a non-object, an unknown key, a bad address)
+// throws std::invalid_argument, so a typo cannot clear the registry.
+std::optional<uint32_t> ParseFreezeDeleteTarget(std::string_view body);
 
 struct FreezeHandlers {
 	static void Post(const httplib::Request&, httplib::Response&);

@@ -4,6 +4,7 @@
 
 #include "private/freeze.h"
 #include "guest_memory.h"
+#include "private/json_int.h"
 #include "webserver.h"
 
 #include "hardware/memory.h"
@@ -103,9 +104,10 @@ void FreezeHandlers::Post(const Request& req, Response& res)
 {
 	auto j = json::parse(req.body);
 
-	const uint32_t address = j.at("address").get<uint32_t>();
-	const uint32_t value   = j.at("value").get<uint32_t>();
-	const int width        = j.value("width", 1);
+	RequireJsonObject(j);
+
+	const auto address = RequireJsonInt<uint32_t>(j, "address");
+	const auto width   = OptionalJsonInt<int>(j, "width", 1);
 
 	if (width != 1 && width != 2 && width != 4) {
 		res.status = 400;
@@ -114,6 +116,8 @@ void FreezeHandlers::Post(const Request& req, Response& res)
 		send_json(res, err);
 		return;
 	}
+
+	const auto value = RequireJsonValueOfWidth(j, "value", width);
 
 	const uint64_t mem_total = static_cast<uint64_t>(MEM_TotalPages()) *
 	                           MemPageSize;
@@ -159,9 +163,34 @@ void FreezeHandlers::Get(const Request&, Response& res)
 	send_json(res, result);
 }
 
+std::optional<uint32_t> ParseFreezeDeleteTarget(const std::string_view body)
+{
+	if (body.empty()) {
+		return std::nullopt;
+	}
+
+	const auto j = json::parse(body);
+	RequireJsonObject(j);
+
+	// A misspelt key must not fall through to "clear everything".
+	for (const auto& [key, value] : j.items()) {
+		if (key != "address") {
+			throw std::invalid_argument("unknown field '" + key +
+			                            "'; only 'address' is accepted");
+		}
+	}
+
+	if (j.empty()) {
+		return std::nullopt;
+	}
+	return RequireJsonInt<uint32_t>(j, "address");
+}
+
 void FreezeHandlers::Delete(const Request& req, Response& res)
 {
-	if (req.body.empty()) {
+	const auto address = ParseFreezeDeleteTarget(req.body);
+
+	if (!address) {
 		FreezeRegistry::Instance().Clear();
 		json result;
 		result["status"] = "cleared";
@@ -169,25 +198,16 @@ void FreezeHandlers::Delete(const Request& req, Response& res)
 		return;
 	}
 
-	auto j = json::parse(req.body);
-	if (j.contains("address")) {
-		const uint32_t address = j.at("address").get<uint32_t>();
-		if (FreezeRegistry::Instance().Remove(address)) {
-			json result;
-			result["status"]  = "removed";
-			result["address"] = address;
-			send_json(res, result);
-		} else {
-			res.status = 404;
-			json err;
-			err["error"] = "no freeze at that address";
-			send_json(res, err);
-		}
-	} else {
-		FreezeRegistry::Instance().Clear();
+	if (FreezeRegistry::Instance().Remove(*address)) {
 		json result;
-		result["status"] = "cleared";
+		result["status"]  = "removed";
+		result["address"] = *address;
 		send_json(res, result);
+	} else {
+		res.status = 404;
+		json err;
+		err["error"] = "no freeze at that address";
+		send_json(res, err);
 	}
 }
 
