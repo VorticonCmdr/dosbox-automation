@@ -15,12 +15,10 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+from dosbox_bin import default_dosbox_bin
 from dosbox_client import DosboxClient
 
-DOSBOX_BIN = os.environ.get(
-    "DOSBOX_BIN",
-    str(Path(__file__).resolve().parents[2] / "build" / "debug-linux" / "dosbox"),
-)
+DOSBOX_BIN = default_dosbox_bin()
 DATA_DIR = Path(__file__).resolve().parent / "data"
 WORKSPACE = Path(__file__).resolve().parents[2] / ".workspace" / "test-runs"
 

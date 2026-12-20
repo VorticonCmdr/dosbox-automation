@@ -27,6 +27,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+from dosbox_bin import default_dosbox_bin
 from dosbox_client import DosboxClient
 from e2e_helpers import (
     GameManifest,
@@ -35,10 +36,7 @@ from e2e_helpers import (
     resolve_keyboard_layout,
 )
 
-DOSBOX_BIN = os.environ.get(
-    "DOSBOX_BIN",
-    str(Path(__file__).resolve().parents[2] / "build" / "debug-linux" / "dosbox"),
-)
+DOSBOX_BIN = default_dosbox_bin()
 DISKS_DIR = Path(__file__).resolve().parents[1] / "files" / "disks"
 WORKSPACE = Path(__file__).resolve().parents[2] / ".workspace" / "test-runs"
 

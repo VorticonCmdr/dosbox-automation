@@ -17,7 +17,8 @@ Usage:
     python3 tests/run-e2e.py --list-games     # list game manifests and disk availability
 
 Environment:
-    DOSBOX_BIN    Path to dosbox binary (default: build/debug-linux/dosbox)
+    DOSBOX_BIN    Path to dosbox binary (default: this platform's preset build under build/,
+                  else build/debug-linux/dosbox)
 
 Categories:
     api       API contract tests (test_api_contract.py)

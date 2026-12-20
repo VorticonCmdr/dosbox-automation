@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 
+from dosbox_bin import default_dosbox_bin
 from dosbox_client import DosboxClient
 
 
@@ -41,10 +42,7 @@ SETTING_SECTIONS = {
     "joysticktype": "joystick",
 }
 
-DOSBOX_BIN = os.environ.get(
-    "DOSBOX_BIN",
-    str(Path(__file__).resolve().parents[2] / "build" / "debug-linux" / "dosbox"),
-)
+DOSBOX_BIN = default_dosbox_bin()
 
 WORKSPACE = Path(__file__).resolve().parents[2] / ".workspace" / "test-runs"
 
@@ -92,6 +90,16 @@ def wait_for_emulation_ready(client, proc, capture, timeout=15):
         raise
 
 
+def kill_and_reap(proc):
+    """Kill the child if it is still running, then collect its exit status."""
+    if proc.poll() is None:
+        proc.kill()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
+
+
 @pytest.fixture(scope="module")
 def dosbox(tmp_path_factory):
     """Start a headless DOSBox with webserver enabled, yield API client."""
@@ -137,40 +145,39 @@ def dosbox(tmp_path_factory):
     capture = StderrCapture(proc.stderr)
     capture.start()
 
-    if not capture.ready.wait(timeout=15):
-        proc.kill()
-        capture.join(timeout=2)
-        pytest.fail(
-            f"DOSBox webserver did not start within 15s:\n"
-            f"{capture.get_output()[:2000]}"
+    # Whatever happens between here and the end of the test module, the
+    # child must not outlive the fixture.
+    try:
+        if not capture.ready.wait(timeout=15):
+            pytest.fail(
+                f"DOSBox webserver did not start within 15s:\n"
+                f"{capture.get_output()[:2000]}"
+            )
+
+        client = DosboxClient(
+            f"http://127.0.0.1:{port}", token=token
         )
 
-    client = DosboxClient(
-        f"http://127.0.0.1:{port}", token=token
-    )
+        try:
+            client.wait_ready(timeout=15)
+            client.wait_shell(timeout=10)
+        except (TimeoutError, RuntimeError):
+            pytest.fail(
+                f"DOSBox failed to reach shell:\n{capture.get_output()[:2000]}"
+            )
 
-    try:
-        client.wait_ready(timeout=15)
-        client.wait_shell(timeout=10)
-    except (TimeoutError, RuntimeError):
-        proc.kill()
-        proc.wait(timeout=3)
+        yield client
+
+        try:
+            client.shutdown()
+            proc.wait(timeout=5)
+        except Exception:
+            # kill_and_reap() below deals with a child that is still up
+            pass
+    finally:
+        kill_and_reap(proc)
         capture.join(timeout=2)
-        pytest.fail(
-            f"DOSBox failed to reach shell:\n{capture.get_output()[:2000]}"
-        )
-
-    yield client
-
-    try:
-        client.shutdown()
-        proc.wait(timeout=5)
-    except Exception:
-        proc.kill()
-        proc.wait(timeout=3)
-
-    capture.join(timeout=2)
-    shutil.rmtree(work_dir, ignore_errors=True)
+        shutil.rmtree(work_dir, ignore_errors=True)
 
 
 class DosboxInstance:
