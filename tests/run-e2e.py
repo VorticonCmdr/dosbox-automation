@@ -20,20 +20,7 @@ Environment:
     DOSBOX_BIN    Path to dosbox binary (default: this platform's preset build under build/,
                   else build/debug-linux/dosbox)
 
-Categories:
-    api       API contract tests (test_api_contract.py)
-    lua       Lua REST endpoint and function tests (test_lua_api.py, test_lua_functions.py)
-    capture   ZMBV capture endpoint tests (test_capture_api.py)
-    mount     Mount policy / drive-swap path validation (test_mount_policy.py)
-    traversal Static-asset and drive-swap path traversal contract (test_traversal_contract.py)
-    token     Token file provisioning and permissions (test_token_provisioning.py)
-    openapi   openapi.json and doc-asset pre-auth exposure (test_openapi_docs.py)
-    screen    Text-mode screen reading, route and per-machine (test_screen_text_route.py, test_screen_text_machines.py)
-    graphics  Graphics mode switching (test_graphics_modes.py)
-    debug     Headless debugger: pause/continue/step and debug/call (test_debug_run.py, test_debug_call.py)
-    helpers   Lua install-script generator unit tests, no live engine needed (test_e2e_helpers.py)
-    e2e       Manifest-driven installer automation (test_e2e_installs.py)
-    all       Everything (default)
+Categories are listed by --help and --list.
 """
 
 import argparse
@@ -52,21 +39,66 @@ except ImportError:
 TESTS_DIR = Path(__file__).resolve().parent / "integration"
 DISKS_DIR = Path(__file__).resolve().parent / "files" / "disks"
 
+# Category name -> (description, test files). The help text, --list and
+# the test selection all read this table.
 CATEGORIES = {
-    "api": ["test_api_contract.py"],
-    "lua": ["test_lua_api.py", "test_lua_functions.py"],
-    "capture": ["test_capture_api.py"],
-    "mount": ["test_mount_policy.py"],
-    "traversal": ["test_traversal_contract.py"],
-    "token": ["test_token_provisioning.py"],
-    "auth": ["test_webserver_require_auth.py"],
-    "openapi": ["test_openapi_docs.py"],
-    "screen": ["test_screen_text_route.py", "test_screen_text_machines.py"],
-    "graphics": ["test_graphics_modes.py"],
-    "debug": ["test_debug_run.py", "test_debug_call.py"],
-    "helpers": ["test_e2e_helpers.py"],
-    "e2e": ["test_e2e_installs.py"],
+    "api": ("API contract tests", ["test_api_contract.py"]),
+    "lua": (
+        "Lua REST endpoint and function tests",
+        ["test_lua_api.py", "test_lua_functions.py"],
+    ),
+    "capture": ("ZMBV capture endpoint tests", ["test_capture_api.py"]),
+    "mount": (
+        "Mount policy / drive-swap path validation",
+        ["test_mount_policy.py"],
+    ),
+    "traversal": (
+        "Static-asset and drive-swap path traversal contract",
+        ["test_traversal_contract.py"],
+    ),
+    "token": (
+        "Token file provisioning and permissions",
+        ["test_token_provisioning.py"],
+    ),
+    "auth": (
+        "Bearer token enforcement on the API routes",
+        ["test_webserver_require_auth.py"],
+    ),
+    "openapi": (
+        "openapi.json and doc-asset pre-auth exposure",
+        ["test_openapi_docs.py"],
+    ),
+    "screen": (
+        "Text-mode screen reading, route and per-machine",
+        ["test_screen_text_route.py", "test_screen_text_machines.py"],
+    ),
+    "graphics": ("Graphics mode switching", ["test_graphics_modes.py"]),
+    "debug": (
+        "Headless debugger: pause/continue/step and debug/call",
+        ["test_debug_run.py", "test_debug_call.py"],
+    ),
+    "helpers": (
+        "Lua install-script generator unit tests, no live engine needed",
+        ["test_e2e_helpers.py"],
+    ),
+    "e2e": (
+        "Manifest-driven installer automation",
+        ["test_e2e_installs.py"],
+    ),
 }
+
+
+def category_help():
+    width = max(len(name) for name in CATEGORIES)
+    lines = ["Categories:"]
+    for name, (description, files) in CATEGORIES.items():
+        lines.append(f"    {name:{width}s}  {description} ({', '.join(files)})")
+    lines.append(f"    {'all':{width}s}  Everything (default)")
+    return "\n".join(lines)
+
+
+def existing_files(files):
+    return [f for f in files if (TESTS_DIR / f).exists()]
 
 
 def list_games():
@@ -99,16 +131,17 @@ def list_games():
 
 
 def list_tests():
-    for cat, files in CATEGORIES.items():
+    for name, (description, files) in CATEGORIES.items():
+        print(f"{name}: {description}")
         for f in files:
-            path = TESTS_DIR / f
-            status = "exists" if path.exists() else "not yet"
-            print(f"  [{cat:9s}] {f:40s} [{status}]")
+            status = "exists" if (TESTS_DIR / f).exists() else "missing"
+            print(f"  {f:40s} [{status}]")
 
 
 def main():
     parser = argparse.ArgumentParser(
         description=__doc__,
+        epilog=category_help(),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument(
@@ -150,18 +183,31 @@ def main():
         cmd.append("-v")
     cmd.append("--tb=short")
 
+    # pytest collects the whole directory when it gets no file arguments,
+    # so a selection that matches no file must not reach it.
     if args.test:
-        cmd.append("test_e2e_installs.py")
-        cmd.extend(["-k", args.test])
+        selected = existing_files(["test_e2e_installs.py"])
+        wanted = "--test"
     elif args.category == "all":
-        for files in CATEGORIES.values():
-            for f in files:
-                if (TESTS_DIR / f).exists():
-                    cmd.append(f)
+        selected = [
+            f
+            for _description, files in CATEGORIES.values()
+            for f in existing_files(files)
+        ]
+        wanted = "any category"
     else:
-        for f in CATEGORIES[args.category]:
-            if (TESTS_DIR / f).exists():
-                cmd.append(f)
+        selected = existing_files(CATEGORIES[args.category][1])
+        wanted = f"category '{args.category}'"
+
+    if not selected:
+        sys.exit(
+            f"run-e2e: no test files for {wanted} in {TESTS_DIR}; "
+            "see --list for what is expected there"
+        )
+
+    cmd.extend(selected)
+    if args.test:
+        cmd.extend(["-k", args.test])
 
     result = subprocess.run(cmd, cwd=str(TESTS_DIR))
     sys.exit(result.returncode)
