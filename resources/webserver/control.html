@@ -231,7 +231,7 @@
 <header>
     <h1>dosbox-automation control</h1>
     <div id="token-bar">
-        <input type="password" id="token" placeholder="API token (printed to the log at startup)">
+        <input type="password" id="token" placeholder="API token (see token file)" title="The full token is in &lt;config dir&gt;/webserver/api_token, or whatever DOSBOX_API_TOKEN was set to. The log only shows a short preview.">
         <button id="connect">Connect</button>
         <span id="token-status"></span>
     </div>
@@ -249,6 +249,7 @@
         </h2>
         <div class="panel-body">
             <img id="screen-img" alt="live frame">
+            <p class="hint" id="screen-msg"></p>
             <div class="kv" id="frame-info" style="margin-top:0.5em;"></div>
             <details style="margin-top:0.5em;">
                 <summary style="cursor:pointer;color:var(--fg-dim);">Text-mode screen</summary>
@@ -283,8 +284,8 @@
             <div class="add-form">
                 <span class="hint" style="flex:0 0 auto;">Mouse:</span>
                 <span id="mouse-pos" style="font-family:var(--mono);">?</span>
-                <input type="text" id="mouse-x" placeholder="x" size="4">
-                <input type="text" id="mouse-y" placeholder="y" size="4">
+                <input type="text" id="mouse-x" placeholder="x (dec)" title="decimal" size="6">
+                <input type="text" id="mouse-y" placeholder="y (dec)" title="decimal" size="6">
                 <button id="mouse-set">Set</button>
             </div>
         </div>
@@ -352,8 +353,8 @@
         <div class="panel-body">
             <ul class="item-list" id="freezes"></ul>
             <div class="add-form">
-                <input type="text" id="freeze-addr" placeholder="addr" size="6">
-                <input type="text" id="freeze-value" placeholder="value" size="6">
+                <input type="text" id="freeze-addr" placeholder="addr (hex)" title="linear address, hex, 0x optional" size="9">
+                <input type="text" id="freeze-value" placeholder="value (hex)" title="hex, 0x optional" size="9">
                 <select id="freeze-width">
                     <option value="1">1</option>
                     <option value="2">2</option>
@@ -362,11 +363,12 @@
                 <button id="freeze-add">Freeze</button>
             </div>
             <div class="add-form">
-                <input type="text" id="mem-addr" placeholder="addr" size="6">
-                <input type="text" id="mem-len" placeholder="len" size="4" value="64">
+                <input type="text" id="mem-addr" placeholder="addr (hex)" title="linear address, hex, 0x optional" size="9">
+                <input type="text" id="mem-len" placeholder="len (dec)" title="decimal byte count" size="7" value="64">
                 <button id="mem-read">Read</button>
             </div>
             <pre class="out" id="mem-out"></pre>
+            <p class="hint">Addresses and values are hex, 0x optional. Freeze width and len are decimal byte counts.</p>
             <p class="hint">Pattern scan / snapshot-diff: use <a href="./api.html" style="color:var(--accent);">/api.html</a>.</p>
         </div>
     </div>
@@ -377,13 +379,13 @@
             <div class="kv" id="registers"></div>
             <div class="add-form">
                 <select id="reg-name"></select>
-                <input type="text" id="reg-value" placeholder="value">
+                <input type="text" id="reg-value" placeholder="value (hex)" title="hex, 0x optional">
                 <button id="reg-write">Write</button>
             </div>
             <div class="add-form" style="margin-top:0.5em;">
-                <input type="text" id="port-num" placeholder="port" size="6">
+                <input type="text" id="port-num" placeholder="port (hex)" title="hex, 0x optional" size="9">
                 <select id="port-width"><option value="1">byte</option><option value="2">word</option></select>
-                <input type="text" id="port-value" placeholder="write value (blank = read)">
+                <input type="text" id="port-value" placeholder="write value, hex (blank = read)" title="hex, 0x optional">
                 <button id="port-go">Go</button>
             </div>
             <div class="out" id="port-out"></div>
@@ -431,9 +433,9 @@
 'use strict';
 
 let token = '';
-let connectAttempted = false;
-let livePreview = false;
-let liveTimer = null;
+// Bumped on every Connect so replies to requests made with an older
+// token are dropped.
+let session = 0;
 
 function api(path, opts) {
     opts = opts || {};
@@ -450,7 +452,9 @@ function api(path, opts) {
         try { data = text ? JSON.parse(text) : null; } catch (e) { /* not json */ }
         if (!res.ok) {
             const msg = (data && data.error) ? data.error : ('HTTP ' + res.status);
-            throw new Error(msg);
+            const err = new Error(msg);
+            err.status = res.status;
+            throw err;
         }
         return data;
     });
@@ -460,10 +464,47 @@ function hex(n, digits) {
     return '0x' + (n >>> 0).toString(16).padStart(digits || 4, '0');
 }
 
-function parseNum(s) {
+// Addresses, ports and register or byte values are shown in hex, so
+// those fields are read as hex with or without a 0x prefix or a
+// trailing h. Input with any other character is refused instead of
+// being cut off at the first bad digit.
+function parseHex(s) {
+    const m = /^(?:0x)?([0-9a-f]{1,8})h?$/i.exec((s || '').trim());
+    return m ? parseInt(m[1], 16) : NaN;
+}
+
+function parseDec(s) {
     s = (s || '').trim();
-    if (!s) return NaN;
-    return s.toLowerCase().startsWith('0x') ? parseInt(s, 16) : parseInt(s, 10);
+    return /^[0-9]{1,9}$/.test(s) ? parseInt(s, 10) : NaN;
+}
+
+function hexField(id, name, max) {
+    const text = document.getElementById(id).value.trim();
+    const value = parseHex(text);
+    if (isNaN(value)) throw new Error(name + ': "' + text + '" is not a hex number');
+    if (value > max) throw new Error(name + ': larger than ' + hex(max, 1));
+    return value;
+}
+
+function decField(id, name, fallback) {
+    const text = document.getElementById(id).value.trim();
+    if (!text && fallback !== undefined) return fallback;
+    const value = parseDec(text);
+    if (isNaN(value)) throw new Error(name + ': "' + text + '" is not a decimal number');
+    return value;
+}
+
+// Runs a click handler so that bad input and failed requests both end
+// up in the status line.
+function onClick(id, handler) {
+    document.getElementById(id).addEventListener('click', () => {
+        try {
+            const pending = handler();
+            if (pending && pending.catch) pending.catch(showError);
+        } catch (err) {
+            showError(err);
+        }
+    });
 }
 
 function kv(el, pairs) {
@@ -508,9 +549,71 @@ document.getElementById('btn-shutdown').addEventListener('click', () => {
 
 // -- Screen --
 
-function refreshScreenImg() {
-    document.getElementById('screen-img').src =
-        '/api/v1/video/frame?format=jpeg&_=' + Date.now();
+// An <img src> request cannot carry the Authorization header, so the
+// frame is fetched like every other call and shown through an object
+// URL. The frame's ETag goes back as If-None-Match so an unchanged
+// screen costs a 304 instead of another JPEG.
+const LiveIntervalMs = 200;
+let liveTimer = null;
+let liveBusy = false;
+let liveEtag = '';
+let liveUrl = '';
+
+function setScreenMsg(text) {
+    document.getElementById('screen-msg').textContent = text;
+}
+
+function stopLivePreview(reason) {
+    if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+    document.getElementById('live-toggle').checked = false;
+    setScreenMsg(reason || '');
+}
+
+function startLivePreview() {
+    if (liveTimer) clearInterval(liveTimer);
+    liveEtag = '';
+    setScreenMsg('');
+    refreshScreenImg();
+    liveTimer = setInterval(refreshScreenImg, LiveIntervalMs);
+}
+
+async function refreshScreenImg() {
+    if (liveBusy) return;
+    liveBusy = true;
+    const mySession = session;
+    try {
+        const headers = { 'Authorization': 'Bearer ' + token };
+        if (liveEtag) headers['If-None-Match'] = liveEtag;
+        const res = await fetch('/api/v1/video/frame?format=jpeg', { headers });
+        if (!liveTimer || mySession !== session) return;
+        if (res.status === 304) return;
+        if (res.status === 401) {
+            stopLivePreview('Live preview stopped: unauthorized. Check the token, press Connect, then turn it on again.');
+            return;
+        }
+        if (res.status === 503) {
+            setScreenMsg('No frame available yet.');
+            return;
+        }
+        if (!res.ok) {
+            stopLivePreview('Live preview stopped: HTTP ' + res.status + '.');
+            return;
+        }
+        const blob = await res.blob();
+        if (!liveTimer || mySession !== session) return;
+        const url = URL.createObjectURL(blob);
+        document.getElementById('screen-img').src = url;
+        if (liveUrl) URL.revokeObjectURL(liveUrl);
+        liveUrl = url;
+        liveEtag = res.headers.get('ETag') || '';
+        setScreenMsg('');
+    } catch (err) {
+        if (liveTimer && mySession === session) {
+            stopLivePreview('Live preview stopped: ' + (err.message || String(err)) + '.');
+        }
+    } finally {
+        liveBusy = false;
+    }
 }
 
 async function refreshFrameInfo() {
@@ -528,11 +631,10 @@ async function refreshScreenText() {
 }
 
 document.getElementById('live-toggle').addEventListener('change', (e) => {
-    livePreview = e.target.checked;
-    if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
-    if (livePreview) {
-        refreshScreenImg();
-        liveTimer = setInterval(refreshScreenImg, 200);
+    if (e.target.checked) {
+        startLivePreview();
+    } else {
+        stopLivePreview('');
     }
 });
 
@@ -571,12 +673,11 @@ async function refreshMouse() {
     document.getElementById('mouse-pos').textContent = m.x + ',' + m.y;
 }
 
-document.getElementById('mouse-set').addEventListener('click', () => {
-    const x = parseNum(document.getElementById('mouse-x').value);
-    const y = parseNum(document.getElementById('mouse-y').value);
-    if (isNaN(x) || isNaN(y)) { showError(new Error('x and y required')); return; }
-    api('/api/v1/input/mouse', { method: 'POST', body: { x, y } })
-        .then(refreshMouse).catch(showError);
+onClick('mouse-set', () => {
+    const x = decField('mouse-x', 'mouse x');
+    const y = decField('mouse-y', 'mouse y');
+    return api('/api/v1/input/mouse', { method: 'POST', body: { x, y } })
+        .then(refreshMouse);
 });
 
 // -- Recording & replay --
@@ -829,20 +930,23 @@ async function refreshFreezes() {
     }
 }
 
-document.getElementById('freeze-add').addEventListener('click', () => {
-    const address = parseNum(document.getElementById('freeze-addr').value);
-    const value = parseNum(document.getElementById('freeze-value').value);
-    const width = parseNum(document.getElementById('freeze-width').value);
-    if (isNaN(address) || isNaN(value)) { showError(new Error('addr and value required')); return; }
-    api('/api/v1/memory/freeze', { method: 'POST', body: { address, value, width } })
-        .then(refreshFreezes).catch(showError);
+// Largest value that fits in `width` bytes.
+function maxForWidth(width) {
+    return Math.pow(2, 8 * width) - 1;
+}
+
+onClick('freeze-add', () => {
+    const width = decField('freeze-width', 'freeze width');
+    const address = hexField('freeze-addr', 'freeze addr', 0xffffffff);
+    const value = hexField('freeze-value', 'freeze value', maxForWidth(width));
+    return api('/api/v1/memory/freeze', { method: 'POST', body: { address, value, width } })
+        .then(refreshFreezes);
 });
 
-document.getElementById('mem-read').addEventListener('click', () => {
-    const addr = parseNum(document.getElementById('mem-addr').value);
-    const len = parseNum(document.getElementById('mem-len').value) || 64;
-    if (isNaN(addr)) { showError(new Error('addr required')); return; }
-    api(`/api/v1/memory/${addr}/${len}`, { headers: { 'Accept': 'application/json' } })
+onClick('mem-read', () => {
+    const addr = hexField('mem-addr', 'addr', 0xffffffff);
+    const len = decField('mem-len', 'len', 64);
+    return api(`/api/v1/memory/${addr}/${len}`, { headers: { 'Accept': 'application/json' } })
         .then((data) => {
             const bytes = atob(data.memory.data);
             let out = '';
@@ -855,7 +959,7 @@ document.getElementById('mem-read').addEventListener('click', () => {
                 out += hex(addr + i, 8) + '  ' + hexPart.padEnd(47) + '  ' + asciiPart + '\n';
             }
             document.getElementById('mem-out').textContent = out;
-        }).catch(showError);
+        });
 });
 
 // -- CPU & ports --
@@ -883,30 +987,25 @@ async function refreshCpu() {
         .map(n => [n, hex(regs[n], n.length <= 2 ? 4 : 8)]));
 }
 
-document.getElementById('reg-write').addEventListener('click', () => {
+onClick('reg-write', () => {
     const register = document.getElementById('reg-name').value;
-    const value = parseNum(document.getElementById('reg-value').value);
-    if (isNaN(value)) { showError(new Error('value required')); return; }
-    api('/api/v1/cpu/register', { method: 'PUT', body: { register, value } })
-        .then(refreshCpu).catch(showError);
+    const value = hexField('reg-value', register,
+                           register.length <= 2 ? 0xffff : 0xffffffff);
+    return api('/api/v1/cpu/register', { method: 'PUT', body: { register, value } })
+        .then(refreshCpu);
 });
 
-document.getElementById('port-go').addEventListener('click', () => {
-    const port = parseNum(document.getElementById('port-num').value);
-    const width = parseNum(document.getElementById('port-width').value);
-    const valueStr = document.getElementById('port-value').value.trim();
-    if (isNaN(port)) { showError(new Error('port required')); return; }
+onClick('port-go', () => {
+    const port = hexField('port-num', 'port', 0xffff);
+    const width = decField('port-width', 'port width');
     const out = document.getElementById('port-out');
-    if (valueStr === '') {
-        api(`/api/v1/io/port?port=${port}&width=${width}`)
-            .then(d => { out.textContent = hex(d.value, width * 2); })
-            .catch(showError);
-    } else {
-        const value = parseNum(valueStr);
-        api('/api/v1/io/port', { method: 'PUT', body: { port, width, value } })
-            .then(d => { out.textContent = 'wrote ' + hex(d.value, width * 2); })
-            .catch(showError);
+    if (document.getElementById('port-value').value.trim() === '') {
+        return api(`/api/v1/io/port?port=${port}&width=${width}`)
+            .then(d => { out.textContent = hex(d.value, width * 2); });
     }
+    const value = hexField('port-value', 'port value', maxForWidth(width));
+    return api('/api/v1/io/port', { method: 'PUT', body: { port, width, value } })
+        .then(d => { out.textContent = 'wrote ' + hex(d.value, width * 2); });
 });
 
 // -- DOS internals --
@@ -979,32 +1078,56 @@ document.getElementById('wait-go').addEventListener('click', () => {
 
 // -- Refresh loop --
 
+const PollIntervalMs = 3000;
+const PollMaxBackoffMs = 60000;
+let pollTimer = null;
+
 async function refreshAll() {
-    if (!connectAttempted) return;
+    await refreshSession();
+    await Promise.all([
+        refreshFrameInfo(), refreshScreenText(), refreshCapture(),
+        refreshMouse(), refreshRecording(), refreshDrives(),
+        refreshFreezes(), refreshCpu(), refreshDos(), refreshScript(),
+    ]);
+}
+
+// One refresh at a time: the next one is only scheduled once the
+// current one has finished. Failures double the delay up to
+// PollMaxBackoffMs so a dead server is not hammered, and a rejected
+// token stops the loop until Connect is pressed again.
+async function pollTick(mySession, delayMs) {
+    let nextDelayMs = PollIntervalMs;
     try {
-        await refreshSession();
-        await Promise.all([
-            refreshFrameInfo(), refreshScreenText(), refreshCapture(),
-            refreshMouse(), refreshRecording(), refreshDrives(),
-            refreshFreezes(), refreshCpu(), refreshDos(), refreshScript(),
-        ]);
+        await refreshAll();
+        if (mySession !== session) return;
         showOk();
     } catch (err) {
-        showError(err);
+        if (mySession !== session) return;
+        if (err.status === 401) {
+            console.error(err);
+            const status = document.getElementById('token-status');
+            status.className = 'err';
+            status.textContent = 'unauthorized - check the token, then press Connect';
+            return;
+        }
+        nextDelayMs = Math.min(delayMs * 2, PollMaxBackoffMs);
+        showError(new Error((err.message || String(err)) +
+            ' - retrying in ' + Math.ceil(nextDelayMs / 1000) + ' s'));
     }
+    pollTimer = setTimeout(() => pollTick(mySession, nextDelayMs), nextDelayMs);
 }
 
 document.getElementById('connect').addEventListener('click', () => {
     token = document.getElementById('token').value.trim();
-    connectAttempted = true;
+    const mySession = ++session;
+    if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    liveEtag = '';
     initRegSelect();
     initDriveSelects();
-    refreshAll();
+    pollTick(mySession, PollIntervalMs);
     refreshSwapImages().catch(showError);
     loadDirBrowser(null);
 });
-
-setInterval(() => { if (connectAttempted) refreshAll(); }, 3000);
 </script>
 </body>
 </html>

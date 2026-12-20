@@ -20,8 +20,10 @@
 <body>
     <div class="topbar-note">
         Live API explorer. The /api/v1 calls need a token: click
-        <strong>Authorize</strong> and paste the token printed to the log at
-        startup. <a href="./index.html">Back to the overview</a>.
+        <strong>Authorize</strong> and paste the token from the token file
+        (<code>&lt;config dir&gt;/webserver/api_token</code>) or the one set in
+        <code>DOSBOX_API_TOKEN</code>. The log only shows a short preview.
+        <a href="./index.html">Back to the overview</a>.
     </div>
     <div id="swagger-ui"></div>
     <script src="./swagger-ui-bundle.js"></script>

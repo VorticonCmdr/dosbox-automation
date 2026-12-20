@@ -164,7 +164,7 @@
 <header>
     <h1>dosbox-automation debugger</h1>
     <div id="token-bar">
-        <input type="password" id="token" placeholder="API token (printed to the log at startup)">
+        <input type="password" id="token" placeholder="API token (see token file)" title="The full token is in &lt;config dir&gt;/webserver/api_token, or whatever DOSBOX_API_TOKEN was set to. The log only shows a short preview.">
         <button id="connect">Connect</button>
         <span id="token-status"></span>
     </div>
@@ -175,7 +175,7 @@
     <button id="btn-step">Step</button>
     <button id="btn-step-over">Step over</button>
     <button id="btn-step-out">Step out</button>
-    <input type="text" id="run-to" placeholder="run to seg:off" size="12">
+    <input type="text" id="run-to" placeholder="run to seg:off (hex)" title="hex, 0x optional" size="18">
     <button id="btn-run-to">Run to</button>
 </header>
 
@@ -211,15 +211,15 @@
                         <option value="memory">memory</option>
                         <option value="interrupt">interrupt</option>
                     </select>
-                    <input type="text" id="bp-segment" placeholder="seg" size="4">
-                    <input type="text" id="bp-offset" placeholder="off/int" size="6">
+                    <input type="text" id="bp-segment" placeholder="seg (hex)" title="hex, 0x optional" size="7">
+                    <input type="text" id="bp-offset" placeholder="off/int (hex)" title="hex, 0x optional" size="10">
                     <select id="bp-trigger" style="display:none">
                         <option value="write">write</option>
                         <option value="read">read</option>
                     </select>
                     <button id="bp-add">Add</button>
                 </div>
-                <p class="hint">execute/memory: seg+off. interrupt: int in the off field.</p>
+                <p class="hint">execute/memory: seg+off. interrupt: int in the off field. All hex, 0x optional.</p>
             </div>
         </div>
         <div class="panel">
@@ -228,8 +228,8 @@
                 <ul class="item-list" id="watches"></ul>
                 <div class="add-form">
                     <input type="text" id="watch-name" placeholder="name" size="6">
-                    <input type="text" id="watch-segment" placeholder="seg" size="4">
-                    <input type="text" id="watch-offset" placeholder="off" size="6">
+                    <input type="text" id="watch-segment" placeholder="seg (hex)" title="hex, 0x optional" size="7">
+                    <input type="text" id="watch-offset" placeholder="off (hex)" title="hex, 0x optional" size="7">
                     <button id="watch-add">Add</button>
                 </div>
             </div>
@@ -238,9 +238,9 @@
             <h2>Memory</h2>
             <div class="panel-body">
                 <div class="add-form">
-                    <input type="text" id="mem-segment" placeholder="seg" size="4">
-                    <input type="text" id="mem-offset" placeholder="off" size="6">
-                    <input type="text" id="mem-len" placeholder="len" size="4" value="64">
+                    <input type="text" id="mem-segment" placeholder="seg (hex)" title="hex, 0x optional" size="7">
+                    <input type="text" id="mem-offset" placeholder="off (hex)" title="hex, 0x optional" size="7">
+                    <input type="text" id="mem-len" placeholder="len (dec)" title="decimal byte count" size="7" value="64">
                     <button id="mem-read">Read</button>
                 </div>
                 <pre class="mem-out" id="mem-out"></pre>
@@ -252,10 +252,18 @@
 <script>
 'use strict';
 
+const PollIdleMs = 200;
+const PollMaxBackoffMs = 30000;
+const DisasmCount = 24;
+const DisasmContextBefore = 6;
+
 let token = '';
 let lastStopId = 0;
-let waiting = false;
-let connectAttempted = false;
+// Bumped on every Connect so a poll loop started for an older token
+// stops instead of running next to the new one.
+let session = 0;
+// Linear instruction starts of the last listing. See loadDisasm().
+let knownStarts = { segment: -1, starts: [] };
 
 function api(path, opts) {
     opts = opts || {};
@@ -272,20 +280,66 @@ function api(path, opts) {
         try { data = text ? JSON.parse(text) : null; } catch (e) { /* not json */ }
         if (!res.ok) {
             const msg = (data && data.error) ? data.error : ('HTTP ' + res.status);
-            throw new Error(msg);
+            const err = new Error(msg);
+            err.status = res.status;
+            throw err;
         }
         return data;
     });
+}
+
+function sleep(ms) {
+    return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function hex(n, digits) {
     return '0x' + (n >>> 0).toString(16).padStart(digits || 4, '0');
 }
 
-function parseNum(s) {
+// Everything this page shows is hex, so address and value fields are
+// read as hex with or without a 0x prefix or a trailing h. Input with
+// any other character is refused instead of being cut off at the first
+// bad digit.
+function parseHex(s) {
+    const m = /^(?:0x)?([0-9a-f]{1,8})h?$/i.exec((s || '').trim());
+    return m ? parseInt(m[1], 16) : NaN;
+}
+
+function parseDec(s) {
     s = (s || '').trim();
-    if (!s) return NaN;
-    return s.toLowerCase().startsWith('0x') ? parseInt(s, 16) : parseInt(s, 10);
+    return /^[0-9]{1,9}$/.test(s) ? parseInt(s, 10) : NaN;
+}
+
+function hexValue(text, name, max) {
+    const value = parseHex(text);
+    if (isNaN(value)) throw new Error(name + ': "' + text.trim() + '" is not a hex number');
+    if (value > max) throw new Error(name + ': larger than ' + hex(max, 1));
+    return value;
+}
+
+function hexField(id, name, max) {
+    return hexValue(document.getElementById(id).value, name, max);
+}
+
+function decField(id, name, fallback) {
+    const text = document.getElementById(id).value;
+    if (!text.trim() && fallback !== undefined) return fallback;
+    const value = parseDec(text);
+    if (isNaN(value)) throw new Error(name + ': "' + text.trim() + '" is not a decimal number');
+    return value;
+}
+
+// Runs a click handler so that bad input and failed requests both end
+// up in the status line.
+function onClick(id, handler) {
+    document.getElementById(id).addEventListener('click', () => {
+        try {
+            const pending = handler();
+            if (pending && pending.catch) pending.catch(showError);
+        } catch (err) {
+            showError(err);
+        }
+    });
 }
 
 function setStatusPill(debugging, reason) {
@@ -307,6 +361,7 @@ function renderRegisters(regs) {
         label.textContent = name;
         const input = document.createElement('input');
         input.type = 'text';
+        input.title = 'hex';
         input.value = hex(regs[name], name.length <= 2 ? 4 : 8);
         input.dataset.reg = name;
         input.addEventListener('change', () => writeRegister(name, input.value));
@@ -316,8 +371,13 @@ function renderRegisters(regs) {
 }
 
 function writeRegister(name, valueStr) {
-    const value = parseNum(valueStr);
-    if (isNaN(value)) return;
+    let value = 0;
+    try {
+        value = hexValue(valueStr, name, name.length <= 2 ? 0xffff : 0xffffffff);
+    } catch (err) {
+        showError(err);
+        return;
+    }
     api('/api/v1/cpu/register', {
         method: 'PUT',
         body: { register: name, value },
@@ -339,21 +399,57 @@ function renderBacktrace(frames) {
     }
 }
 
-function renderDisasm(dis, linearEip) {
-    // The disassemble route's per-instruction "offset" is the flat linear
-    // address (segment<<4 + the segment-relative offset the request took),
-    // not segment-relative like the request param or a breakpoint's own
-    // segment+offset - matches only in real mode, same assumption the
-    // engine's own SegOffsetWithinMemory documents. Good enough here since
-    // this UI targets the same real-mode DOS debugging the rest of the
-    // debug API already assumes.
+// The disassemble route's per-instruction "offset" is the flat linear
+// address (segment<<4 + the segment-relative offset the request took),
+// not segment-relative like the request param or a breakpoint's own
+// segment+offset - matches only in real mode, same assumption the
+// engine's own SegOffsetWithinMemory documents. Good enough here since
+// this UI targets the same real-mode DOS debugging the rest of the
+// debug API already assumes.
+function fetchDisasm(segment, offset) {
+    return api(`/api/v1/debug/disassemble/${segment}/${offset}/${DisasmCount}`);
+}
+
+// x86 instructions vary in length, so a listing is only right when it
+// starts on an instruction boundary. EIP is one. To show a few
+// instructions before it, decoding may also start at an address the
+// previous listing already decoded as an instruction start (after a
+// step, the instruction just executed), never at a guessed offset
+// before EIP. If that listing does not arrive at EIP, the code changed
+// and the listing is redone from EIP alone.
+async function loadDisasm(cs, eip) {
+    const base = cs * 16;
+    const eipLinear = base + eip;
+    let start = eipLinear;
+    if (knownStarts.segment === cs) {
+        const idx = knownStarts.starts.indexOf(eipLinear);
+        if (idx > 0) start = knownStarts.starts[Math.max(0, idx - DisasmContextBefore)];
+    }
+    let dis = await fetchDisasm(cs, start - base);
+    if (start !== eipLinear &&
+        !(dis.instructions || []).some(ins => ins.offset === eipLinear)) {
+        dis = await fetchDisasm(cs, eip);
+    }
+    knownStarts = {
+        segment: cs,
+        starts: (dis.instructions || []).map(ins => ins.offset),
+    };
+    return { dis, eipLinear };
+}
+
+function renderDisasm(dis, eipLinear) {
     const el = document.getElementById('disasm');
     el.innerHTML = '';
     if (!dis || !dis.instructions) return;
-    const base = dis.segment << 4;
+    const base = dis.segment * 16;
+    let eipRow = null;
     for (const ins of dis.instructions) {
         const row = document.createElement('div');
-        row.className = 'row' + (ins.offset === linearEip ? ' eip' : '');
+        row.className = 'row';
+        if (ins.offset === eipLinear) {
+            row.className += ' eip';
+            eipRow = row;
+        }
         // Response data is text, not markup: keep it out of innerHTML.
         const addr = document.createElement('span');
         addr.className = 'addr';
@@ -373,6 +469,7 @@ function renderDisasm(dis, linearEip) {
         });
         el.appendChild(row);
     }
+    if (eipRow) eipRow.scrollIntoView({ block: 'nearest' });
 }
 
 function renderBreakpoints(list) {
@@ -432,90 +529,132 @@ function renderWatches(list) {
     }
 }
 
+function showStatus(className, text) {
+    const status = document.getElementById('token-status');
+    status.className = className;
+    status.textContent = text;
+}
+
 function showError(err) {
     console.error(err);
-    const status = document.getElementById('token-status');
-    status.className = 'err';
-    status.textContent = err.message || String(err);
+    showStatus('err', err.message || String(err));
+}
+
+// Statuses that retrying cannot fix: a rejected token, or a build
+// without the debugger.
+function isFatal(err) {
+    return err.status === 401 || err.status === 501;
+}
+
+function showStopped(err) {
+    console.error(err);
+    showStatus('err', err.status === 401
+        ? 'unauthorized - check the token, then press Connect'
+        : (err.message || String(err)) + ' - stopped polling');
+}
+
+async function refresh() {
+    const status = await api('/api/v1/debug/status');
+    lastStopId = status.stop.stop_id;
+    setStatusPill(status.debugging, status.stop.reason);
+
+    // debug/status's registers are a snapshot frozen at the last stop
+    // event - a register write in between stops (PUT /cpu/register)
+    // never touches it, so the panel would show a stale value right
+    // after the user's own edit. cpu/state reads the CPU live instead.
+    const cpuState = await api('/api/v1/cpu/state').catch(() => null);
+    const regs = cpuState ? cpuState.registers : status.stop.registers;
+    renderRegisters(regs);
+
+    const cs = regs ? regs.cs : 0;
+    const eip = regs ? regs.eip : 0;
+
+    const [listing, bt, bps, watches] = await Promise.all([
+        loadDisasm(cs, eip).catch(() => null),
+        api('/api/v1/debug/backtrace').catch(() => null),
+        api('/api/v1/debug/breakpoints').catch(() => null),
+        api('/api/v1/debug/watches').catch(() => null),
+    ]);
+    if (listing) renderDisasm(listing.dis, listing.eipLinear);
+    if (bt) renderBacktrace(bt.frames);
+    if (bps) renderBreakpoints(bps.breakpoints);
+    if (watches) renderWatches(watches.watches);
+
+    showStatus('ok', 'connected');
 }
 
 async function refreshAll() {
-    if (!connectAttempted) return;
     try {
-        const status = await api('/api/v1/debug/status');
-        lastStopId = status.stop.stop_id;
-        setStatusPill(status.debugging, status.stop.reason);
-
-        // debug/status's registers are a snapshot frozen at the last stop
-        // event - a register write in between stops (PUT /cpu/register)
-        // never touches it, so the panel would show a stale value right
-        // after the user's own edit. cpu/state reads the CPU live instead.
-        const cpuState = await api('/api/v1/cpu/state').catch(() => null);
-        const regs = cpuState ? cpuState.registers : status.stop.registers;
-        renderRegisters(regs);
-
-        const cs = regs ? regs.cs : 0;
-        const eip = regs ? regs.eip : 0;
-        const startOffset = Math.max(0, eip - 16);
-
-        const [dis, bt, bps, watches] = await Promise.all([
-            api(`/api/v1/debug/disassemble/${cs}/${startOffset}/24`).catch(() => null),
-            api('/api/v1/debug/backtrace').catch(() => null),
-            api('/api/v1/debug/breakpoints').catch(() => null),
-            api('/api/v1/debug/watches').catch(() => null),
-        ]);
-        if (dis) renderDisasm(dis, status.stop.linear_eip);
-        if (bt) renderBacktrace(bt.frames);
-        if (bps) renderBreakpoints(bps.breakpoints);
-        if (watches) renderWatches(watches.watches);
-
-        document.getElementById('token-status').className = 'ok';
-        document.getElementById('token-status').textContent = 'connected';
+        await refresh();
     } catch (err) {
         showError(err);
     }
 }
 
-async function longPoll() {
-    if (!connectAttempted || waiting) return;
-    waiting = true;
-    try {
-        const res = await api(`/api/v1/debug/wait?since_stop_id=${lastStopId}&timeout_ms=10000`);
-        if (res.satisfied) await refreshAll();
-    } catch (err) {
-        // Timeouts and transient errors are expected while idle - just retry.
-    } finally {
-        waiting = false;
-        if (connectAttempted) setTimeout(longPoll, 200);
+// Long-polls debug/wait for the next stop. One loop per Connect, one
+// request at a time. Errors double the delay up to PollMaxBackoffMs so
+// a dead server is not hammered, and a rejected token ends the loop
+// until Connect is pressed again.
+async function pollLoop(mySession) {
+    let delayMs = PollIdleMs;
+    while (mySession === session) {
+        try {
+            const res = await api(
+                `/api/v1/debug/wait?since_stop_id=${lastStopId}&timeout_ms=10000`);
+            if (mySession !== session) return;
+            if (res.satisfied) await refresh();
+            delayMs = PollIdleMs;
+        } catch (err) {
+            if (mySession !== session) return;
+            if (isFatal(err)) { showStopped(err); return; }
+            delayMs = Math.min(delayMs * 2, PollMaxBackoffMs);
+            showStatus('err', (err.message || String(err)) +
+                ' - retrying in ' + Math.ceil(delayMs / 1000) + ' s');
+        }
+        await sleep(delayMs);
     }
 }
 
-document.getElementById('connect').addEventListener('click', () => {
+document.getElementById('connect').addEventListener('click', async () => {
     token = document.getElementById('token').value.trim();
-    connectAttempted = true;
-    refreshAll().then(longPoll);
+    const mySession = ++session;
+    try {
+        await refresh();
+    } catch (err) {
+        if (mySession !== session) return;
+        if (isFatal(err)) { showStopped(err); return; }
+        showError(err);
+    }
+    if (mySession === session) pollLoop(mySession);
 });
 
-document.getElementById('btn-pause').addEventListener('click', () =>
-    api('/api/v1/debug/pause', { method: 'POST' }).then(refreshAll).catch(showError));
-document.getElementById('btn-continue').addEventListener('click', () =>
-    api('/api/v1/debug/continue', { method: 'POST' }).then(refreshAll).catch(showError));
-document.getElementById('btn-step').addEventListener('click', () =>
-    api('/api/v1/debug/step', { method: 'POST' }).then(refreshAll).catch(showError));
-document.getElementById('btn-step-over').addEventListener('click', () =>
-    api('/api/v1/debug/step_over', { method: 'POST' }).then(refreshAll).catch(showError));
-document.getElementById('btn-step-out').addEventListener('click', () =>
-    api('/api/v1/debug/step_out', { method: 'POST' }).then(refreshAll).catch(showError));
+// The step routes wait a short while for the stop the step ends in. When
+// it has not arrived yet they answer "pending" without a stop object;
+// the wait loop picks the stop up later, so a refresh is all that is
+// needed here either way.
+async function stepRequest(path, body) {
+    const res = await api(path, { method: 'POST', body });
+    await refresh();
+    const status = res ? res.status : '';
+    if (status === 'pending') {
+        document.getElementById('reason').textContent = 'step still running';
+    } else if (status && status !== 'ok') {
+        showStatus('err', status.replace(/_/g, ' '));
+    }
+}
 
-document.getElementById('btn-run-to').addEventListener('click', () => {
-    const val = document.getElementById('run-to').value.trim();
-    const parts = val.split(':');
-    if (parts.length !== 2) { showError(new Error('use seg:off')); return; }
-    const segment = parseNum(parts[0]);
-    const offset = parseNum(parts[1]);
-    if (isNaN(segment) || isNaN(offset)) { showError(new Error('use seg:off')); return; }
-    api('/api/v1/debug/run_to', { method: 'POST', body: { segment, offset } })
-        .then(refreshAll).catch(showError);
+onClick('btn-pause', () => api('/api/v1/debug/pause', { method: 'POST' }).then(refreshAll));
+onClick('btn-continue', () => api('/api/v1/debug/continue', { method: 'POST' }).then(refreshAll));
+onClick('btn-step', () => stepRequest('/api/v1/debug/step'));
+onClick('btn-step-over', () => stepRequest('/api/v1/debug/step_over'));
+onClick('btn-step-out', () => stepRequest('/api/v1/debug/step_out'));
+
+onClick('btn-run-to', () => {
+    const parts = document.getElementById('run-to').value.split(':');
+    if (parts.length !== 2) throw new Error('run to: use seg:off, both hex');
+    const segment = hexValue(parts[0], 'run to segment', 0xffff);
+    const offset = hexValue(parts[1], 'run to offset', 0xffffffff);
+    return stepRequest('/api/v1/debug/run_to', { segment, offset });
 });
 
 document.getElementById('bp-type').addEventListener('change', (e) => {
@@ -523,41 +662,34 @@ document.getElementById('bp-type').addEventListener('change', (e) => {
         e.target.value === 'memory' ? '' : 'none';
 });
 
-document.getElementById('bp-add').addEventListener('click', () => {
+onClick('bp-add', () => {
     const type = document.getElementById('bp-type').value;
-    const segOrInt = parseNum(document.getElementById('bp-segment').value);
-    const off = parseNum(document.getElementById('bp-offset').value);
-    if (isNaN(off)) { showError(new Error('offset/int required')); return; }
     const body = { type };
     if (type === 'interrupt') {
-        body.int = off;
+        body.int = hexField('bp-offset', 'interrupt', 0xff);
     } else {
-        body.segment = isNaN(segOrInt) ? 0 : segOrInt;
-        body.offset = off;
+        const segText = document.getElementById('bp-segment').value;
+        body.segment = segText.trim() ? hexValue(segText, 'segment', 0xffff) : 0;
+        body.offset = hexField('bp-offset', 'offset', 0xffffffff);
         if (type === 'memory') body.trigger = document.getElementById('bp-trigger').value;
     }
-    api('/api/v1/debug/breakpoints', { method: 'POST', body })
-        .then(refreshAll).catch(showError);
+    return api('/api/v1/debug/breakpoints', { method: 'POST', body }).then(refreshAll);
 });
 
-document.getElementById('watch-add').addEventListener('click', () => {
+onClick('watch-add', () => {
     const name = document.getElementById('watch-name').value.trim();
-    const segment = parseNum(document.getElementById('watch-segment').value);
-    const offset = parseNum(document.getElementById('watch-offset').value);
-    if (!name || isNaN(segment) || isNaN(offset)) {
-        showError(new Error('name, segment, and offset are required'));
-        return;
-    }
-    api('/api/v1/debug/watches', { method: 'POST', body: { name, segment, offset } })
-        .then(refreshAll).catch(showError);
+    if (!name) throw new Error('watch: name required');
+    const segment = hexField('watch-segment', 'segment', 0xffff);
+    const offset = hexField('watch-offset', 'offset', 0xffffffff);
+    return api('/api/v1/debug/watches', { method: 'POST', body: { name, segment, offset } })
+        .then(refreshAll);
 });
 
-document.getElementById('mem-read').addEventListener('click', () => {
-    const segment = parseNum(document.getElementById('mem-segment').value);
-    const offset = parseNum(document.getElementById('mem-offset').value);
-    const len = parseNum(document.getElementById('mem-len').value) || 64;
-    if (isNaN(segment) || isNaN(offset)) { showError(new Error('segment and offset required')); return; }
-    api(`/api/v1/memory/${segment}/${offset}/${len}`, {
+onClick('mem-read', () => {
+    const segment = hexField('mem-segment', 'segment', 0xffff);
+    const offset = hexField('mem-offset', 'offset', 0xffffffff);
+    const len = decField('mem-len', 'length', 64);
+    return api(`/api/v1/memory/${segment}/${offset}/${len}`, {
         headers: { 'Accept': 'application/json' },
     }).then((data) => {
         const bytes = atob(data.memory.data);
@@ -571,7 +703,7 @@ document.getElementById('mem-read').addEventListener('click', () => {
             out += hex(offset + i, 8) + '  ' + hexPart.padEnd(47) + '  ' + asciiPart + '\n';
         }
         document.getElementById('mem-out').textContent = out;
-    }).catch(showError);
+    });
 });
 </script>
 </body>
