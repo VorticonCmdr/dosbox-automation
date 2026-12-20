@@ -5,9 +5,13 @@
 #include "webserver/private/dos.h"
 
 #include <array>
+#include <cstdint>
+#include <span>
+#include <string_view>
 
 #include <gtest/gtest.h>
 
+using Webserver::DecodeMcbHeader;
 using Webserver::MaxMcbWalkBlocks;
 using Webserver::McbBlock;
 using Webserver::McbChainTruncated;
@@ -274,6 +278,77 @@ TEST(SumFreeBlocksTest, EmptyChainIsZero)
 	const auto totals = SumFreeBlocks({});
 	EXPECT_EQ(totals.free_bytes, 0u);
 	EXPECT_EQ(totals.largest_block_bytes, 0u);
+}
+
+// -- DecodeMcbHeader --
+
+std::array<uint8_t, 16> McbHeader(const uint8_t type, const uint16_t owner,
+                                  const uint16_t size_paras,
+                                  const std::string_view name)
+{
+	std::array<uint8_t, 16> raw = {};
+	raw[0]                      = type;
+	raw[1]                      = static_cast<uint8_t>(owner & 0xff);
+	raw[2]                      = static_cast<uint8_t>(owner >> 8);
+	raw[3]                      = static_cast<uint8_t>(size_paras & 0xff);
+	raw[4]                      = static_cast<uint8_t>(size_paras >> 8);
+	for (size_t i = 0; i < name.size() && i < 8; ++i) {
+		raw[8 + i] = static_cast<uint8_t>(name[i]);
+	}
+	return raw;
+}
+
+TEST(DecodeMcbHeaderTest, ReadsTheLittleEndianFields)
+{
+	const auto block = DecodeMcbHeader(0x1234,
+	                                   McbHeader(0x4D, 0xABCD, 0x8001, "COMMAND"));
+
+	EXPECT_EQ(block.segment, 0x1234);
+	EXPECT_EQ(block.type, 0x4D);
+	EXPECT_EQ(block.psp_segment, 0xABCD);
+	EXPECT_EQ(block.size_paras, 0x8001);
+	EXPECT_EQ(block.filename, "COMMAND");
+	EXPECT_FALSE(block.is_last);
+}
+
+TEST(DecodeMcbHeaderTest, NameIsCutAtEightCharactersWithoutATerminator)
+{
+	// All eight name bytes in use: nothing after them may be read as
+	// part of the name.
+	const auto block = DecodeMcbHeader(0, McbHeader(0x5A, 0, 0, "ABCDEFGH"));
+	EXPECT_EQ(block.filename, "ABCDEFGH");
+}
+
+TEST(DecodeMcbHeaderTest, NameStopsAtTheFirstNul)
+{
+	auto raw = McbHeader(0x4D, 0, 0, "AB");
+	raw[11]  = 'X';
+	EXPECT_EQ(DecodeMcbHeader(0, raw).filename, "AB");
+}
+
+TEST(DecodeMcbHeaderTest, ShortInputIsNotABlock)
+{
+	const auto raw = McbHeader(0x4D, 0x0008, 0x0010, "X");
+
+	const auto block = DecodeMcbHeader(0x0100, std::span(raw).first(15));
+	EXPECT_EQ(block.segment, 0x0100);
+	EXPECT_EQ(block.type, 0);
+	EXPECT_EQ(block.size_paras, 0);
+	EXPECT_TRUE(block.filename.empty());
+
+	EXPECT_EQ(DecodeMcbHeader(0, {}).type, 0);
+}
+
+TEST(DecodeMcbHeaderTest, AnUnreadableHeaderEndsTheWalkAsTruncated)
+{
+	// What ReadMcbFromGuest hands back for a header it could not read.
+	auto reader = [](const uint16_t segment) {
+		return DecodeMcbHeader(segment, {});
+	};
+	const auto chain = WalkMcbChain(0x0100, reader, MaxMcbWalkBlocks);
+	EXPECT_TRUE(chain.empty());
+	EXPECT_TRUE(McbChainTruncated(chain));
+	EXPECT_FALSE(McbChainWellFormed(0x0100, reader));
 }
 
 } // namespace

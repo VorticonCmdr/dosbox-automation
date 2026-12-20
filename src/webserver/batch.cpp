@@ -4,6 +4,7 @@
 
 #include "private/batch.h"
 #include "guest_memory.h"
+#include "private/auth.h"
 #include "private/freeze.h"
 #include "private/io_port.h"
 #include "private/json_int.h"
@@ -116,6 +117,8 @@ std::vector<BatchOp> ParseBatchOps(const json& body)
 
 	size_t total_read_bytes  = 0;
 	size_t total_write_bytes = 0;
+	// Read on the HTTP thread: memory is sized once in MEM_Init(), before
+	// the webserver starts, and never resized.
 	const uint64_t mem_total = static_cast<uint64_t>(MEM_TotalPages()) *
 	                           MemPageSize;
 
@@ -273,13 +276,32 @@ std::vector<BatchOp> ParseBatchOps(const json& body)
 	return ops;
 }
 
+bool BatchNeedsReadScope(const std::vector<BatchOp>& ops)
+{
+	return std::ranges::any_of(ops, [](const BatchOp& op) {
+		switch (op.type) {
+		case BatchOpType::MemRead:
+		case BatchOpType::MemCas:
+		case BatchOpType::CpuRead:
+		case BatchOpType::PortRead: return true;
+		case BatchOpType::MemWrite:
+		case BatchOpType::CpuWrite:
+		case BatchOpType::PortWrite:
+		case BatchOpType::FreezeSet:
+		case BatchOpType::FreezeClear: return false;
+		}
+		return true;
+	});
+}
+
 static bool IsSoftFailure(const BatchOpStatus status)
 {
 	return status == BatchOpStatus::Conflict ||
 	       status == BatchOpStatus::NotFound ||
 	       status == BatchOpStatus::RegistryFull ||
 	       status == BatchOpStatus::OutOfRange ||
-	       status == BatchOpStatus::PageNotPresent;
+	       status == BatchOpStatus::PageNotPresent ||
+	       status == BatchOpStatus::RegisterRejected;
 }
 
 void BatchCommand::Execute()
@@ -392,9 +414,18 @@ void BatchCommand::Execute()
 			break;
 		}
 		case BatchOpType::CpuWrite: {
-			WriteRegisterValue(op.register_ref, op.cpu_value);
-			result.value  = op.cpu_value;
-			result.status = BatchOpStatus::Ok;
+			const auto written = WriteRegisterValue(op.register_ref,
+			                                        op.cpu_value);
+			if (written == RegisterWriteResult::Ok) {
+				result.value  = op.cpu_value;
+				result.status = BatchOpStatus::Ok;
+				break;
+			}
+			result.status = (written ==
+			                 RegisterWriteResult::DescriptorNotPresent)
+			                      ? BatchOpStatus::PageNotPresent
+			                      : BatchOpStatus::RegisterRejected;
+			result.message = DescribeRegisterWriteFailure(written).message;
 			break;
 		}
 		case BatchOpType::PortRead: {
@@ -506,6 +537,7 @@ static const char* OpStatusName(const BatchOpStatus status)
 	case BatchOpStatus::RegistryFull: return "registry_full";
 	case BatchOpStatus::OutOfRange: return "out_of_range";
 	case BatchOpStatus::PageNotPresent: return "page_not_present";
+	case BatchOpStatus::RegisterRejected: return "register_rejected";
 	case BatchOpStatus::Skipped: return "skipped";
 	}
 	return "unknown";
@@ -576,10 +608,23 @@ void BatchCommand::Post(const Request& req, Response& res)
 	const bool on_abort = ParseOnError(body);
 	const auto num_ops  = ops.size();
 
+	// The route is registered under the write scope, which the
+	// pre-routing handler has checked already.
+	if (BatchNeedsReadScope(ops)) {
+		RequireScope(TokenScope::Read);
+	}
+
 	BatchCommand cmd(std::move(ops), on_abort);
 	cmd.WaitForCompletion(BatchTimeoutMs(num_ops));
 
 	if (!cmd.error.empty()) {
+		// The caller only gets the generic 500: an exception from
+		// inside the emulator may name host paths. Without this line
+		// the cause is gone.
+		constexpr size_t MaxLoggedCauseLen = 200;
+		LOG_WARNING("WEBSERVER: batch of %zu ops failed on the emulation thread: %s",
+		            num_ops,
+		            SanitizeForLog(cmd.error, MaxLoggedCauseLen).c_str());
 		throw std::runtime_error(cmd.error);
 	}
 

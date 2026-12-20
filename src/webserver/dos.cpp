@@ -4,13 +4,17 @@
 
 #include "private/dos.h"
 #include "bridge.h"
+#include "guest_memory.h"
 #include "private/json_int.h"
+#include "private/memory.h"
 #include "webserver.h"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <limits>
 #include <mutex>
+#include <span>
 
 #include "http/http.h"
 #include "json/json.h"
@@ -100,19 +104,51 @@ bool McbMatchesAllocation(const McbBlock& mcb, const AllocationInfo& info)
 	       static_cast<uint32_t>(mcb.size_paras) * DosBlockSize == info.size;
 }
 
+// MS-DOS memory control block: type byte, owner PSP (word at 1), size in
+// paragraphs (word at 3), three unused bytes, eight bytes of program name.
+// The same layout as DOS_MCB's sMCB (dos/dos.h).
+constexpr size_t McbHeaderBytes   = 16;
+constexpr size_t McbOwnerOffset   = 1;
+constexpr size_t McbSizeOffset    = 3;
+constexpr size_t McbNameOffset    = 8;
+constexpr size_t McbNameMaxLength = 8;
+
+McbBlock DecodeMcbHeader(const uint16_t segment, const std::span<const uint8_t> raw)
+{
+	McbBlock block = {};
+	block.segment  = segment;
+	if (raw.size() < McbHeaderBytes) {
+		return block;
+	}
+	const auto word_at = [&](const size_t offset) {
+		return static_cast<uint16_t>(raw[offset] | (raw[offset + 1] << 8));
+	};
+	block.type        = raw[0];
+	block.psp_segment = word_at(McbOwnerOffset);
+	block.size_paras  = word_at(McbSizeOffset);
+
+	for (size_t i = 0; i < McbNameMaxLength; ++i) {
+		const auto c = static_cast<char>(raw[McbNameOffset + i]);
+		if (c == '\0') {
+			break;
+		}
+		block.filename += c;
+	}
+	return block;
+}
+
+// A header on a page that is not mapped reads as type 0, which no walk
+// takes for a block. Callers rule that case out up front with
+// GuestMemory::RealModeAreaMapped(), where it has its own answer.
 static McbBlock ReadMcbFromGuest(const uint16_t segment)
 {
-	DOS_MCB mcb(segment);
-	McbBlock block    = {};
-	block.segment     = segment;
-	block.type        = mcb.GetType();
-	block.psp_segment = mcb.GetPSPSeg();
-	block.size_paras  = mcb.GetSize();
-
-	char name[9] = {};
-	mcb.GetFileName(name);
-	block.filename = name;
-	return block;
+	std::array<uint8_t, McbHeaderBytes> raw = {};
+	if (!GuestMemory::Read(PhysicalMake(segment, 0), raw)) {
+		McbBlock unreadable = {};
+		unreadable.segment  = segment;
+		return unreadable;
+	}
+	return DecodeMcbHeader(segment, raw);
 }
 
 void DosInternalsCommand::Execute()
@@ -121,16 +157,35 @@ void DosInternalsCommand::Execute()
 	dos_swappable_area = PhysicalMake(DOS_SDA_SEG, DOS_SDA_OFS);
 	first_shell        = PhysicalMake(DOS_FIRST_SHELL, 0);
 
+	if (!GuestMemory::RealModeAreaMapped()) {
+		page_not_present = true;
+		return;
+	}
+
 	memory_map = WalkMcbChain(dos.firstMCB, ReadMcbFromGuest, MaxMcbWalkBlocks);
 	memory_map_truncated = McbChainTruncated(memory_map);
 
 	LOG_DEBUG("API: DosInternalsCommand()");
 }
 
+// Every route here that reads or changes DOS memory structures answers
+// the same way when the guest's first megabyte is not fully mapped.
+static void SendLowMemoryNotPresent(httplib::Response& res)
+{
+	SendPageNotPresent(res,
+	                   GuestMemory::PageNotPresentMessage(
+	                           0, GuestMemory::RealModeAreaBytes));
+}
+
 void DosInternalsCommand::Get(const httplib::Request&, httplib::Response& res)
 {
 	DosInternalsCommand cmd;
 	cmd.WaitForCompletion();
+
+	if (cmd.page_not_present) {
+		SendLowMemoryNotPresent(res);
+		return;
+	}
 
 	json j;
 	j["listOfLists"]      = cmd.list_of_lists;
@@ -304,6 +359,16 @@ std::optional<AllocationInfo> AllocationRegistry::Remove(const uint32_t addr)
 	return info;
 }
 
+std::optional<AllocationInfo> AllocationRegistry::Find(const uint32_t addr) const
+{
+	std::lock_guard<std::mutex> lock(mtx);
+	const auto it = live_addrs.find(addr);
+	if (it == live_addrs.end()) {
+		return std::nullopt;
+	}
+	return it->second;
+}
+
 std::vector<std::pair<uint32_t, AllocationInfo>> AllocationRegistry::List() const
 {
 	std::lock_guard<std::mutex> lock(mtx);
@@ -337,7 +402,8 @@ static McbBlock ReadMcbOfAllocation(const uint32_t addr)
 
 // Drops DOS-area entries whose block the guest has since freed, resized
 // or overwritten, so they are neither listed as live nor counted toward
-// MaxEntries.
+// MaxEntries. Only with the first megabyte mapped: a header that cannot
+// be read looks like one that was overwritten.
 static void PruneStaleAllocations()
 {
 	AllocationRegistry::Instance().RemoveIf([](const uint32_t addr,
@@ -450,7 +516,16 @@ void AllocMemoryCommand::AllocXms()
 
 void AllocMemoryCommand::Execute()
 {
-	PruneStaleAllocations();
+	const auto low_memory_mapped = GuestMemory::RealModeAreaMapped();
+	const auto is_dos_area       = area < MemoryArea::Xms;
+
+	if (is_dos_area && !low_memory_mapped) {
+		failure = AllocFailure::LowMemoryUnmapped;
+		return;
+	}
+	if (low_memory_mapped) {
+		PruneStaleAllocations();
+	}
 
 	if (AllocationRegistry::Instance().IsFull()) {
 		// Refuse rather than mint an address the registry cannot
@@ -459,7 +534,10 @@ void AllocMemoryCommand::Execute()
 		return;
 	}
 
-	if (area < MemoryArea::Xms) {
+	if (is_dos_area) {
+		// The DOS allocator uses the plain accessors, at whatever
+		// privilege the guest happens to run.
+		const GuestMemory::AccessScope low_memory(0, GuestMemory::RealModeAreaBytes);
 		AllocDos();
 	} else {
 		AllocXms();
@@ -537,6 +615,11 @@ void AllocMemoryCommand::Post(const httplib::Request& req, httplib::Response& re
 		return;
 	}
 
+	if (cmd.failure == AllocFailure::LowMemoryUnmapped) {
+		SendLowMemoryNotPresent(res);
+		return;
+	}
+
 	// error_code/retryable are added by hand to match the shape the
 	// central exception handler gives every other route (webserver.cpp's
 	// send_error is file-local). Clients tell the causes apart by
@@ -565,6 +648,7 @@ void AllocMemoryCommand::Post(const httplib::Request& req, httplib::Response& re
 		err["error_code"] = "umb_unavailable";
 		break;
 	case AllocFailure::InsufficientMemory:
+	case AllocFailure::LowMemoryUnmapped:
 	case AllocFailure::None:
 		res.status   = httplib::StatusCode::ServiceUnavailable_503;
 		err["error"] = "insufficient free memory for this allocation";
@@ -577,7 +661,19 @@ void AllocMemoryCommand::Post(const httplib::Request& req, httplib::Response& re
 
 void FreeMemoryCommand::Execute()
 {
-	const auto removed = AllocationRegistry::Instance().Remove(addr);
+	auto& registry = AllocationRegistry::Instance();
+
+	// Looked up before it is removed: a DOS block that cannot be freed
+	// right now has to stay registered, or it could never be freed.
+	const auto found = registry.Find(addr);
+	if (found && found->area != MemoryArea::Xms &&
+	    !GuestMemory::RealModeAreaMapped()) {
+		page_not_present = true;
+		success          = false;
+		return;
+	}
+
+	const auto removed = registry.Remove(addr);
 	if (!removed) {
 		// Never allocated through this API (or already freed): never
 		// reach DOS_FreeMemory/MEM_ReleasePages with an address the
@@ -599,7 +695,12 @@ void FreeMemoryCommand::Execute()
 		}
 
 		const auto saved_errorcode = dos.errorcode;
-		success = DOS_FreeMemory(static_cast<uint16_t>(addr / DosBlockSize));
+		{
+			const GuestMemory::AccessScope low_memory(
+			        0, GuestMemory::RealModeAreaBytes);
+			success = DOS_FreeMemory(
+			        static_cast<uint16_t>(addr / DosBlockSize));
+		}
 		dos.errorcode = saved_errorcode;
 
 		LOG_DEBUG("API: FreeMemoryCommand(%p): success=%d (DOS allocator)",
@@ -635,6 +736,11 @@ void FreeMemoryCommand::Post(const httplib::Request& req, httplib::Response& res
 		return;
 	}
 
+	if (cmd.page_not_present) {
+		SendLowMemoryNotPresent(res);
+		return;
+	}
+
 	res.status = httplib::StatusCode::BadRequest_400;
 	json err;
 	// See AllocMemoryCommand::Post's comment on why error_code/retryable
@@ -659,6 +765,13 @@ void FreeMemoryCommand::Post(const httplib::Request& req, httplib::Response& res
 
 void MemoryAllocationsCommand::Execute()
 {
+	if (!GuestMemory::RealModeAreaMapped()) {
+		page_not_present = true;
+		return;
+	}
+	// dos_infoblock reads the UMB chain start with the plain accessors.
+	const GuestMemory::AccessScope low_memory(0, GuestMemory::RealModeAreaBytes);
+
 	PruneStaleAllocations();
 	allocations = AllocationRegistry::Instance().List();
 
@@ -704,6 +817,11 @@ void MemoryAllocationsCommand::Get(const httplib::Request&, httplib::Response& r
 {
 	MemoryAllocationsCommand cmd;
 	cmd.WaitForCompletion();
+
+	if (cmd.page_not_present) {
+		SendLowMemoryNotPresent(res);
+		return;
+	}
 
 	json list = json::array();
 	for (const auto& [addr, info] : cmd.allocations) {

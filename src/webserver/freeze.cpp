@@ -119,6 +119,8 @@ void FreezeHandlers::Post(const Request& req, Response& res)
 
 	const auto value = RequireJsonValueOfWidth(j, "value", width);
 
+	// Read on the HTTP thread: memory is sized once in MEM_Init(), before
+	// the webserver starts, and never resized.
 	const uint64_t mem_total = static_cast<uint64_t>(MEM_TotalPages()) *
 	                           MemPageSize;
 	if (!ValidateFreezeRange(address, width, mem_total)) {

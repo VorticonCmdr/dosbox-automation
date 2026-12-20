@@ -8,9 +8,12 @@
 
 #include <gtest/gtest.h>
 
+#include "cpu/cpu.h"
+#include "cpu/paging.h"
 #include "dos/dos.h"
 #include "dos/dos_memory.h"
 #include "dosbox_test_fixture.h"
+#include "hardware/memory.h"
 
 using Webserver::AllocationInfo;
 using Webserver::AllocationRegistry;
@@ -151,6 +154,23 @@ TEST_F(AllocRegistryTest, ReAddingAnAddressReplacesItsSizeAndArea)
 	ASSERT_EQ(list.size(), 1u);
 	EXPECT_EQ(list[0].second.size, 32u);
 	EXPECT_EQ(list[0].second.area, MemoryArea::Uma);
+}
+
+TEST_F(AllocRegistryTest, FindLeavesTheEntryInPlace)
+{
+	EXPECT_FALSE(reg.Find(0x1000).has_value());
+
+	reg.Add(0x1000, 256, MemoryArea::Uma);
+
+	const auto found = reg.Find(0x1000);
+	ASSERT_TRUE(found.has_value());
+	EXPECT_EQ(found->size, 256u);
+	EXPECT_EQ(found->area, MemoryArea::Uma);
+	EXPECT_FALSE(reg.Find(0x1001).has_value());
+
+	EXPECT_TRUE(reg.Find(0x1000).has_value());
+	EXPECT_TRUE(reg.Remove(0x1000).has_value());
+	EXPECT_FALSE(reg.Find(0x1000).has_value());
 }
 
 TEST_F(AllocRegistryTest, RemoveReturnsTheRemovedEntry)
@@ -617,6 +637,190 @@ TEST_F(AllocCommandTest, ConventionalFreeBytesDoNotIncludeLinkedUmbs)
 	EXPECT_EQ(linked.conventional_largest_block_bytes,
 	          unlinked.conventional_largest_block_bytes);
 	EXPECT_EQ(linked.umb_free_bytes, unlinked.umb_free_bytes);
+}
+
+// -- With guest paging on --
+//
+// The DOS allocator and the MCB helpers use the plain accessors. Run from
+// a Bridge command over a page that is not present, or not accessible at
+// the guest's current privilege, they would raise a page fault in a guest
+// that made no such access. No guest code runs here, so a fault shows up
+// as a crash or a hang rather than a failed expectation.
+
+class AllocPagingTest : public AllocCommandTest {
+protected:
+	static constexpr uint32_t DirectoryPhys = 0x200000;
+	static constexpr uint32_t TablePhys     = 0x201000;
+	static constexpr uint32_t Present       = 0x1;
+	static constexpr uint32_t Writable      = 0x2;
+	static constexpr uint32_t UserAccess    = 0x4;
+	static constexpr uint32_t LowPages      = 0x100;
+
+	void SetUp() override
+	{
+		AllocCommandTest::SetUp();
+		ASSERT_GE(MEM_TotalPages(), 0x400u)
+		        << "test needs at least 4 MiB of emulated memory";
+		saved_cpl = cpu.cpl;
+		saved_mpl = cpu.mpl;
+	}
+
+	void TearDown() override
+	{
+		PAGING_Enable(false);
+		cpu.cpl = saved_cpl;
+		cpu.mpl = saved_mpl;
+		AllocCommandTest::TearDown();
+	}
+
+	// Identity map of the first 4 MiB, the first megabyte with
+	// `low_flags`.
+	static void EnablePaging(const uint32_t low_flags)
+	{
+		for (uint32_t i = 0; i < 1024; ++i) {
+			const auto flags = (i < LowPages)
+			                         ? low_flags
+			                         : (Present | Writable | UserAccess);
+			phys_writed(DirectoryPhys + i * 4, 0);
+			phys_writed(TablePhys + i * 4, (i << 12) | flags);
+		}
+		phys_writed(DirectoryPhys,
+		            TablePhys | Present | Writable | UserAccess);
+		PAGING_SetDirBase(DirectoryPhys);
+		PAGING_Enable(true);
+	}
+
+	static void SetLowPage(const uint32_t page, const uint32_t flags)
+	{
+		phys_writed(TablePhys + page * 4, (page << 12) | flags);
+		PAGING_ClearTLB();
+	}
+
+	Bitu saved_cpl = 0;
+	Bitu saved_mpl = 0;
+};
+
+TEST_F(AllocPagingTest, WorksWithLowMemoryMapped)
+{
+	EnablePaging(Present | Writable | UserAccess);
+
+	const auto addr = Allocate(256);
+
+	MemoryAllocationsCommand list;
+	list.Execute();
+	EXPECT_FALSE(list.page_not_present);
+	ASSERT_EQ(list.allocations.size(), 1u);
+	EXPECT_GT(list.conventional_free_bytes, 0u);
+
+	FreeMemoryCommand free_cmd(addr);
+	free_cmd.Execute();
+	EXPECT_TRUE(free_cmd.Succeeded());
+}
+
+TEST_F(AllocPagingTest, WorksFromRing3OverSupervisorOnlyLowMemory)
+{
+	// Present, but a ring 3 access to it faults.
+	EnablePaging(Present | Writable);
+	cpu.cpl = 3;
+	cpu.mpl = 3;
+
+	const auto addr = Allocate(256);
+	Allocate(64, MemoryArea::Xms);
+
+	MemoryAllocationsCommand list;
+	list.Execute();
+	EXPECT_FALSE(list.page_not_present);
+	EXPECT_EQ(list.allocations.size(), 2u);
+
+	FreeMemoryCommand free_cmd(addr);
+	free_cmd.Execute();
+	EXPECT_TRUE(free_cmd.Succeeded());
+
+	EXPECT_EQ(cpu.cpl, Bitu{3});
+	EXPECT_EQ(cpu.mpl, Bitu{3});
+}
+
+TEST_F(AllocPagingTest, DosAreasAreRefusedWhileLowMemoryIsNotMapped)
+{
+	EnablePaging(Present | Writable | UserAccess);
+	// Any one page is enough, here the one with the first MCB.
+	SetLowPage(dos.firstMCB >> 8, 0);
+
+	constexpr uint32_t Cr2Sentinel = 0xcafe0000;
+	paging.cr2                     = Cr2Sentinel;
+
+	for (const auto area : {MemoryArea::Conv, MemoryArea::Uma}) {
+		AllocMemoryCommand cmd(256, area, AllocStrategy::BestFit);
+		cmd.Execute();
+		EXPECT_EQ(cmd.Failure(), AllocFailure::LowMemoryUnmapped);
+		EXPECT_EQ(cmd.Addr(), 0u);
+	}
+	EXPECT_TRUE(AllocationRegistry::Instance().List().empty());
+
+	MemoryAllocationsCommand list;
+	list.Execute();
+	EXPECT_TRUE(list.page_not_present);
+
+	EXPECT_EQ(paging.cr2, Cr2Sentinel);
+}
+
+TEST_F(AllocPagingTest, XmsStillAllocatesWhileLowMemoryIsNotMapped)
+{
+	EnablePaging(Present | Writable | UserAccess);
+	SetLowPage(0, 0);
+
+	const auto addr = Allocate(4096, MemoryArea::Xms);
+
+	FreeMemoryCommand free_cmd(addr);
+	free_cmd.Execute();
+	EXPECT_TRUE(free_cmd.Succeeded());
+	EXPECT_FALSE(free_cmd.PageNotPresent());
+}
+
+TEST_F(AllocPagingTest, UnmappedLowMemoryDoesNotCostALiveAllocation)
+{
+	EnablePaging(Present | Writable | UserAccess);
+	const auto addr      = Allocate(256);
+	const auto mcb_page  = (addr - 16) >> 12;
+	const auto all_flags = Present | Writable | UserAccess;
+
+	SetLowPage(mcb_page, 0);
+
+	// Its header cannot be read right now. Taken for overwritten, the
+	// entry would be dropped here and the block could never be freed.
+	MemoryAllocationsCommand list;
+	list.Execute();
+	EXPECT_TRUE(list.page_not_present);
+
+	AllocMemoryCommand xms(4096, MemoryArea::Xms, AllocStrategy::BestFit);
+	xms.Execute();
+	EXPECT_EQ(xms.Failure(), AllocFailure::None);
+
+	FreeMemoryCommand refused(addr);
+	refused.Execute();
+	EXPECT_FALSE(refused.Succeeded());
+	EXPECT_TRUE(refused.PageNotPresent());
+	EXPECT_FALSE(refused.OwnerChanged());
+	EXPECT_TRUE(AllocationRegistry::Instance().Find(addr).has_value());
+
+	SetLowPage(mcb_page, all_flags);
+
+	FreeMemoryCommand freed(addr);
+	freed.Execute();
+	EXPECT_TRUE(freed.Succeeded());
+	EXPECT_FALSE(freed.PageNotPresent());
+}
+
+TEST_F(AllocPagingTest, FreeOfAnUnknownAddressIsNotAPagingMatter)
+{
+	EnablePaging(Present | Writable | UserAccess);
+	SetLowPage(0, 0);
+
+	// Not allocated through the API: says so, whatever the mapping.
+	FreeMemoryCommand cmd(0x1000);
+	cmd.Execute();
+	EXPECT_FALSE(cmd.Succeeded());
+	EXPECT_FALSE(cmd.PageNotPresent());
 }
 
 } // namespace

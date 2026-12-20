@@ -4,10 +4,13 @@
 
 #include "guest_memory.h"
 
+#include <algorithm>
 #include <array>
+#include <limits>
 
 #include "cpu/cpu.h"
 #include "cpu/paging.h"
+#include "debugger/debugger.h"
 #include "hardware/memory.h"
 #include "utils/checks.h"
 #include "utils/string_utils.h"
@@ -35,6 +38,9 @@ std::span<const uint8_t> AsBytes(const std::string_view text)
 {
 	return {reinterpret_cast<const uint8_t*>(text.data()), text.size()};
 }
+
+// The trap opcode (INT3) an armed execute breakpoint patches in.
+constexpr uint8_t BreakpointTrapByte = 0xCC;
 
 } // namespace
 
@@ -64,6 +70,11 @@ bool IsMapped(const uint32_t addr, const uint64_t len)
 		}
 	}
 	return true;
+}
+
+bool RealModeAreaMapped()
+{
+	return IsMapped(0, RealModeAreaBytes);
 }
 
 std::string PageNotPresentMessage(const uint32_t addr, const uint64_t len)
@@ -120,7 +131,38 @@ bool Read(const uint32_t addr, const std::span<uint8_t> out)
 		byte = mem_readb_inline<MemOpMode::SkipBreakpoints>(pt);
 		++pt;
 	}
+
+	// Asking the debugger costs a pass over its breakpoint list, and
+	// callers like freezes and sparse snapshot reads come here once per
+	// cell. Without a trap byte in what was read there is nothing to put
+	// back.
+	if (std::ranges::find(out, BreakpointTrapByte) != out.end()) {
+		// The debugger takes a half-open range of 32-bit addresses,
+		// which cannot name one ending exactly at 4 GiB. Clamping
+		// leaves the very last byte of the linear space unchecked.
+		const auto end = std::min(uint64_t{addr} + out.size(),
+		                          uint64_t{std::numeric_limits<PhysPt>::max()});
+		HideBreakpointPatches(
+		        addr,
+		        out,
+		        DEBUG_GetOriginalBytesInRange(static_cast<PhysPt>(addr),
+			                              static_cast<PhysPt>(end)));
+	}
 	return true;
+}
+
+void HideBreakpointPatches(const uint32_t addr, const std::span<uint8_t> bytes,
+                           const std::unordered_map<uint32_t, uint8_t>& originals)
+{
+	for (const auto& [patched, original] : originals) {
+		if (patched < addr || patched - addr >= bytes.size()) {
+			continue;
+		}
+		auto& byte = bytes[patched - addr];
+		if (byte == BreakpointTrapByte) {
+			byte = original;
+		}
+	}
 }
 
 bool Read(const uint32_t addr, std::string& out)

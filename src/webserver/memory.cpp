@@ -14,7 +14,6 @@
 #include "json/json.h"
 
 #include "cpu/registers.h"
-#include "debugger/debugger.h"
 #include "dos/dos_memory.h"
 #include "hardware/memory.h"
 
@@ -185,7 +184,7 @@ void ReadMemoryCommand::Get(const Request& req, Response& res)
 	}
 
 	if (!cmd.error.empty()) {
-		throw std::out_of_range(cmd.error);
+		throw RequestOutOfRange(cmd.error);
 	}
 
 	if (req.get_header_value("accept").starts_with(TypeJson)) {
@@ -336,7 +335,7 @@ void WriteMemoryCommand::Put(const httplib::Request& req, httplib::Response& res
 	}
 
 	if (!cmd.error.empty()) {
-		throw std::out_of_range(cmd.error);
+		throw RequestOutOfRange(cmd.error);
 	}
 
 	json j;
@@ -440,7 +439,7 @@ void SearchMemoryCommand::Post(const Request& req, Response& res)
 		return;
 	}
 	if (!cmd.error.empty()) {
-		throw std::out_of_range(cmd.error);
+		throw RequestOutOfRange(cmd.error);
 	}
 
 	json result;
@@ -583,24 +582,6 @@ void ScanMemoryCommand::Execute()
 		return;
 	}
 
-	// Active execute breakpoints on a non-heavy-debugger build patch a
-	// 0xCC trap byte into guest memory (CBreakpoint::Activate); read
-	// through them so a scan matches the real instruction underneath,
-	// not the trap. SkipBreakpoints only suppresses this read's own
-	// memory-read-watchpoint side effect (a heavy-debugger-only
-	// concept) - it does not see through the 0xCC patch, hence the
-	// separate substitution below. One range lookup up front, bounded
-	// by the number of registered breakpoints rather than the span -
-	// querying per byte would cost span_len * breakpoint_count and
-	// blow straight past the CPU budget below regardless of the
-	// pattern.
-	const auto breakpoint_bytes = DEBUG_GetOriginalBytesInRange(
-	        static_cast<PhysPt>(start), static_cast<PhysPt>(end));
-
-	for (const auto& [addr, original] : breakpoint_bytes) {
-		buf[addr - start] = original;
-	}
-
 	size_t total_count = 0;
 	matches = ScanBufferForPattern(buf, pattern, limit, &total_count);
 	total   = total_count;
@@ -678,7 +659,7 @@ void ScanMemoryCommand::Post(const Request& req, Response& res)
 		return;
 	}
 	if (!cmd.error.empty()) {
-		throw std::out_of_range(cmd.error);
+		throw RequestOutOfRange(cmd.error);
 	}
 
 	json result;

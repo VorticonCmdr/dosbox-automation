@@ -12,6 +12,7 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -35,6 +36,13 @@ struct McbBlock {
 };
 
 using McbReader = std::function<McbBlock(uint16_t segment)>;
+
+// The block described by the 16 header bytes found at `segment`. Fewer
+// bytes give a block of type 0, which no chain walk accepts. The name
+// stops at its first NUL or after eight characters.
+//
+// Exposed for testing.
+McbBlock DecodeMcbHeader(uint16_t segment, std::span<const uint8_t> raw);
 
 // Upper bound on blocks followed in one walk of a guest MCB chain. Real
 // chains hold a few dozen blocks.
@@ -79,6 +87,9 @@ class DosInternalsCommand : public Command {
 	PhysPt first_shell               = {};
 	std::vector<McbBlock> memory_map = {};
 	bool memory_map_truncated        = false;
+	// The guest has paging on and part of its first megabyte, where the
+	// MCB chain lives, is not mapped. Nothing was read.
+	bool page_not_present = false;
 
 public:
 	void Execute() override;
@@ -172,6 +183,9 @@ public:
 	// entry this call has already erased.
 	std::optional<AllocationInfo> Remove(uint32_t addr);
 
+	// The entry for addr, left in place. nullopt as for Remove().
+	std::optional<AllocationInfo> Find(uint32_t addr) const;
+
 	// Every currently-live allocation, address ascending - the order is
 	// otherwise unspecified (unordered_map iteration), and a stable
 	// order matters for a route a caller might poll repeatedly.
@@ -199,6 +213,10 @@ enum class AllocFailure {
 	McbChainCorrupt,
 	// Area Uma on a machine without an upper memory chain.
 	UmbUnavailable,
+	// Area Conv or Uma while the guest has paging on and part of its
+	// first megabyte is not mapped: the DOS allocator would raise a page
+	// fault in the guest.
+	LowMemoryUnmapped,
 };
 
 class AllocMemoryCommand : public Command {
@@ -251,6 +269,10 @@ public:
 	{
 		return owner_changed;
 	}
+	bool PageNotPresent() const
+	{
+		return page_not_present;
+	}
 
 private:
 	uint32_t addr = 0;
@@ -260,6 +282,9 @@ private:
 	// specific reason: the block's MCB no longer matches the allocation
 	// (McbMatchesAllocation). The name is the error_code clients know.
 	bool owner_changed = false;
+	// A Conv/Uma block while part of the guest's first megabyte is not
+	// mapped. The block is still allocated and still in the registry.
+	bool page_not_present = false;
 };
 
 // Free-memory totals plus a snapshot of what this API has allocated -
@@ -281,6 +306,10 @@ public:
 	bool umb_truncated      = false;
 
 	uint32_t xms_free_bytes = 0;
+
+	// Part of the guest's first megabyte is not mapped, so the MCB
+	// chains could not be read. Nothing above is filled in.
+	bool page_not_present = false;
 };
 
 } // namespace Webserver

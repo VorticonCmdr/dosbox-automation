@@ -119,15 +119,20 @@ enum class BatchOpStatus {
 	// but the guest has paging on and part of it is not mapped. Nothing
 	// was read or written.
 	PageNotPresent,
+	// cpu_write only: the guest is in protected mode and the segment
+	// register did not take the selector (see RegisterWriteResult). The
+	// register is unchanged.
+	RegisterRejected,
 	Skipped, // never attempted - an earlier op aborted the batch
 };
 
 struct BatchOpResult {
 	BatchOpType type     = BatchOpType::MemRead;
 	BatchOpStatus status = BatchOpStatus::Skipped;
-	// Populated only for OutOfRange and PageNotPresent - every other
-	// non-Ok status is already fully described by its own fields
-	// (conflict_data, freeze_address, ...) with no free-text needed.
+	// Populated only for OutOfRange, PageNotPresent and RegisterRejected
+	// - every other non-Ok status is already fully described by its own
+	// fields (conflict_data, freeze_address, ...) with no free-text
+	// needed.
 	std::string message = {};
 
 	// mem_read: the bytes read. mem_write/mem_cas (Ok only): the
@@ -159,6 +164,12 @@ struct BatchOpResult {
 // recognised op type, so nesting is structurally impossible rather
 // than separately checked for. Exposed for testing.
 std::vector<BatchOp> ParseBatchOps(const nlohmann::json& body);
+
+// True when the batch hands guest state back to the caller: it has a
+// mem_read, cpu_read or port_read, or a mem_cas, whose conflict answer
+// carries the bytes found. Such a batch needs the read scope on top of
+// the write scope the route itself asks for.
+bool BatchNeedsReadScope(const std::vector<BatchOp>& ops);
 
 // true = stop applying further ops once one fails (Conflict/NotFound/
 // RegistryFull); false = apply every op regardless of earlier outcomes.

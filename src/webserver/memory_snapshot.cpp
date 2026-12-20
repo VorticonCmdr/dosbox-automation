@@ -9,7 +9,6 @@
 
 #include "private/memory.h"
 
-#include "debugger/debugger.h"
 #include "hardware/memory.h"
 
 #include "json/json.h"
@@ -334,21 +333,6 @@ void SnapshotRangeReadCommand::Execute()
 		bytes.clear();
 		page_not_present = true;
 		error = GuestMemory::PageNotPresentMessage(start, end - start);
-		return;
-	}
-
-	// Active execute breakpoints on a non-heavy-debugger build patch a
-	// 0xCC trap byte into guest memory (CBreakpoint::Activate); read
-	// through them so a snapshot/diff sees the real instruction
-	// underneath, not the trap - same mechanism ScanMemoryCommand::Execute
-	// uses (memory.cpp). One range query up front, bounded by the
-	// number of registered breakpoints rather than the span, instead
-	// of a per-byte lookup.
-	const auto breakpoint_bytes = DEBUG_GetOriginalBytesInRange(
-	        static_cast<PhysPt>(start), static_cast<PhysPt>(end));
-
-	for (const auto& [addr, original] : breakpoint_bytes) {
-		bytes[addr - start] = original;
 	}
 }
 
@@ -356,15 +340,6 @@ void SnapshotSparseReadCommand::Execute()
 {
 	const uint64_t mem_total = static_cast<uint64_t>(MEM_TotalPages()) *
 	                           MemPageSize;
-
-	// Candidate addresses are not contiguous, so there is no single
-	// tight [start, end) to query - but DEBUG_GetOriginalBytesInRange's
-	// cost is one pass over the breakpoint list regardless of how wide
-	// a range it's asked about, so querying the whole address space
-	// once costs the same as a tight range would and avoids computing
-	// address bounds here.
-	const auto breakpoint_bytes =
-	        DEBUG_GetOriginalBytesInRange(0, static_cast<PhysPt>(mem_total));
 
 	values.resize(addresses.size());
 	for (size_t i = 0; i < addresses.size(); ++i) {
@@ -384,13 +359,8 @@ void SnapshotSparseReadCommand::Execute()
 		}
 		uint32_t v = 0;
 		for (int b = 0; b < width; ++b) {
-			const auto byte_addr = static_cast<PhysPt>(addr64 + b);
-			uint8_t byte_val     = raw[static_cast<size_t>(b)];
-			if (auto it = breakpoint_bytes.find(byte_addr);
-			    it != breakpoint_bytes.end()) {
-				byte_val = it->second;
-			}
-			v |= static_cast<uint32_t>(byte_val) << (8 * b);
+			v |= static_cast<uint32_t>(raw[static_cast<size_t>(b)])
+			  << (8 * b);
 		}
 		values[i] = v;
 	}
@@ -465,7 +435,7 @@ void MemorySnapshotHandlers::Post(const Request& req, Response& res)
 		return;
 	}
 	if (!cmd.error.empty()) {
-		throw std::out_of_range(cmd.error);
+		throw RequestOutOfRange(cmd.error);
 	}
 
 	const uint64_t handle = SnapshotRegistry::Instance().Create(start,
@@ -517,7 +487,7 @@ void MemoryDiffHandlers::Post(const Request& req, Response& res)
 			return;
 		}
 		if (!cmd.error.empty()) {
-			throw std::out_of_range(cmd.error);
+			throw RequestOutOfRange(cmd.error);
 		}
 
 		const auto result = SnapshotRegistry::Instance().DiffDense(
@@ -539,7 +509,7 @@ void MemoryDiffHandlers::Post(const Request& req, Response& res)
 	SnapshotSparseReadCommand cmd(plan->addresses, plan->width);
 	cmd.WaitForCompletion(2000);
 	if (!cmd.error.empty()) {
-		throw std::out_of_range(cmd.error);
+		throw RequestOutOfRange(cmd.error);
 	}
 
 	const auto result = SnapshotRegistry::Instance().DiffSparse(

@@ -6,9 +6,22 @@
 
 #include "base64/base64.h"
 
+#include <optional>
+#include <set>
+
 #include <gtest/gtest.h>
 
+#include "cpu/cpu.h"
+#include "cpu/registers.h"
+#include "dosbox_test_fixture.h"
+#include "webserver/webserver.h"
+
 using json = nlohmann::json;
+using Webserver::BatchCommand;
+using Webserver::BatchNeedsReadScope;
+using Webserver::BatchOp;
+using Webserver::BatchOpStatus;
+using Webserver::BatchOpType;
 using Webserver::BatchTimeoutMs;
 using Webserver::MaxBatchOps;
 using Webserver::MaxBatchReadBytes;
@@ -574,6 +587,203 @@ TEST(ParseBatchOpsStrictNumbers, ErrorNamesTheOpAndTheField)
 		EXPECT_NE(what.find("offset must be 0..4294967295"), std::string::npos)
 		        << what;
 	}
+}
+
+// ---------------------------------------------------------------------
+// BatchNeedsReadScope - which batches hand guest state back
+// ---------------------------------------------------------------------
+
+std::vector<BatchOp> OpsOfTypes(const std::vector<BatchOpType>& types)
+{
+	std::vector<BatchOp> ops;
+	for (const auto type : types) {
+		BatchOp op;
+		op.type = type;
+		ops.push_back(op);
+	}
+	return ops;
+}
+
+TEST(BatchNeedsReadScope, EveryOpThatReturnsGuestStateNeedsIt)
+{
+	using enum BatchOpType;
+	EXPECT_TRUE(BatchNeedsReadScope(OpsOfTypes({MemRead})));
+	EXPECT_TRUE(BatchNeedsReadScope(OpsOfTypes({CpuRead})));
+	EXPECT_TRUE(BatchNeedsReadScope(OpsOfTypes({PortRead})));
+}
+
+TEST(BatchNeedsReadScope, MemCasCountsAsARead)
+{
+	// A failed compare answers with the bytes it found, and a
+	// succeeding one confirms a guess: either way memory is disclosed
+	// to a caller that may only write.
+	EXPECT_TRUE(BatchNeedsReadScope(OpsOfTypes({BatchOpType::MemCas})));
+}
+
+TEST(BatchNeedsReadScope, PureWritesDoNot)
+{
+	using enum BatchOpType;
+	EXPECT_FALSE(BatchNeedsReadScope({}));
+	EXPECT_FALSE(BatchNeedsReadScope(OpsOfTypes({MemWrite})));
+	EXPECT_FALSE(BatchNeedsReadScope(OpsOfTypes(
+	        {MemWrite, CpuWrite, PortWrite, FreezeSet, FreezeClear})));
+}
+
+TEST(BatchNeedsReadScope, OneReadAnywhereInTheBatchIsEnough)
+{
+	using enum BatchOpType;
+	EXPECT_TRUE(BatchNeedsReadScope(OpsOfTypes({MemWrite, MemWrite, PortRead})));
+	EXPECT_TRUE(BatchNeedsReadScope(OpsOfTypes({MemCas, MemWrite})));
+	EXPECT_TRUE(BatchNeedsReadScope(
+	        OpsOfTypes({CpuWrite, FreezeSet, CpuRead, FreezeClear})));
+}
+
+TEST(BatchNeedsReadScope, FollowsWhatTheParserProduces)
+{
+	const auto reads = ParseBatchOps(json{
+	        {"ops",
+		 json::array({json{{"op", "port_write"}, {"port", 0x80}, {"value", 1}},
+		              json{{"op", "cpu_read"}}})}
+        });
+	EXPECT_TRUE(BatchNeedsReadScope(reads));
+
+	const auto writes = ParseBatchOps(json{
+	        {"ops",
+		 json::array({json{{"op", "port_write"}, {"port", 0x80}, {"value", 1}},
+		              json{{"op", "cpu_write"},
+		                   {"register", "eax"},
+		                   {"value", 1}}})}
+        });
+	EXPECT_FALSE(BatchNeedsReadScope(writes));
+}
+
+// Post() checks the scope after parsing and before the Bridge, so the
+// refusals can be seen without an emulator behind them.
+class BatchScopeTest : public ::testing::Test {
+protected:
+	void SetUp() override
+	{
+		Webserver::SetGrantedTokenScopes(std::set<Webserver::TokenScope>{
+		        Webserver::TokenScope::Write});
+	}
+	void TearDown() override
+	{
+		Webserver::SetGrantedTokenScopes(std::nullopt);
+	}
+
+	static void ExpectRefused(const char* body)
+	{
+		httplib::Request req;
+		req.body = body;
+		httplib::Response res;
+		EXPECT_THROW(BatchCommand::Post(req, res), Webserver::InsufficientScope)
+		        << body;
+	}
+};
+
+TEST_F(BatchScopeTest, AWriteOnlyTokenCannotReadThroughABatch)
+{
+	ExpectRefused(R"({"ops": [{"op": "mem_read", "offset": 0, "len": 16}]})");
+	ExpectRefused(R"({"ops": [{"op": "cpu_read"}]})");
+	ExpectRefused(R"({"ops": [{"op": "port_read", "port": 96}]})");
+	ExpectRefused(R"({"ops": [{"op": "mem_cas", "offset": 0, "data": "AA==", "expected": "AA=="}]})");
+}
+
+TEST_F(BatchScopeTest, AReadHiddenBehindWritesIsStillRefused)
+{
+	ExpectRefused(R"({"on_error": "continue", "ops": [
+	        {"op": "port_write", "port": 128, "value": 1},
+	        {"op": "cpu_write", "register": "eax", "value": 1},
+	        {"op": "mem_read", "offset": 1024, "len": 1}]})");
+}
+
+TEST_F(BatchScopeTest, AMalformedBatchIsABadRequestNotAScopeAnswer)
+{
+	httplib::Request req;
+	req.body = R"({"ops": [{"op": "mem_read", "offset": 0, "len": 0}]})";
+	httplib::Response res;
+	EXPECT_THROW(BatchCommand::Post(req, res), std::invalid_argument);
+}
+
+// ---------------------------------------------------------------------
+// cpu_write of a segment register the CPU refuses
+// ---------------------------------------------------------------------
+
+class BatchCpuWriteTest : public DOSBoxTestFixture {
+protected:
+	void SetUp() override
+	{
+		DOSBoxTestFixture::SetUp();
+		saved_cpu   = cpu;
+		saved_segs  = Segs;
+		saved_flags = reg_flags;
+
+		// Protected mode with an empty GDT: no selector resolves.
+		cpu.pmode = true;
+		cpu.cpl   = 0;
+		reg_flags &= ~FLAG_VM;
+		cpu.gdt.SetBase(0);
+		cpu.gdt.SetLimit(0);
+		cpu.gdt.LLDT(0);
+	}
+	void TearDown() override
+	{
+		cpu       = saved_cpu;
+		Segs      = saved_segs;
+		reg_flags = saved_flags;
+		DOSBoxTestFixture::TearDown();
+	}
+
+	static std::vector<BatchOp> Parse(const char* ops_json)
+	{
+		return ParseBatchOps(json{
+		        {"ops", json::parse(ops_json)}
+                });
+	}
+
+	CPUBlock saved_cpu   = {};
+	Segments saved_segs  = {};
+	uint32_t saved_flags = 0;
+};
+
+TEST_F(BatchCpuWriteTest, RejectedSelectorIsReportedAndAbortsTheBatch)
+{
+	const auto ds_before  = SegValue(ds);
+	const auto eax_before = reg_eax;
+
+	BatchCommand cmd(Parse(R"([
+	        {"op": "cpu_write", "register": "ds", "value": 8},
+	        {"op": "cpu_write", "register": "eax", "value": 4660}])"),
+	                 true);
+	cmd.Execute();
+
+	ASSERT_EQ(cmd.Results().size(), 2u);
+	EXPECT_EQ(cmd.Results()[0].status, BatchOpStatus::RegisterRejected);
+	EXPECT_FALSE(cmd.Results()[0].message.empty());
+	EXPECT_EQ(cmd.Results()[1].status, BatchOpStatus::Skipped);
+	EXPECT_TRUE(cmd.Aborted());
+
+	EXPECT_EQ(SegValue(ds), ds_before);
+	EXPECT_EQ(reg_eax, eax_before);
+}
+
+TEST_F(BatchCpuWriteTest, CsInProtectedModeIsRejectedAndTheRestGoesOnWhenAsked)
+{
+	const auto cs_before = SegValue(cs);
+
+	BatchCommand cmd(Parse(R"([
+	        {"op": "cpu_write", "register": "cs", "value": 8},
+	        {"op": "cpu_write", "register": "eax", "value": 4660}])"),
+	                 false);
+	cmd.Execute();
+
+	ASSERT_EQ(cmd.Results().size(), 2u);
+	EXPECT_EQ(cmd.Results()[0].status, BatchOpStatus::RegisterRejected);
+	EXPECT_EQ(cmd.Results()[1].status, BatchOpStatus::Ok);
+	EXPECT_FALSE(cmd.Aborted());
+
+	EXPECT_EQ(SegValue(cs), cs_before);
+	EXPECT_EQ(reg_eax, 4660u);
 }
 
 } // namespace

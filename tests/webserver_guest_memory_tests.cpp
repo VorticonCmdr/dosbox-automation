@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -16,9 +17,13 @@
 #include "cpu/cpu.h"
 #include "cpu/paging.h"
 #include "cpu/registers.h"
+#include "debugger/debugger.h"
 #include "dosbox_test_fixture.h"
 #include "hardware/memory.h"
 #include "hardware/port.h"
+#include "webserver/private/batch.h"
+#include "webserver/private/memory.h"
+#include "webserver/private/memory_snapshot.h"
 
 namespace GuestMemory = Webserver::GuestMemory;
 
@@ -301,6 +306,279 @@ TEST_F(GuestMemoryTest, PageNotPresentMessageNamesTheRange)
 	EXPECT_NE(message.find("0x1234"), std::string::npos);
 	EXPECT_NE(message.find("16"), std::string::npos);
 	EXPECT_NE(message.find("not present"), std::string::npos);
+}
+
+// -- Bytes under armed breakpoints --
+
+using PatchedBytes = std::unordered_map<uint32_t, uint8_t>;
+
+TEST(HideBreakpointPatches, PutsBackTheByteUnderATrap)
+{
+	std::array<uint8_t, 4> bytes = {0x90, 0xcc, 0x90, 0xcc};
+	GuestMemory::HideBreakpointPatches(0x1000,
+	                                   bytes,
+	                                   PatchedBytes{
+	                                           {0x1001, 0x55}
+        });
+
+	// The 0xCC at 0x1003 has no breakpoint behind it: a real INT3.
+	EXPECT_EQ(bytes, (std::array<uint8_t, 4>{0x90, 0x55, 0x90, 0xcc}));
+}
+
+TEST(HideBreakpointPatches, KeepsAByteWrittenOverTheTrap)
+{
+	// A write through the API replaced the trap after the breakpoint was
+	// armed. Handing back the saved byte would undo that write for
+	// every reader.
+	std::array<uint8_t, 2> bytes = {0x42, 0x90};
+	GuestMemory::HideBreakpointPatches(0x1000,
+	                                   bytes,
+	                                   PatchedBytes{
+	                                           {0x1000, 0x55}
+        });
+
+	EXPECT_EQ(bytes, (std::array<uint8_t, 2>{0x42, 0x90}));
+}
+
+TEST(HideBreakpointPatches, IgnoresAddressesOutsideTheRange)
+{
+	std::array<uint8_t, 2> bytes = {0xcc, 0xcc};
+	const PatchedBytes originals = {
+	        {    0x0fff, 0x11},
+	        {    0x1002, 0x22},
+	        {         0, 0x33},
+	        {0xffffffff, 0x44},
+	};
+	GuestMemory::HideBreakpointPatches(0x1000, bytes, originals);
+
+	EXPECT_EQ(bytes, (std::array<uint8_t, 2>{0xcc, 0xcc}));
+}
+
+TEST(HideBreakpointPatches, HandlesARangeAtTheTopOfTheAddressSpace)
+{
+	// addr + size is 2^32 here. An end computed in 32 bits would be 0
+	// and put every address out of range, or none.
+	std::array<uint8_t, 2> bytes = {0xcc, 0xcc};
+	GuestMemory::HideBreakpointPatches(0xfffffffe,
+	                                   bytes,
+	                                   PatchedBytes{
+	                                           {0xffffffff, 0x77},
+                                                   {         1, 0x66}
+        });
+
+	EXPECT_EQ(bytes, (std::array<uint8_t, 2>{0xcc, 0x77}));
+}
+
+TEST(HideBreakpointPatches, EmptyInputsAreANoOp)
+{
+	std::array<uint8_t, 1> bytes = {0xcc};
+	GuestMemory::HideBreakpointPatches(0, bytes, PatchedBytes{});
+	EXPECT_EQ(bytes[0], 0xcc);
+
+	GuestMemory::HideBreakpointPatches(0,
+	                                   std::span<uint8_t>{
+	},
+	                                   PatchedBytes{{0, 0x01}});
+}
+
+TEST_F(GuestMemoryTest, ReadReturnsARealTrapByteAsIs)
+{
+	// No breakpoint is set, so a 0xCC in memory is the program's own.
+	const std::array<uint8_t, 3> written = {0x90, 0xcc, 0x90};
+	ASSERT_TRUE(GuestMemory::Write(MappedLinear, written));
+
+	std::array<uint8_t, 3> read = {};
+	ASSERT_TRUE(GuestMemory::Read(MappedLinear, read));
+	EXPECT_EQ(read, written);
+	EXPECT_EQ(GuestMemory::ReadByte(MappedLinear + 1), uint8_t{0xcc});
+}
+
+#if C_DEBUGGER && !C_HEAVY_DEBUGGER
+
+// -- Armed execute breakpoints --
+//
+// This build arms an execute breakpoint by writing 0xCC over the first
+// byte of the instruction. Every read made for the API has to show the
+// instruction, not the trap, and all of them the same.
+
+class ArmedBreakpointTest : public DOSBoxTestFixture {
+protected:
+	static constexpr uint16_t Segment = 0x2000;
+	static constexpr uint32_t Offset  = 0x0100;
+	static constexpr uint32_t Address = (Segment << 4) + Offset;
+	static constexpr uint8_t Trap     = 0xcc;
+
+	// mov ax, 0x1234 / nop
+	static constexpr std::array<uint8_t, 4> Code = {0xb8, 0x34, 0x12, 0x90};
+
+	void SetUp() override
+	{
+		DOSBoxTestFixture::SetUp();
+		DEBUG_DeleteAllBreakpoints();
+		for (uint32_t i = 0; i < Code.size(); ++i) {
+			mem_writeb(Address + i, Code[i]);
+		}
+		// The fixture's guest is not paused, so this is armed at once.
+		ASSERT_TRUE(DEBUG_AddExecuteBreakpoint(Segment, Offset).has_value());
+		ASSERT_EQ(mem_readb(Address), Trap);
+	}
+
+	void TearDown() override
+	{
+		DEBUG_DeleteAllBreakpoints();
+		DOSBoxTestFixture::TearDown();
+	}
+};
+
+TEST_F(ArmedBreakpointTest, ReadsReturnTheInstructionNotTheTrap)
+{
+	std::array<uint8_t, 4> read = {};
+	ASSERT_TRUE(GuestMemory::Read(Address, read));
+	EXPECT_EQ(read, Code);
+
+	EXPECT_EQ(GuestMemory::ReadByte(Address), Code[0]);
+	EXPECT_EQ(GuestMemory::ReadWord(Address), uint16_t{0x34b8});
+	EXPECT_EQ(GuestMemory::ReadDword(Address), uint32_t{0x901234b8});
+
+	// A range that only ends, or only starts, on the patched byte.
+	std::array<uint8_t, 2> before = {};
+	ASSERT_TRUE(GuestMemory::Read(Address - 1, before));
+	EXPECT_EQ(before[1], Code[0]);
+
+	// The guest still has its trap.
+	EXPECT_EQ(mem_readb(Address), Trap);
+}
+
+TEST_F(ArmedBreakpointTest, EveryReadRouteAgrees)
+{
+	using namespace Webserver;
+	const uint32_t end = Address + Code.size();
+
+	SearchMemoryCommand search(Address, end, Code[0], 1, 16);
+	search.Execute();
+	ASSERT_EQ(search.Matches().size(), 1u);
+	EXPECT_EQ(search.Matches()[0], Address);
+
+	SearchMemoryCommand search_trap(Address, end, Trap, 1, 16);
+	search_trap.Execute();
+	EXPECT_TRUE(search_trap.Matches().empty());
+
+	ScanMemoryCommand scan(Address, end, ParseScanPattern("B8 34 12"), 16);
+	scan.Execute();
+	ASSERT_EQ(scan.Matches().size(), 1u);
+	EXPECT_EQ(scan.Matches()[0], Address);
+
+	SnapshotRangeReadCommand snapshot(Address, end);
+	snapshot.Execute();
+	ASSERT_EQ(snapshot.Bytes().size(), Code.size());
+	EXPECT_EQ(snapshot.Bytes()[0], Code[0]);
+
+	SnapshotSparseReadCommand sparse({Address}, 2);
+	sparse.Execute();
+	ASSERT_EQ(sparse.Values().size(), 1u);
+	EXPECT_EQ(sparse.Values()[0], uint32_t{0x34b8});
+
+	BatchOp read_op;
+	read_op.type   = BatchOpType::MemRead;
+	read_op.offset = Address;
+	read_op.length = 1;
+	BatchCommand batch({read_op}, true);
+	batch.Execute();
+	ASSERT_EQ(batch.Results().size(), 1u);
+	ASSERT_EQ(batch.Results()[0].status, BatchOpStatus::Ok);
+	EXPECT_EQ(batch.Results()[0].data,
+	          std::string(1, static_cast<char>(Code[0])));
+}
+
+TEST_F(ArmedBreakpointTest, CompareAndSwapComparesAgainstTheInstruction)
+{
+	using namespace Webserver;
+
+	// What a client read is what it has to send back as 'expected'.
+	BatchOp cas;
+	cas.type     = BatchOpType::MemCas;
+	cas.offset   = Address;
+	cas.expected = std::string(1, static_cast<char>(Trap));
+	cas.data     = "\x01";
+	BatchCommand stale({cas}, true);
+	stale.Execute();
+	ASSERT_EQ(stale.Results()[0].status, BatchOpStatus::Conflict);
+	EXPECT_EQ(stale.Results()[0].conflict_data,
+	          std::string(1, static_cast<char>(Code[0])));
+	EXPECT_EQ(mem_readb(Address), Trap);
+
+	cas.expected = std::string(1, static_cast<char>(Code[0]));
+	BatchCommand fresh({cas}, true);
+	fresh.Execute();
+	EXPECT_EQ(fresh.Results()[0].status, BatchOpStatus::Ok);
+	EXPECT_EQ(GuestMemory::ReadByte(Address), uint8_t{0x01});
+}
+
+TEST_F(ArmedBreakpointTest, AWriteOverTheTrapIsReadBackAndSurvivesDisarming)
+{
+	const std::array<uint8_t, 1> patch = {0x42};
+	ASSERT_TRUE(GuestMemory::Write(Address, patch));
+
+	// Not the byte the breakpoint saved: that one is history now.
+	EXPECT_EQ(GuestMemory::ReadByte(Address), uint8_t{0x42});
+
+	const auto armed = DEBUG_DisarmBreakpoints();
+	EXPECT_EQ(mem_readb(Address), 0x42);
+
+	DEBUG_RearmBreakpoints(armed);
+	EXPECT_EQ(mem_readb(Address), Trap);
+	EXPECT_EQ(GuestMemory::ReadByte(Address), uint8_t{0x42});
+
+	DEBUG_DeleteAllBreakpoints();
+	EXPECT_EQ(mem_readb(Address), 0x42);
+}
+
+TEST_F(ArmedBreakpointTest, ATrapByteWithoutABreakpointIsLeftAlone)
+{
+	// A real INT3 next to the armed breakpoint.
+	mem_writeb(Address + 1, Trap);
+
+	std::array<uint8_t, 2> read = {};
+	ASSERT_TRUE(GuestMemory::Read(Address, read));
+	EXPECT_EQ(read[0], Code[0]);
+	EXPECT_EQ(read[1], Trap);
+
+	DEBUG_DeleteAllBreakpoints();
+	ASSERT_TRUE(GuestMemory::Read(Address, read));
+	EXPECT_EQ(read[0], Code[0]);
+	EXPECT_EQ(read[1], Trap);
+}
+
+#endif // C_DEBUGGER && !C_HEAVY_DEBUGGER
+
+// -- The first megabyte --
+
+TEST_F(GuestMemoryTest, RealModeAreaIsMappedWithoutPaging)
+{
+	ASSERT_FALSE(PAGING_Enabled());
+	EXPECT_TRUE(GuestMemory::RealModeAreaMapped());
+}
+
+TEST_F(GuestMemoryPagingTest, RealModeAreaNeedsEveryPageBelowOneMegabyte)
+{
+	EXPECT_TRUE(GuestMemory::RealModeAreaMapped());
+
+	// The last page of the area and the first one past it.
+	constexpr uint32_t LastPage  = 0xff000;
+	constexpr uint32_t FirstPast = 0x100000;
+
+	SetEntry(FirstPast, 0);
+	PAGING_ClearTLB();
+	EXPECT_TRUE(GuestMemory::RealModeAreaMapped());
+
+	SetEntry(LastPage, 0);
+	PAGING_ClearTLB();
+	EXPECT_FALSE(GuestMemory::RealModeAreaMapped());
+
+	SetEntry(LastPage, LastPage | Present | Writable | UserAccess);
+	SetEntry(0, 0);
+	PAGING_ClearTLB();
+	EXPECT_FALSE(GuestMemory::RealModeAreaMapped());
 }
 
 // -- Untrapped port access --
