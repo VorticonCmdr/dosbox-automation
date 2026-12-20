@@ -258,6 +258,23 @@ WaitSpec ParseWaitRequest(const json& body, const uint64_t current_frame,
 	return spec;
 }
 
+TokenScope RequiredScopeForWait(const WaitCondition condition)
+{
+	switch (condition) {
+	case WaitCondition::Text:
+	case WaitCondition::ScreenChange: return TokenScope::Media;
+	case WaitCondition::ReplayDone: return TokenScope::Input;
+	case WaitCondition::Stopped: return TokenScope::Debug;
+	case WaitCondition::ScriptDone: return TokenScope::Script;
+	case WaitCondition::Frames:
+	case WaitCondition::Memory:
+	case WaitCondition::Program: return TokenScope::Read;
+	}
+	// Not reachable for a parsed condition. The scope fewest tokens
+	// hold keeps a value added later from slipping through unclassified.
+	return TokenScope::Control;
+}
+
 WaitRegistry& WaitRegistry::Instance()
 {
 	static WaitRegistry instance;
@@ -482,14 +499,15 @@ void WaitHandlers::Post(const httplib::Request& req, httplib::Response& res)
 	                                   GFX_GetRenderedFrameCount(),
 	                                   TITLEBAR_GetSegmentName());
 
+	RequireScope(RequiredScopeForWait(spec.condition));
+
 #if !C_DEBUGGER
 	if (spec.condition == WaitCondition::Stopped) {
-		res.status = httplib::StatusCode::NotImplemented_501;
-		json err;
-		err["error"] =
-		        "wait_for stopped: debugger capability not built in "
-		        "this binary";
-		send_json(res, err);
+		send_error(res,
+		           httplib::StatusCode::NotImplemented_501,
+		           "wait_for stopped: debugger capability not built in "
+		           "this binary",
+		           "not_implemented");
 		return;
 	}
 #endif

@@ -37,7 +37,7 @@ void ControlHandlers::GetProgramState(const httplib::Request&, httplib::Response
 	json j;
 	j["segment_name"]   = TITLEBAR_GetSegmentName();
 	j["canonical_name"] = TITLEBAR_GetCanonicalName();
-	j["is_shell"]       = SHELL_IsRunning();
+	j["is_shell"]       = SHELL_IsAtPrompt();
 	j["is_booted"]      = TITLEBAR_IsBooted();
 	send_json(res, j);
 }
@@ -50,7 +50,7 @@ void ControlHandlers::GetStatus(const httplib::Request&, httplib::Response& res)
 	j["is_booted"]          = TITLEBAR_IsBooted();
 	j["program"]            = TITLEBAR_GetSegmentName();
 	j["canonical_name"]     = TITLEBAR_GetCanonicalName();
-	j["is_shell"]           = SHELL_IsRunning();
+	j["is_shell"]           = SHELL_IsAtPrompt();
 
 	// Reads the emulation thread's state without crossing the Bridge -
 	// a Command here would block or time out in exactly the "stalled"

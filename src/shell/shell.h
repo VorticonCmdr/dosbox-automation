@@ -188,6 +188,15 @@ std::string format_number(const size_t num);
 std::string shorten_path(const std::string& path, const size_t max_len);
 
 void SHELL_InitAndRun();
+
+// True from the moment the first interactive shell has started, and
+// for the rest of the session. Safe to call from any thread.
 bool SHELL_IsRunning();
+
+// True only while a shell is waiting for a command line: false during
+// startup, while AUTOEXEC or another batch file runs, and while a
+// command or program started from the prompt is executing. Safe to
+// call from any thread.
+bool SHELL_IsAtPrompt();
 
 #endif

@@ -262,6 +262,12 @@ std_fs::path get_resource_path(const std_fs::path& subdir, const std_fs::path& n
 
 const std::vector<std_fs::path>& get_resource_parent_paths();
 
+// Like get_resource_path() for a relative name, but never looks in the
+// working directory: for resources that must come with the installation
+// and not from whatever folder the program was started in. Returns an
+// empty path if not found.
+std_fs::path get_installed_resource_path(const std_fs::path& name);
+
 std::vector<std_fs::path> get_plugin_paths();
 
 std::vector<std_fs::path> get_directory_entries(

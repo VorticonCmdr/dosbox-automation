@@ -2,19 +2,31 @@
 // License: GPL-2.0-or-later. Contact: dosbox-automation-project@trinity2k.net
 //
 
+#include "webserver/wait.h"
 #include "webserver/webserver.h"
 
+#include <chrono>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
+using Webserver::InsufficientScope;
 using Webserver::ParseTokenScopes;
 using Webserver::RegisteredApiRoutes;
 using Webserver::RequiredScopeFor;
+using Webserver::RequiredScopeForWait;
+using Webserver::RequireScope;
+using Webserver::ScopeAllowed;
+using Webserver::SetGrantedTokenScopes;
 using Webserver::TokenScope;
 using Webserver::TokenScopeName;
+using Webserver::WaitCondition;
+using Webserver::WaitHandlers;
 
 namespace {
 
@@ -175,6 +187,140 @@ TEST(WebserverParseTokenScopes, AllUnknownEntriesYieldsEmptyGrantedSet)
 	const auto granted = ParseTokenScopes("bogus,also-bogus");
 	ASSERT_TRUE(granted.has_value());
 	EXPECT_TRUE(granted->empty());
+}
+
+// The granted set is process-wide; put "unrestricted" back whatever the
+// test does.
+class ScopedGrant {
+public:
+	explicit ScopedGrant(std::set<TokenScope> scopes)
+	{
+		SetGrantedTokenScopes(std::move(scopes));
+	}
+	~ScopedGrant()
+	{
+		SetGrantedTokenScopes(std::nullopt);
+	}
+	ScopedGrant(const ScopedGrant&)            = delete;
+	ScopedGrant& operator=(const ScopedGrant&) = delete;
+};
+
+const std::vector<TokenScope> all_scopes = {
+        TokenScope::Read,
+        TokenScope::Write,
+        TokenScope::Input,
+        TokenScope::Script,
+        TokenScope::Media,
+        TokenScope::Debug,
+        TokenScope::Control,
+};
+
+TEST(WebserverRequireScope, UnrestrictedTokenPassesEveryScope)
+{
+	SetGrantedTokenScopes(std::nullopt);
+	for (const auto scope : all_scopes) {
+		EXPECT_NO_THROW(RequireScope(scope)) << TokenScopeName(scope);
+	}
+}
+
+TEST(WebserverRequireScope, ThrowsForEveryScopeNotGranted)
+{
+	const ScopedGrant grant({TokenScope::Read, TokenScope::Input});
+
+	EXPECT_NO_THROW(RequireScope(TokenScope::Read));
+	EXPECT_NO_THROW(RequireScope(TokenScope::Input));
+	for (const auto scope : {TokenScope::Write,
+	                         TokenScope::Script,
+	                         TokenScope::Media,
+	                         TokenScope::Debug,
+	                         TokenScope::Control}) {
+		EXPECT_THROW(RequireScope(scope), InsufficientScope)
+		        << TokenScopeName(scope);
+	}
+}
+
+TEST(WebserverRequireScope, EmptyGrantRefusesEverything)
+{
+	const ScopedGrant grant({});
+	for (const auto scope : all_scopes) {
+		EXPECT_THROW(RequireScope(scope), InsufficientScope)
+		        << TokenScopeName(scope);
+	}
+}
+
+TEST(WebserverRequireScope, ExceptionCarriesTheScopeAndTheRouteCheckMessage)
+{
+	const ScopedGrant grant({TokenScope::Read});
+	try {
+		RequireScope(TokenScope::Debug);
+		FAIL() << "expected InsufficientScope";
+	} catch (const InsufficientScope& e) {
+		EXPECT_EQ(e.scope, TokenScope::Debug);
+		EXPECT_STREQ(e.what(), "Token is missing the 'debug' scope");
+	}
+}
+
+// Each wait condition is held to the scope of the route that hands out
+// the same data directly.
+TEST(WebserverWaitScope, ConditionsMapToTheScopeOfWhatTheyObserve)
+{
+	EXPECT_EQ(RequiredScopeForWait(WaitCondition::Text),
+	          RequiredScopeFor("GET", "/api/v1/video/text"));
+	EXPECT_EQ(RequiredScopeForWait(WaitCondition::ScreenChange),
+	          RequiredScopeFor("GET", "/api/v1/video/frame/info"));
+	EXPECT_EQ(RequiredScopeForWait(WaitCondition::ReplayDone),
+	          RequiredScopeFor("GET", "/api/v1/input/replay/status"));
+	EXPECT_EQ(RequiredScopeForWait(WaitCondition::Stopped),
+	          RequiredScopeFor("GET", "/api/v1/debug/status"));
+	EXPECT_EQ(RequiredScopeForWait(WaitCondition::ScriptDone),
+	          RequiredScopeFor("GET", "/api/v1/script/status"));
+	EXPECT_EQ(RequiredScopeForWait(WaitCondition::Memory),
+	          RequiredScopeFor("GET", "/api/v1/memory/0/1"));
+	EXPECT_EQ(RequiredScopeForWait(WaitCondition::Frames),
+	          RequiredScopeFor("GET", "/api/v1/status"));
+	EXPECT_EQ(RequiredScopeForWait(WaitCondition::Program),
+	          RequiredScopeFor("GET", "/api/v1/program/state"));
+}
+
+void PostWait(const std::string& body)
+{
+	httplib::Request req;
+	req.method = "POST";
+	req.path   = "/api/v1/wait";
+	req.body   = body;
+	httplib::Response res;
+	WaitHandlers::Post(req, res);
+}
+
+// The leak this closes: a token meant to read status only could poll
+// "is this text on screen" one guess at a time, and watch the debugger
+// and scripts. The refusal has to come before the request is parked.
+TEST(WebserverWaitScope, ReadOnlyTokenCannotProbeScreenScriptsOrDebugger)
+{
+	const ScopedGrant grant({TokenScope::Read});
+
+	for (const auto* body :
+	     {R"({"for":"text","pattern":"password","timeout_ms":3000})",
+	      R"({"for":"screen_change","baseline_hash":"0000000000000000","timeout_ms":3000})",
+	      R"({"for":"screen_change","baseline_hash":"0000000000000000","source":"frame","timeout_ms":3000})",
+	      R"({"for":"script_done","timeout_ms":3000})",
+	      R"({"for":"stopped","timeout_ms":3000})",
+	      R"({"for":"replay_done","timeout_ms":3000})"}) {
+		const auto start = std::chrono::steady_clock::now();
+		EXPECT_THROW(PostWait(body), InsufficientScope) << body;
+		EXPECT_LT(std::chrono::steady_clock::now() - start,
+		          std::chrono::seconds(2))
+		        << body;
+	}
+}
+
+// A malformed body is still a 400, not a 403: the scope is only known
+// once "for" has parsed.
+TEST(WebserverWaitScope, MalformedRequestIsRejectedBeforeTheScopeCheck)
+{
+	const ScopedGrant grant({});
+	EXPECT_THROW(PostWait(R"({"for":"bogus"})"), std::invalid_argument);
+	EXPECT_THROW(PostWait(R"({"for":"text"})"), std::invalid_argument);
 }
 
 } // namespace

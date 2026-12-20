@@ -7,9 +7,22 @@
 #include "private/auth.h"
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <memory>
+#include <random>
 #include <system_error>
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#if defined(WIN32)
+#include <io.h>
+#include <process.h>
+#include <share.h>
+#else
+#include <unistd.h>
+#endif
 
 #include "misc/logging.h"
 #include "utils/checks.h"
@@ -50,17 +63,144 @@ std::optional<std::string> ReadSmallFile(const std::filesystem::path& path)
 	return contents;
 }
 
-bool WriteWholeFile(const std::filesystem::path& path, const std::string& contents)
+// The descriptor calls differ only in spelling between the two
+// platforms, so the rest of the file goes through these.
+#if defined(WIN32)
+int OpenNewOwnerOnlyFile(const std::filesystem::path& path)
 {
-	const FilePtr f(std::fopen(path.string().c_str(), "wb"));
-	if (!f) {
-		return false;
+	// No ACL is set here. The file gets the one it inherits from its
+	// directory, and the config directory sits in the user's profile,
+	// which other regular accounts cannot read. Building an explicit
+	// owner-only DACL would only matter for a config directory that
+	// was moved somewhere shared. _O_EXCL refuses an existing name,
+	// a reparse point included.
+	int fd = -1;
+	if (_wsopen_s(&fd,
+	              path.c_str(),
+	              _O_WRONLY | _O_CREAT | _O_EXCL | _O_BINARY,
+	              _SH_DENYRW,
+	              _S_IREAD | _S_IWRITE) != 0) {
+		return -1;
 	}
-	const auto written = std::fwrite(contents.data(), 1, contents.size(), f.get());
-	return written == contents.size() && std::fflush(f.get()) == 0;
+	return fd;
+}
+
+int64_t WriteSome(const int fd, const char* data, const size_t len)
+{
+	constexpr size_t MaxChunkBytes = 1 << 20;
+	return _write(fd,
+	              data,
+	              static_cast<unsigned int>(std::min(len, MaxChunkBytes)));
+}
+
+void CloseDescriptor(const int fd)
+{
+	_close(fd);
+}
+
+int64_t ProcessId()
+{
+	return _getpid();
+}
+#else
+int OpenNewOwnerOnlyFile(const std::filesystem::path& path)
+{
+	// O_EXCL fails on any existing name and never follows a symlink in
+	// the last component; O_NOFOLLOW says the same thing for systems
+	// that are lax about the former. The mode applies from creation
+	// on, so there is no moment at which the umask default is visible.
+	return ::open(path.c_str(),
+	              O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+	              S_IRUSR | S_IWUSR);
+}
+
+int64_t WriteSome(const int fd, const char* data, const size_t len)
+{
+	return ::write(fd, data, len);
+}
+
+void CloseDescriptor(const int fd)
+{
+	::close(fd);
+}
+
+int64_t ProcessId()
+{
+	return getpid();
+}
+#endif
+
+class Descriptor {
+public:
+	explicit Descriptor(const int fd) : fd(fd) {}
+	~Descriptor()
+	{
+		if (fd >= 0) {
+			CloseDescriptor(fd);
+		}
+	}
+	Descriptor(const Descriptor&)            = delete;
+	Descriptor& operator=(const Descriptor&) = delete;
+
+	bool IsOpen() const
+	{
+		return fd >= 0;
+	}
+
+	bool WriteAll(const std::string& contents) const
+	{
+		size_t done = 0;
+		while (done < contents.size()) {
+			const auto written = WriteSome(fd,
+			                               contents.data() + done,
+			                               contents.size() - done);
+			if (written < 0 && errno == EINTR) {
+				continue;
+			}
+			if (written <= 0) {
+				return false;
+			}
+			done += static_cast<size_t>(written);
+		}
+		return true;
+	}
+
+private:
+	int fd = -1;
+};
+
+// Unpredictable so nobody can occupy the name ahead of us, and with the
+// pid in it so two instances that start together cannot pick the same
+// one even where std::random_device is weak (it has been deterministic
+// on some MinGW toolchains).
+std::filesystem::path TempTokenPath(const std::filesystem::path& dir)
+{
+	std::random_device rd;
+	const auto nonce = (static_cast<uint64_t>(rd()) << 32) | rd();
+	return dir / (std::string(TokenFileName) + "." + std::to_string(ProcessId()) +
+	              "." + std::to_string(nonce) + ".tmp");
 }
 
 } // namespace
+
+bool WriteNewOwnerOnlyFile(const std::filesystem::path& path,
+                           const std::string& contents)
+{
+	bool is_written = false;
+	{
+		const Descriptor file(OpenNewOwnerOnlyFile(path));
+		if (!file.IsOpen()) {
+			return false;
+		}
+		is_written = file.WriteAll(contents);
+	}
+	if (!is_written) {
+		// Ours to remove: the exclusive create succeeded
+		std::error_code ec;
+		std::filesystem::remove(path, ec);
+	}
+	return is_written;
+}
 
 std::optional<std::filesystem::path> WriteTokenFile(const std::filesystem::path& dir,
                                                     const std::string& token)
@@ -76,26 +216,25 @@ std::optional<std::filesystem::path> WriteTokenFile(const std::filesystem::path&
 		return std::nullopt;
 	}
 
-	const auto tmp  = dir / "api_token.tmp";
 	const auto path = dir / TokenFileName;
 
-	if (!WriteWholeFile(tmp, token)) {
-		LOG_WARNING("WEBSERVER: Cannot write token file '%s'",
-		            tmp.string().c_str());
-		fs::remove(tmp, ec);
+	// A taken name means someone else's file; move on to another
+	// rather than touch it.
+	constexpr int MaxAttempts = 4;
+	fs::path tmp              = {};
+	bool is_written           = false;
+	for (int attempt = 0; attempt < MaxAttempts && !is_written; ++attempt) {
+		tmp        = TempTokenPath(dir);
+		is_written = WriteNewOwnerOnlyFile(tmp, token);
+	}
+	if (!is_written) {
+		LOG_WARNING("WEBSERVER: Cannot write token file in '%s'",
+		            dir.string().c_str());
 		return std::nullopt;
 	}
 
-#if !defined(WIN32)
-	fs::permissions(tmp, fs::perms::owner_read | fs::perms::owner_write, ec);
-	if (ec) {
-		LOG_WARNING("WEBSERVER: Cannot set permissions on '%s'",
-		            tmp.string().c_str());
-		fs::remove(tmp, ec);
-		return std::nullopt;
-	}
-#endif
-
+	// Replaces whatever is at path, a symlink included, without
+	// following it
 	fs::rename(tmp, path, ec);
 	if (ec) {
 		LOG_WARNING("WEBSERVER: Cannot rename token file: %s",
@@ -138,6 +277,23 @@ bool StaticDirExposesTokenDir(const std::filesystem::path& static_dir,
 	}
 	return std::mismatch(served.begin(), served.end(), guarded.begin(), guarded.end())
 	               .first == served.end();
+}
+
+bool IsBundledDocFile(const std::filesystem::path& bundled_dir,
+                      const std::string& url_path)
+{
+	if (bundled_dir.empty() || url_path.empty() || url_path.front() != '/') {
+		return false;
+	}
+	// httplib serves index.html for a path that ends in a slash
+	const auto name = url_path == "/" ? std::string("index.html")
+	                                  : url_path.substr(1);
+	if (name.find_first_of("/\\") != std::string::npos ||
+	    name.find('\0') != std::string::npos || name == "." || name == "..") {
+		return false;
+	}
+	std::error_code ec;
+	return std::filesystem::is_regular_file(bundled_dir / name, ec) && !ec;
 }
 
 void ExclusiveListenSocketOptions(socket_t sock)

@@ -17,6 +17,7 @@
 #include "private/debug_call.h"
 #include "private/disassemble.h"
 #include "private/dos.h"
+#include "private/frame_tap.h"
 #include "private/freeze.h"
 #include "private/instance_files.h"
 #include "private/io_port.h"
@@ -40,6 +41,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <sstream>
@@ -73,14 +75,9 @@ void send_json(httplib::Response& res, const nlohmann::json& j)
 	                "application/json");
 }
 
-// Shared JSON error shape for the exception handler and the two
-// pre-routing rejections below. `error` stays a plain string (the
-// pre-1.5 shape callers already parse); `error_code` and `retryable`
-// are new, additive fields a caller can key logic off without parsing
-// the message text.
-static void send_error(httplib::Response& res, const httplib::StatusCode status,
-                       const std::string& message, const std::string& code,
-                       const bool retryable = false)
+void send_error(httplib::Response& res, const httplib::StatusCode status,
+                const std::string& message, const std::string& code,
+                const bool retryable)
 {
 	res.status = status;
 	json j;
@@ -131,6 +128,16 @@ ErrorInfo ClassifyException(std::exception_ptr ep)
 		info.message   = e.what();
 		info.code      = "too_many_waiters";
 		info.retryable = true;
+	} catch (const TooManyFrameRequests& e) {
+		// The rendered-frame tap's own cap, see MaxFrameTapCallers
+		info.status    = httplib::StatusCode::TooManyRequests_429;
+		info.message   = e.what();
+		info.code      = "too_many_waiters";
+		info.retryable = true;
+	} catch (const InsufficientScope& e) {
+		info.status  = httplib::StatusCode::Forbidden_403;
+		info.message = e.what();
+		info.code    = "insufficient_scope";
 	} catch (const std::invalid_argument& e) {
 		// Safe to echo: num_param()/handler messages here are
 		// parameter names and the caller's own values, never
@@ -138,7 +145,10 @@ ErrorInfo ClassifyException(std::exception_ptr ep)
 		info.status  = httplib::StatusCode::BadRequest_400;
 		info.message = e.what();
 		info.code    = "invalid_argument";
-	} catch (const std::out_of_range& e) {
+	} catch (const RequestOutOfRange& e) {
+		// Only the project's own type. A bare std::out_of_range comes
+		// from .at() or a string call gone wrong, which is a bug to
+		// report as a 500, not a message to hand to the caller.
 		info.status  = httplib::StatusCode::BadRequest_400;
 		info.message = e.what();
 		info.code    = "out_of_range";
@@ -532,6 +542,23 @@ bool ScopeAllowed(const TokenScope scope)
 	       granted_scopes_storage->count(scope) > 0;
 }
 
+static std::string missing_scope_message(const TokenScope scope)
+{
+	return "Token is missing the '" + TokenScopeName(scope) + "' scope";
+}
+
+InsufficientScope::InsufficientScope(const TokenScope scope)
+        : std::runtime_error(missing_scope_message(scope)),
+          scope(scope)
+{}
+
+void RequireScope(const TokenScope scope)
+{
+	if (!ScopeAllowed(scope)) {
+		throw InsufficientScope(scope);
+	}
+}
+
 // httplib's own path pattern matches segment-by-segment, with a ':name'
 // segment accepting any single non-empty path segment - this reimplements
 // just that subset so scope lookup can classify a route before httplib's
@@ -598,7 +625,9 @@ std::optional<TokenScope> RequiredScopeFor(const std::string& method_in,
 	return std::nullopt;
 }
 
-static void fill_random_bytes(uint8_t* buf, const size_t len)
+// False when the system CSPRNG is unavailable. There is no fallback: a
+// token from a weaker source would be worse than no server.
+static bool fill_random_bytes(uint8_t* buf, const size_t len)
 {
 #if defined(WIN32)
 	// BCryptGenRandom is the Windows CSPRNG. std::random_device on
@@ -608,18 +637,25 @@ static void fill_random_bytes(uint8_t* buf, const size_t len)
 	                                    static_cast<ULONG>(len),
 	                                    BCRYPT_USE_SYSTEM_PREFERRED_RNG);
 	if (!BCRYPT_SUCCESS(status)) {
-		E_Exit("WEBSERVER: BCryptGenRandom failed (0x%08lx)", status);
+		LOG_ERR("WEBSERVER: BCryptGenRandom failed (0x%08lx)", status);
+		return false;
 	}
+	return true;
 #else
 	// On Linux/macOS, /dev/urandom is the standard CSPRNG source.
-	auto* f = fopen("/dev/urandom", "rb");
-	if (!f || fread(buf, 1, len, f) != len) {
-		if (f) {
-			fclose(f);
+	struct FileCloser {
+		void operator()(std::FILE* f) const
+		{
+			std::fclose(f);
 		}
-		E_Exit("WEBSERVER: Failed to read /dev/urandom");
+	};
+	const std::unique_ptr<std::FILE, FileCloser> f(
+	        std::fopen("/dev/urandom", "rb"));
+	if (!f || std::fread(buf, 1, len, f.get()) != len) {
+		LOG_ERR("WEBSERVER: Failed to read /dev/urandom");
+		return false;
 	}
-	fclose(f);
+	return true;
 #endif
 }
 
@@ -635,20 +671,24 @@ static std::string to_hex(const uint8_t* buf, const size_t len)
 	return s;
 }
 
-static std::string generate_api_token()
+static std::optional<std::string> generate_api_token()
 {
 	uint8_t buf[32] = {};
-	fill_random_bytes(buf, sizeof(buf));
+	if (!fill_random_bytes(buf, sizeof(buf))) {
+		return std::nullopt;
+	}
 	return to_hex(buf, sizeof(buf));
 }
 
 // 128 bits: enough to make a collision between two instances started in
 // the same second astronomically unlikely, without the token's larger
 // size (this identifies a process, it does not authenticate anything).
-static std::string generate_instance_id()
+static std::optional<std::string> generate_instance_id()
 {
 	uint8_t buf[16] = {};
-	fill_random_bytes(buf, sizeof(buf));
+	if (!fill_random_bytes(buf, sizeof(buf))) {
+		return std::nullopt;
+	}
 	return to_hex(buf, sizeof(buf));
 }
 
@@ -728,17 +768,44 @@ static std::optional<std::string> single_header(const httplib::Request& req,
 	return req.get_header_value(name);
 }
 
+// Every caller passes text that came off the wire through
+// SanitizeForLog first. One budget for all rejection kinds: whoever is
+// hammering the port gets a handful of lines a second in total, however
+// they vary the requests.
+static void log_rejection(const std::string& message)
+{
+	constexpr int MaxRejectionLogsPerSecond = 5;
+	static LogThrottle throttle(MaxRejectionLogsPerSecond,
+	                            std::chrono::seconds(1));
+
+	const auto num_dropped = throttle.Admit();
+	if (!num_dropped) {
+		return;
+	}
+	if (*num_dropped > 0) {
+		LOG_WARNING("WEBSERVER: Suppressed %s rejected-request warnings",
+		            std::to_string(*num_dropped).c_str());
+	}
+	LOG_WARNING("WEBSERVER: %s", message.c_str());
+}
+
+static std::string request_line_for_log(const httplib::Request& req)
+{
+	return SanitizeForLog(req.method) + " " + SanitizeForLog(req.path);
+}
+
 static void setup_security(const std::string& addr, const int port,
                            const std::string& api_token,
                            const std::optional<std::set<TokenScope>>& granted_scopes,
-                           bool require_auth)
+                           bool require_auth, const std::string& bundled_dir)
 {
 	server.set_pre_routing_handler([host_policy = BuildHostPolicy(addr),
 	                                port,
 	                                api_token,
 	                                granted_scopes,
-	                                require_auth](const httplib::Request& req,
-	                                              httplib::Response& res) {
+	                                require_auth,
+	                                bundled_dir](const httplib::Request& req,
+	                                             httplib::Response& res) {
 		// Checked first so that a request arriving during shutdown
 		// never reaches a handler that could block the join in
 		// WEBSERVER_Destroy.
@@ -754,14 +821,22 @@ static void setup_security(const std::string& addr, const int port,
 		                               host_policy);
 
 		if (!host) {
-			LOG_WARNING("WEBSERVER: Rejected request with Host header '%s'",
-			            req.get_header_value("Host").c_str());
+			log_rejection("Rejected request with Host header '" +
+			              SanitizeForLog(req.get_header_value("Host")) +
+			              "'");
 			send_error(res,
 			           httplib::StatusCode::Forbidden_403,
 			           "Forbidden",
 			           "forbidden_host");
 			return httplib::Server::HandlerResponse::Handled;
 		}
+
+		// A documentation path only counts as public while the bundled
+		// directory is what answers it. If the file is missing there,
+		// httplib falls through to the config directory, and that one
+		// stays behind the token.
+		const bool is_public_doc = IsPublicDocPath(req.method, req.path) &&
+		                           IsBundledDocFile(bundled_dir, req.path);
 
 		// Runs whether or not a token is required: with auth off it is
 		// the only thing between a foreign web page and the API, with
@@ -770,12 +845,11 @@ static void setup_security(const std::string& addr, const int port,
 		        CheckRequestOrigin(single_header(req, "Origin"),
 			                   single_header(req, "Sec-Fetch-Site"),
 			                   SameOriginsFor(*host, port),
-			                   IsPublicDocPath(req.method, req.path));
+			                   is_public_doc);
 
 		if (verdict != OriginVerdict::Allowed) {
-			LOG_WARNING("WEBSERVER: Rejected cross-origin %s %s",
-			            req.method.c_str(),
-			            req.path.c_str());
+			log_rejection("Rejected cross-origin " +
+			              request_line_for_log(req));
 			send_error(res,
 			           httplib::StatusCode::Forbidden_403,
 			           "Forbidden",
@@ -789,8 +863,7 @@ static void setup_security(const std::string& addr, const int port,
 		// browsable/callable without a token (Host and origin checks
 		// still apply). Every other /api/v1 endpoint is not, unless
 		// webserver_require_auth turned the token check off entirely.
-		if (IsPublicDocPath(req.method, req.path) ||
-		    IsPublicApiPath(req.method, req.path)) {
+		if (is_public_doc || IsPublicApiPath(req.method, req.path)) {
 			return httplib::Server::HandlerResponse::Unhandled;
 		}
 
@@ -799,7 +872,11 @@ static void setup_security(const std::string& addr, const int port,
 			        req.get_header_value("Authorization"));
 
 			if (!ConstantTimeEquals(token, api_token)) {
-				LOG_WARNING("WEBSERVER: Rejected request with invalid token");
+				log_rejection("Rejected request with invalid token");
+				// RFC 6750 section 3: a 401 names the scheme
+				// the client is expected to use
+				res.set_header("WWW-Authenticate",
+				               "Bearer realm=\"dosbox-automation\"");
 				send_error(res,
 				           httplib::StatusCode::Unauthorized_401,
 				           "Unauthorized",
@@ -819,17 +896,12 @@ static void setup_security(const std::string& addr, const int port,
 			const bool ok = required.has_value() &&
 			                granted_scopes->count(*required) > 0;
 			if (!ok) {
-				LOG_WARNING(
-				        "WEBSERVER: Rejected %s %s - token lacks "
-				        "required scope",
-				        req.method.c_str(),
-				        req.path.c_str());
+				log_rejection("Rejected " + request_line_for_log(req) +
+				              " - token lacks required scope");
 				send_error(res,
 				           httplib::StatusCode::Forbidden_403,
 				           required.has_value()
-				                   ? "Token is missing the '" +
-				                             TokenScopeName(*required) +
-				                             "' scope"
+				                   ? missing_scope_message(*required)
 				                   : "Token scope not configured for this route",
 				           "insufficient_scope");
 				return httplib::Server::HandlerResponse::Handled;
@@ -888,8 +960,20 @@ static void run(const std::string addr, const int port,
 		}
 	}
 
+	// Without random bytes there is no token and no instance id, so no
+	// server. This runs on the server thread: returning leaves the
+	// emulator running with the API off, where E_Exit from here would
+	// tear the process down under the main thread.
+	constexpr auto NoRandomnessMessage =
+	        "WEBSERVER: No secure random source, the HTTP API stays off";
+
 	if (api_token.empty()) {
-		api_token = generate_api_token();
+		auto generated = generate_api_token();
+		if (!generated) {
+			LOG_ERR("%s", NoRandomnessMessage);
+			return;
+		}
+		api_token = std::move(*generated);
 	}
 
 	// Identity for restart detection (3.6): a bridge that re-attaches
@@ -897,7 +981,12 @@ static void run(const std::string addr, const int port,
 	// "this is a different process" by comparing instance_id, instead
 	// of blindly replaying a possibly-mutating request into a fresh
 	// guest session.
-	const auto instance_id = generate_instance_id();
+	const auto maybe_instance_id = generate_instance_id();
+	if (!maybe_instance_id) {
+		LOG_ERR("%s", NoRandomnessMessage);
+		return;
+	}
+	const auto instance_id = *maybe_instance_id;
 	const auto pid =
 #if defined(WIN32)
 	        static_cast<int64_t>(GetCurrentProcessId());
@@ -910,6 +999,26 @@ static void run(const std::string addr, const int port,
 	                .count();
 	const auto start_steady = std::chrono::steady_clock::now();
 
+	// The bundled pages go first so that, where both directories hold a
+	// file of the same name, httplib serves the bundled one. A resource
+	// directory that is (or contains) the config directory is no bundle:
+	// the resource lookup falls back to the config directory when it
+	// finds nothing else, and what the user or anything else dropped
+	// there must not pass for our own pages.
+	std::string bundled_dir = {};
+	if (resource_home.empty()) {
+		LOG_WARNING(
+		        "WEBSERVER: No bundled webserver resources found, "
+		        "serving the API only");
+	} else if (StaticDirExposesTokenDir(resource_home, config_home)) {
+		LOG_WARNING(
+		        "WEBSERVER: Not serving '%s' as the bundled pages, "
+		        "it holds the token file",
+		        resource_home.c_str());
+	} else if (server.set_mount_point("/", resource_home)) {
+		bundled_dir = resource_home;
+	}
+
 	// The config directory (and therefore the token file) is only safe
 	// to serve statically when the token check it's protected by is
 	// still in effect - see IsPublicDocPath's comment on why that
@@ -917,20 +1026,9 @@ static void run(const std::string addr, const int port,
 	if (require_auth) {
 		server.set_mount_point("/", config_home);
 	}
-	if (resource_home.empty()) {
-		LOG_WARNING("WEBSERVER: No bundled webserver resources found, "
-		            "serving the API only");
-	} else if (!require_auth &&
-	           StaticDirExposesTokenDir(resource_home, config_home)) {
-		LOG_WARNING("WEBSERVER: Not serving static files from '%s', "
-		            "it holds the token file and auth is off",
-		            resource_home.c_str());
-	} else {
-		server.set_mount_point("/", resource_home);
-	}
 
 	setup_api_handlers();
-	setup_security(addr, port, api_token, granted_scopes, require_auth);
+	setup_security(addr, port, api_token, granted_scopes, require_auth, bundled_dir);
 
 	server.set_exception_handler(error_handler);
 
@@ -1067,6 +1165,13 @@ static void init_config_settings(SectionProp& section)
 	        "only observe the screen and send input, never write memory, load\n"
 	        "scripts, use the debugger, or shut the machine down.\n"
 	        "\n"
+	        "Two routes need more than their own scope, depending on the\n"
+	        "request: POST /api/v1/wait (read) also needs the scope of what it\n"
+	        "waits on - media for text and screen_change, input for\n"
+	        "replay_done, debug for stopped, script for script_done - and\n"
+	        "POST /api/v1/batch (write) also needs read when it contains an op\n"
+	        "that returns data.\n"
+	        "\n"
 	        "A running Lua script (script/load, script/start) is held to the\n"
 	        "same grant: dosbox.mem_write needs write, dosbox.key/type/\n"
 	        "mouse_* need input, dosbox.screen_text/capture_start/stop need\n"
@@ -1133,7 +1238,7 @@ void WEBSERVER_Init()
 
 		if (!Webserver::IsLoopbackBindAddress(addr)) {
 			LOG_WARNING(
-			        "WEBSERVER: Binding to %s — API is exposed "
+			        "WEBSERVER: Binding to %s - API is exposed "
 			        "to the network",
 			        addr.c_str());
 		}
@@ -1166,7 +1271,10 @@ void WEBSERVER_Init()
 		OSDPORT_Init();
 
 		const auto port = section->GetInt("webserver_port");
-		const auto resource_home = get_resource_path("webserver").string();
+		// Not from the working directory: a game folder the user starts
+		// from must not be able to supply the pages served on this origin.
+		const auto resource_home =
+		        get_installed_resource_path("webserver").string();
 		const auto use_token_file = section->GetBool("webserver_token_file");
 		const auto token_scopes = section->GetString("webserver_token_scopes");
 
@@ -1207,14 +1315,15 @@ static void stop_listening()
 }
 
 // Wakes every request that is parked waiting for the emulation thread:
-// POST /api/v1/wait and GET /api/v1/debug/wait block an httplib worker
-// on a condvar that only the frame hook, DEBUG_Loop or an SDL pause
-// loop would otherwise notify, and none of those run once shutdown
-// starts.
+// POST /api/v1/wait, GET /api/v1/debug/wait and a mode=rendered frame
+// request block an httplib worker on a condvar that only the frame
+// hook, the present path, DEBUG_Loop or an SDL pause loop would
+// otherwise notify, and none of those run once shutdown starts.
 static void wake_blocked_requests()
 {
 	WaitRegistry::Instance().DrainAll();
 	DebugEvents::Instance().DrainAll();
+	GetRenderedFrameTap().Shutdown();
 }
 
 } // namespace Webserver

@@ -297,18 +297,19 @@ static void maybe_add_path(const std_fs::path& path, std::vector<std_fs::path>& 
 	}
 }
 
-const std::vector<std_fs::path>& get_resource_parent_paths()
-{
-	static std::vector<std_fs::path> paths = {};
-	if (!paths.empty()) {
-		return paths;
-	}
+enum class WorkingDirResources { Include, Skip };
 
-	// First prioritize is local
-	// These resources are provided directly off the working path
-	maybe_add_path(std_fs::path("."), paths);
+static std::vector<std_fs::path> collect_resource_parent_paths(const WorkingDirResources working_dir)
+{
+	std::vector<std_fs::path> paths = {};
+
 	constexpr auto resource_dir_name = "resources";
-	maybe_add_path(std_fs::path(resource_dir_name), paths);
+	if (working_dir == WorkingDirResources::Include) {
+		// First prioritize is local
+		// These resources are provided directly off the working path
+		maybe_add_path(std_fs::path("."), paths);
+		maybe_add_path(std_fs::path(resource_dir_name), paths);
+	}
 
 	// Second priority are resources packaged with the executable
 #if defined(MACOSX)
@@ -345,6 +346,28 @@ const std::vector<std_fs::path>& get_resource_parent_paths()
 	maybe_add_path(get_config_dir(), paths);
 
 	return paths;
+}
+
+const std::vector<std_fs::path>& get_resource_parent_paths()
+{
+	static const auto paths = collect_resource_parent_paths(
+	        WorkingDirResources::Include);
+	return paths;
+}
+
+std_fs::path get_installed_resource_path(const std_fs::path& name)
+{
+	static const auto parents = collect_resource_parent_paths(
+	        WorkingDirResources::Skip);
+
+	std::error_code ec;
+	for (const auto& parent : parents) {
+		const auto resource = parent / name;
+		if (std_fs::exists(resource, ec)) {
+			return resource;
+		}
+	}
+	return std_fs::path();
 }
 
 // Searches mostly the same parent paths as get_resource_parent_paths()

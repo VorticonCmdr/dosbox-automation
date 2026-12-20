@@ -13,10 +13,19 @@
 
 namespace Webserver {
 
+// Creates path and writes contents to it. The file is readable by its
+// owner only from the moment it exists (POSIX mode 0600; on Windows it
+// takes the directory's ACL). Fails if anything is already at path, a
+// dangling symlink included, and never writes through a symlink.
+// Exposed for testing.
+bool WriteNewOwnerOnlyFile(const std::filesystem::path& path,
+                           const std::string& contents);
+
 // Writes token to dir/api_token, readable by the owner only. Goes
-// through a temp file and a rename so a reader never sees a partial
-// token. Returns the file's path, or nullopt if any step failed (the
-// reason is logged).
+// through a uniquely named temp file and a rename so a reader never
+// sees a partial token and two instances starting together do not
+// write the same temp file. Returns the file's path, or nullopt if any
+// step failed (the reason is logged).
 std::optional<std::filesystem::path> WriteTokenFile(const std::filesystem::path& dir,
                                                     const std::string& token);
 
@@ -35,6 +44,14 @@ bool RemoveTokenFileIfOwned(const std::filesystem::path& path,
 // Paths that cannot be resolved count as overlapping.
 bool StaticDirExposesTokenDir(const std::filesystem::path& static_dir,
                               const std::filesystem::path& token_dir);
+
+// True when url_path names a file that sits directly in bundled_dir,
+// with "/" standing for index.html the way httplib maps it. The
+// pre-routing handler only waives the token for a documentation path
+// when this holds, so a page of the same name in the config directory
+// can never be what an unauthenticated request gets.
+bool IsBundledDocFile(const std::filesystem::path& bundled_dir,
+                      const std::string& url_path);
 
 // Socket options for the API listener. httplib's default sets
 // SO_REUSEPORT, which lets a second process bind a port another one is

@@ -5,6 +5,8 @@
 #ifndef DOSBOX_WEBSERVER_WAIT_H
 #define DOSBOX_WEBSERVER_WAIT_H
 
+#include "webserver.h"
+
 #include "libs/http/http.h"
 #include "libs/json/json.h"
 
@@ -91,6 +93,13 @@ WaitCondition ParseWaitCondition(const std::string& value);
 uint64_t ParseHexHash(const std::string& value);
 WaitSpec ParseWaitRequest(const nlohmann::json& body, uint64_t current_frame,
                           const std::string& current_program);
+
+// The scope a wait needs on top of the route's own (read). A wait
+// reports when something became true, which tells the caller as much as
+// reading that thing would: a text wait is a yes/no probe of the
+// screen, a stopped wait of the debugger. So each condition asks for
+// the scope of the route that exposes the same data.
+TokenScope RequiredScopeForWait(WaitCondition condition);
 
 class WaitRegistry {
 public:

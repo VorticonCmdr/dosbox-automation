@@ -6,6 +6,7 @@
 #include "webserver/private/auth.h"
 #include "webserver/webserver.h"
 
+#include <chrono>
 #include <optional>
 #include <set>
 #include <string>
@@ -27,10 +28,13 @@ using Webserver::IsIpv4Literal;
 using Webserver::IsLoopbackBindAddress;
 using Webserver::IsPublicApiPath;
 using Webserver::IsPublicDocPath;
+using Webserver::LogThrottle;
+using Webserver::MaxLoggedRequestTextLen;
 using Webserver::McpProtocol;
 using Webserver::OriginVerdict;
 using Webserver::ParseHostHeader;
 using Webserver::SameOriginsFor;
+using Webserver::SanitizeForLog;
 
 namespace {
 
@@ -849,6 +853,120 @@ TEST(WebserverBindAddress, RejectsTrickyVariants)
 	EXPECT_FALSE(IsLoopbackBindAddress(" 127.0.0.1"));
 	EXPECT_FALSE(IsLoopbackBindAddress("127.0.0.2"));
 	EXPECT_FALSE(IsLoopbackBindAddress("[::1]"));
+}
+
+TEST(WebserverLogSanitize, PlainTextPassesThrough)
+{
+	EXPECT_EQ(SanitizeForLog("localhost:8386"), "localhost:8386");
+	EXPECT_EQ(SanitizeForLog(""), "");
+	EXPECT_EQ(SanitizeForLog(" ~"), " ~");
+}
+
+// A Host header with a newline would otherwise put a second, forged
+// line in the log.
+TEST(WebserverLogSanitize, LineBreaksCannotForgeALogLine)
+{
+	const auto clean = SanitizeForLog("evil\r\nWEBSERVER: Token written to /tmp/x");
+	EXPECT_EQ(clean.find('\r'), std::string::npos);
+	EXPECT_EQ(clean.find('\n'), std::string::npos);
+	EXPECT_EQ(clean, "evil??WEBSERVER: Token written to /tmp/x");
+}
+
+// ESC starts the sequences that recolor, retitle or clear a terminal
+TEST(WebserverLogSanitize, TerminalEscapeSequencesAreDefused)
+{
+	EXPECT_EQ(SanitizeForLog("\x1b[2J\x1b]0;owned\x07"), "?[2J?]0;owned?");
+	EXPECT_EQ(SanitizeForLog("a\tb\x7f"
+	                         "c\b"),
+	          "a?b?c?");
+}
+
+TEST(WebserverLogSanitize, NulAndHighBytesAreReplaced)
+{
+	EXPECT_EQ(SanitizeForLog(std::string("a\0b", 3)), "a?b");
+	// UTF-8 for U+202E, the right-to-left override
+	EXPECT_EQ(SanitizeForLog("\xe2\x80\xae"
+	                         "txt"),
+	          "???txt");
+	EXPECT_EQ(SanitizeForLog("\xff\x80"), "??");
+}
+
+TEST(WebserverLogSanitize, LongTextIsCutOff)
+{
+	const std::string huge(8192, 'A');
+	const auto clean = SanitizeForLog(huge);
+	EXPECT_EQ(clean, std::string(MaxLoggedRequestTextLen, 'A') + "...");
+
+	const std::string exact(MaxLoggedRequestTextLen, 'B');
+	EXPECT_EQ(SanitizeForLog(exact), exact);
+
+	EXPECT_EQ(SanitizeForLog("abcdef", 3), "abc...");
+	EXPECT_EQ(SanitizeForLog("abc", 0), "...");
+}
+
+TEST(WebserverLogSanitize, FormatSpecifiersStayLiteral)
+{
+	EXPECT_EQ(SanitizeForLog("%s%n%x"), "%s%n%x");
+}
+
+using namespace std::chrono_literals;
+
+TEST(WebserverLogThrottle, LetsTheBudgetThroughThenGoesQuiet)
+{
+	LogThrottle throttle(3, 1s);
+	const auto start = LogThrottle::Clock::time_point() + 1h;
+
+	for (int i = 0; i < 3; ++i) {
+		const auto dropped = throttle.Admit(start + i * 1ms);
+		ASSERT_TRUE(dropped.has_value());
+		EXPECT_EQ(*dropped, 0);
+	}
+	EXPECT_FALSE(throttle.Admit(start + 10ms).has_value());
+	EXPECT_FALSE(throttle.Admit(start + 999ms).has_value());
+}
+
+TEST(WebserverLogThrottle, NextWindowReportsWhatWasDropped)
+{
+	LogThrottle throttle(2, 1s);
+	const auto start = LogThrottle::Clock::time_point() + 1h;
+
+	EXPECT_TRUE(throttle.Admit(start).has_value());
+	EXPECT_TRUE(throttle.Admit(start).has_value());
+	for (int i = 0; i < 1000; ++i) {
+		EXPECT_FALSE(throttle.Admit(start + 500ms).has_value());
+	}
+
+	const auto dropped = throttle.Admit(start + 1s);
+	ASSERT_TRUE(dropped.has_value());
+	EXPECT_EQ(*dropped, 1000);
+
+	// Reported once, not again
+	const auto next = throttle.Admit(start + 1s);
+	ASSERT_TRUE(next.has_value());
+	EXPECT_EQ(*next, 0);
+}
+
+// A flood that never pauses still gets no more than the budget in any
+// window.
+TEST(WebserverLogThrottle, SustainedFloodStaysWithinTheBudget)
+{
+	LogThrottle throttle(5, 1s);
+	const auto start = LogThrottle::Clock::time_point() + 1h;
+
+	int num_admitted = 0;
+	for (int ms = 0; ms < 10000; ++ms) {
+		if (throttle.Admit(start + ms * 1ms)) {
+			++num_admitted;
+		}
+	}
+	EXPECT_EQ(num_admitted, 50);
+}
+
+TEST(WebserverLogThrottle, ZeroBudgetAdmitsNothing)
+{
+	LogThrottle throttle(0, 1s);
+	EXPECT_FALSE(throttle.Admit().has_value());
+	EXPECT_FALSE(throttle.Admit().has_value());
 }
 
 } // namespace

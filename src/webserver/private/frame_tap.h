@@ -12,6 +12,7 @@
 #include <condition_variable>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 
 namespace Webserver {
@@ -21,6 +22,17 @@ enum class FrameSource : uint8_t { Raw, Rendered };
 // Parses the frame endpoint's "mode" parameter. Empty selects Raw.
 // Throws std::invalid_argument on anything else.
 FrameSource ParseFrameSource(const std::string& value);
+
+// Callers inside RequestAndWait at once, the one being served included.
+// Each can hold an httplib worker for its full timeout while nothing is
+// presented, so the number has to stay well below the worker count.
+constexpr int MaxFrameTapCallers = 4;
+
+// Thrown by RequestAndWait when MaxFrameTapCallers are already inside
+class TooManyFrameRequests : public std::runtime_error {
+public:
+	using std::runtime_error::runtime_error;
+};
 
 // One-shot handoff of a rendered (post-shader) frame from the present
 // path to a waiting webserver request. The present thread's cost while
@@ -36,8 +48,16 @@ public:
 	// Webserver thread. Blocks until a frame is delivered or the
 	// timeout elapses. The returned image is owned by the caller,
 	// stored top-down, and must be free()d. Concurrent callers are
-	// serialized; each gets its own frame.
+	// serialized; each gets its own frame. The timeout runs from the
+	// call, so time spent queued behind other callers counts. Throws
+	// TooManyFrameRequests instead of queuing a caller past
+	// MaxFrameTapCallers. Returns nullopt at once after Shutdown().
 	std::optional<RenderedImage> RequestAndWait(std::chrono::milliseconds timeout);
+
+	// Any thread. Wakes every caller of RequestAndWait and makes later
+	// calls return immediately. There is no way back: it is for the
+	// webserver's teardown, after which nothing presents frames.
+	void Shutdown();
 
 	// Present thread. Cheap check whether a request is pending.
 	bool IsRequested() const;
@@ -48,10 +68,13 @@ public:
 	void Deliver(const RenderedImage& image);
 
 private:
-	std::mutex request_serializer        = {};
 	std::mutex state_mutex               = {};
+	std::condition_variable turn_cv      = {};
 	std::condition_variable delivered_cv = {};
 	std::atomic<bool> requested          = false;
+	int num_callers                      = 0;
+	bool is_request_in_flight            = false;
+	bool is_shut_down                    = false;
 	bool has_frame                       = false;
 	RenderedImage frame                  = {};
 };

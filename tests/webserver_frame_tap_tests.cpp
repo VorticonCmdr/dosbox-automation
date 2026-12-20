@@ -6,14 +6,18 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <thread>
+#include <vector>
 
 using namespace std::chrono_literals;
 using Webserver::FrameSource;
+using Webserver::MaxFrameTapCallers;
 using Webserver::ParseFrameSource;
 using Webserver::RenderedFrameTap;
+using Webserver::TooManyFrameRequests;
 
 namespace {
 
@@ -212,6 +216,99 @@ TEST(RenderedFrameTap, ConcurrentRequestsBothGetFrames)
 	producer.join();
 
 	EXPECT_EQ(received, 2);
+}
+
+// Against a paused emulator nothing is ever delivered. The queued
+// callers used to start their own full timeout only once the one ahead
+// had given up, so three of them took three timeouts.
+TEST(RenderedFrameTap, TimeSpentQueuedCountsAgainstTheTimeout)
+{
+	RenderedFrameTap tap;
+	constexpr auto Timeout   = 300ms;
+	constexpr int NumCallers = 3;
+
+	const auto start = std::chrono::steady_clock::now();
+	std::vector<std::thread> callers;
+	std::atomic<int> num_empty{0};
+	for (int i = 0; i < NumCallers; ++i) {
+		callers.emplace_back([&] {
+			if (!tap.RequestAndWait(Timeout).has_value()) {
+				++num_empty;
+			}
+		});
+	}
+	for (auto& t : callers) {
+		t.join();
+	}
+	const auto elapsed = std::chrono::steady_clock::now() - start;
+
+	EXPECT_EQ(num_empty, NumCallers);
+	EXPECT_GE(elapsed, Timeout);
+	EXPECT_LT(elapsed, 2 * Timeout);
+	EXPECT_FALSE(tap.IsRequested());
+}
+
+TEST(RenderedFrameTap, CallerPastTheCapIsRefusedWithoutBlocking)
+{
+	RenderedFrameTap tap;
+	std::vector<std::thread> blockers;
+	for (int i = 0; i < MaxFrameTapCallers; ++i) {
+		blockers.emplace_back([&] { tap.RequestAndWait(5000ms); });
+	}
+	std::this_thread::sleep_for(100ms);
+
+	const auto start = std::chrono::steady_clock::now();
+	EXPECT_THROW(tap.RequestAndWait(5000ms), TooManyFrameRequests);
+	EXPECT_LT(std::chrono::steady_clock::now() - start, 1000ms);
+
+	tap.Shutdown();
+	for (auto& t : blockers) {
+		t.join();
+	}
+}
+
+TEST(RenderedFrameTap, SlotIsFreedWhenACallerLeaves)
+{
+	RenderedFrameTap tap;
+	for (int i = 0; i < MaxFrameTapCallers * 2; ++i) {
+		EXPECT_FALSE(tap.RequestAndWait(1ms).has_value());
+	}
+}
+
+TEST(RenderedFrameTap, ShutdownWakesTheServedAndTheQueuedCaller)
+{
+	RenderedFrameTap tap;
+	std::atomic<int> num_empty{0};
+	auto requester = [&] {
+		if (!tap.RequestAndWait(30000ms).has_value()) {
+			++num_empty;
+		}
+	};
+	std::thread a(requester);
+	std::thread b(requester);
+	std::this_thread::sleep_for(50ms);
+
+	const auto start = std::chrono::steady_clock::now();
+	tap.Shutdown();
+	a.join();
+	b.join();
+
+	EXPECT_LT(std::chrono::steady_clock::now() - start, 5000ms);
+	EXPECT_EQ(num_empty, 2);
+	EXPECT_FALSE(tap.IsRequested());
+}
+
+// A request that slipped past the server's shutdown check must not park
+// after the wake-up already went out.
+TEST(RenderedFrameTap, ShutdownIsStickyForLaterCallers)
+{
+	RenderedFrameTap tap;
+	tap.Shutdown();
+
+	const auto start = std::chrono::steady_clock::now();
+	EXPECT_FALSE(tap.RequestAndWait(30000ms).has_value());
+	EXPECT_LT(std::chrono::steady_clock::now() - start, 5000ms);
+	EXPECT_FALSE(tap.IsRequested());
 }
 
 } // namespace

@@ -3,10 +3,12 @@
 //
 
 #include "webserver/bridge.h"
+#include "webserver/private/frame_tap.h"
 #include "webserver/webserver.h"
 
 #include <gtest/gtest.h>
 #include <stdexcept>
+#include <vector>
 
 #include "libs/json/json.h"
 
@@ -36,14 +38,59 @@ TEST(ClassifyExceptionTest, InvalidArgumentEchoesMessageAsBadRequest)
 	EXPECT_FALSE(info.retryable);
 }
 
-TEST(ClassifyExceptionTest, OutOfRangeEchoesMessageAsBadRequest)
+TEST(ClassifyExceptionTest, RequestOutOfRangeEchoesMessageAsBadRequest)
 {
-	auto ep = std::make_exception_ptr(
-	        std::out_of_range("Address range exceeds emulated memory size"));
+	auto ep         = std::make_exception_ptr(Webserver::RequestOutOfRange(
+	        "Address range exceeds emulated memory size"));
 	const auto info = ClassifyException(ep);
 	EXPECT_EQ(info.status, httplib::StatusCode::BadRequest_400);
 	EXPECT_EQ(info.message, "Address range exceeds emulated memory size");
 	EXPECT_EQ(info.code, "out_of_range");
+	EXPECT_FALSE(info.retryable);
+}
+
+// What .at() throws on a bug. libstdc++ and libc++ put the container
+// type and the index in the text, which is nothing a caller should see
+// and not their fault either.
+TEST(ClassifyExceptionTest, StrayStandardOutOfRangeIsAGenericInternalError)
+{
+	auto ep = [] {
+		try {
+			const std::vector<int> empty;
+			[[maybe_unused]] const auto value = empty.at(7);
+			return std::exception_ptr();
+		} catch (...) {
+			return std::current_exception();
+		}
+	}();
+	ASSERT_TRUE(static_cast<bool>(ep));
+
+	const auto info = ClassifyException(ep);
+	EXPECT_EQ(info.status, httplib::StatusCode::InternalServerError_500);
+	EXPECT_EQ(info.code, "internal_error");
+	EXPECT_EQ(info.message, "Internal server error");
+	EXPECT_EQ(info.message.find("vector"), std::string::npos);
+	EXPECT_FALSE(info.retryable);
+}
+
+TEST(ClassifyExceptionTest, TooManyFrameRequestsIsRetryableTooManyRequests)
+{
+	auto ep = std::make_exception_ptr(Webserver::TooManyFrameRequests(
+	        "Too many concurrent rendered frame requests (max 4)"));
+	const auto info = ClassifyException(ep);
+	EXPECT_EQ(info.status, httplib::StatusCode::TooManyRequests_429);
+	EXPECT_EQ(info.code, "too_many_waiters");
+	EXPECT_TRUE(info.retryable);
+}
+
+TEST(ClassifyExceptionTest, InsufficientScopeIsForbiddenAndNamesTheScope)
+{
+	auto ep = std::make_exception_ptr(
+	        Webserver::InsufficientScope(Webserver::TokenScope::Media));
+	const auto info = ClassifyException(ep);
+	EXPECT_EQ(info.status, httplib::StatusCode::Forbidden_403);
+	EXPECT_EQ(info.code, "insufficient_scope");
+	EXPECT_EQ(info.message, "Token is missing the 'media' scope");
 	EXPECT_FALSE(info.retryable);
 }
 

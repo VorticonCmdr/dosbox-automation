@@ -40,6 +40,8 @@ def test_auth_required_by_default_rejects_unauthenticated_requests(dosbox_e2e):
     instance = dosbox_e2e()
     r = instance.client.get_without_token("/api/v1/status")
     assert r.status_code == 401
+    assert r.headers["WWW-Authenticate"].startswith("Bearer")
+    assert r.json()["error_code"] == "unauthorized"
 
 
 # -----------------------------------------------------------------------

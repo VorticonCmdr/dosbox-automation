@@ -26,8 +26,12 @@ from conftest import (
 )
 
 
-def start_with_token_file(work_dir, use_env_token=False, token_file_setting=True):
+def start_with_token_file(work_dir, use_env_token=False, token_file_setting=True,
+                          planted_files=None):
     """Start DOSBox with webserver_token_file enabled.
+
+    planted_files maps file names to contents; they are written to
+    <config_dir>/webserver before the engine starts.
 
     When use_env_token is False, no DOSBOX_API_TOKEN is set, so the
     server auto-generates a token and writes it to the file.
@@ -63,6 +67,11 @@ def start_with_token_file(work_dir, use_env_token=False, token_file_setting=True
         "HOME": str(work_dir),
         "XDG_CONFIG_HOME": str(work_dir / ".config"),
     }
+
+    for name, contents in (planted_files or {}).items():
+        planted = config_dir / "webserver" / name
+        planted.parent.mkdir(parents=True, exist_ok=True)
+        planted.write_text(contents)
 
     if use_env_token:
         token = secrets.token_hex(32)
@@ -156,6 +165,57 @@ def test_token_file_permissions(tmp_path):
         inst.shutdown()
 
 
+def test_token_dir_holds_no_temp_file(tmp_path):
+    """The token goes through a temp file; none may be left next to it."""
+    work_dir = tmp_path / "temp-test"
+    inst, _ = start_with_token_file(work_dir)
+
+    token_dir = expected_config_dir(work_dir) / "webserver"
+
+    try:
+        assert [p.name for p in token_dir.iterdir()] == ["api_token"]
+    finally:
+        inst.shutdown()
+
+
+# -----------------------------------------------------------------------
+# A page in the config directory never stands in for a bundled one
+# -----------------------------------------------------------------------
+
+def test_config_dir_page_is_not_served_without_token(tmp_path):
+    """The documentation paths are public. A file of the same name in
+    the config directory must not be what an anonymous request gets,
+    and other files there stay behind the token."""
+    marker = "PLANTED-IN-CONFIG-DIR"
+    public_names = ["index.html", "control.html", "debugger.html",
+                    "api.html", "openapi.json", "style-index.css",
+                    "swagger-ui.css", "swagger-ui-bundle.js"]
+    planted = {name: marker for name in public_names}
+    planted["notes.html"] = marker
+
+    work_dir = tmp_path / "shadow-test"
+    inst, token = start_with_token_file(work_dir, planted_files=planted)
+
+    try:
+        for path in ["/"] + ["/" + name for name in public_names]:
+            r = inst.client.get_without_token(path)
+            assert marker not in r.text, path
+            assert r.status_code in (200, 401), path
+
+        r = inst.client.get_without_token("/notes.html")
+        assert r.status_code == 401
+
+        r = requests.get(
+            f"{inst.client.base_url}/notes.html",
+            headers={"Authorization": f"Bearer {token}", "Host": "127.0.0.1"},
+            timeout=5,
+        )
+        assert r.status_code == 200
+        assert marker in r.text
+    finally:
+        inst.shutdown()
+
+
 # -----------------------------------------------------------------------
 # Token from file authenticates API calls
 # -----------------------------------------------------------------------
@@ -177,6 +237,7 @@ def test_token_from_file_authenticates(tmp_path):
             timeout=5,
         )
         assert bad.status_code == 401
+        assert bad.headers["WWW-Authenticate"].startswith("Bearer")
     finally:
         inst.shutdown()
 

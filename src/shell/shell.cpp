@@ -5,6 +5,7 @@
 
 #include "shell/shell.h"
 
+#include <atomic>
 #include <cstdarg>
 #include <cstdlib>
 #include <cstring>
@@ -424,7 +425,9 @@ void DOS_Shell::RunBatchFile()
 	}
 }
 
-static bool is_shell_running = false;
+// Both are read by the webserver's status routes on HTTP threads
+static std::atomic<bool> is_shell_running   = false;
+static std::atomic<bool> is_shell_at_prompt = false;
 
 void DOS_Shell::Run()
 {
@@ -479,7 +482,13 @@ void DOS_Shell::Run()
 			if (echo) {
 				ShowPrompt();
 			}
+			// Scoped to the read alone: whatever the line
+			// starts, a program or an internal command, runs
+			// in ParseLine with the flag down again. A nested
+			// COMMAND.COM raises it for its own prompt.
+			is_shell_at_prompt = true;
 			InputCommand(input_line);
+			is_shell_at_prompt = false;
 			ParseLine(input_line);
 		}
 	}
@@ -488,6 +497,11 @@ void DOS_Shell::Run()
 bool SHELL_IsRunning()
 {
 	return is_shell_running;
+}
+
+bool SHELL_IsAtPrompt()
+{
+	return is_shell_at_prompt;
 }
 
 void DOS_Shell::SyntaxError()

@@ -4,6 +4,7 @@
 #ifndef DOSBOX_SDLMAIN_H
 #define DOSBOX_SDLMAIN_H
 
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -96,7 +97,8 @@ struct SDL_Block {
 	float dpi_scale    = 1.0f;
 	bool is_fullscreen = false;
 
-	bool is_paused           = false;
+	// Also read by GFX_IsPaused() from the webserver's HTTP threads
+	std::atomic<bool> is_paused = false;
 	bool mute_when_inactive  = false;
 	bool pause_when_inactive = false;
 

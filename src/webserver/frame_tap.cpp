@@ -6,6 +6,7 @@
 
 #include <cstring>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace Webserver {
@@ -56,20 +57,57 @@ RenderedFrameTap::~RenderedFrameTap()
 std::optional<RenderedImage> RenderedFrameTap::RequestAndWait(
         const std::chrono::milliseconds timeout)
 {
-	// One request in flight at a time; a concurrent caller queues up
-	// here and issues its own request afterwards
-	std::lock_guard serialize(request_serializer);
+	const auto deadline = std::chrono::steady_clock::now() + timeout;
 
 	std::unique_lock lock(state_mutex);
-	has_frame = false;
-	requested = true;
 
-	const bool got = delivered_cv.wait_for(lock, timeout, [&] {
-		return has_frame;
+	if (is_shut_down) {
+		return std::nullopt;
+	}
+	if (num_callers >= MaxFrameTapCallers) {
+		throw TooManyFrameRequests(
+		        "Too many concurrent rendered frame requests (max " +
+		        std::to_string(MaxFrameTapCallers) + ")");
+	}
+
+	// Runs before the lock is released, on every way out
+	struct CallerSlot {
+		int& count;
+		explicit CallerSlot(int& count) : count(count)
+		{
+			++count;
+		}
+		~CallerSlot()
+		{
+			--count;
+		}
+	};
+	const CallerSlot slot(num_callers);
+
+	// One request in flight at a time; a concurrent caller queues up
+	// here and issues its own request afterwards. The queue shares the
+	// caller's deadline: a mutex here would let a caller that was
+	// promised two seconds sit behind three others for eight.
+	turn_cv.wait_until(lock, deadline, [&] {
+		return !is_request_in_flight || is_shut_down;
 	});
-	requested      = false;
+	if (is_request_in_flight || is_shut_down) {
+		return std::nullopt;
+	}
 
-	if (!got) {
+	is_request_in_flight = true;
+	has_frame            = false;
+	requested            = true;
+
+	delivered_cv.wait_until(lock, deadline, [&] {
+		return has_frame || is_shut_down;
+	});
+
+	requested            = false;
+	is_request_in_flight = false;
+	turn_cv.notify_one();
+
+	if (!has_frame) {
 		return std::nullopt;
 	}
 
@@ -77,6 +115,16 @@ std::optional<RenderedImage> RenderedFrameTap::RequestAndWait(
 	auto result = frame;
 	frame       = {};
 	return result;
+}
+
+void RenderedFrameTap::Shutdown()
+{
+	{
+		const std::lock_guard lock(state_mutex);
+		is_shut_down = true;
+	}
+	turn_cv.notify_all();
+	delivered_cv.notify_all();
 }
 
 bool RenderedFrameTap::IsRequested() const

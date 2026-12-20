@@ -12,6 +12,7 @@
 #include <limits>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
@@ -45,7 +46,7 @@ constexpr auto EngineName = "dosbox-automation";
 // item (4.2, closing the negotiation loop itself: dosbox/info finally
 // sends this field, GET /api/v1/hello is implemented for the first time)
 // is 1.14.0 - see PROTOCOL.md's changelog entry of the same number.
-constexpr auto McpProtocol = "1.15";
+constexpr auto McpProtocol = "1.16";
 
 // httplib::Server::set_payload_max_length's cap, applied to every request
 // body regardless of route. Named so the capability descriptor
@@ -100,6 +101,23 @@ static T num_param(const httplib::Request& req, Source src, const std::string& n
 }
 
 void send_json(httplib::Response& res, const nlohmann::json& j);
+
+// The JSON error shape every non-2xx answer uses. `error` is a plain
+// string (the pre-1.5 shape callers already parse); `error_code` and
+// `retryable` let a caller branch without parsing the message.
+void send_error(httplib::Response& res, httplib::StatusCode status,
+                const std::string& message, const std::string& code,
+                bool retryable = false);
+
+// For a handler that rejects a request because an address or range in
+// it lies outside what the machine has. Becomes a 400 with the message
+// echoed. A bare std::out_of_range is not treated that way: it is what
+// .at() and the string functions throw on a bug, and its text is not
+// written for callers.
+class RequestOutOfRange : public std::out_of_range {
+public:
+	using std::out_of_range::out_of_range;
+};
 
 // True when a request may bypass the bearer-token check: a GET/HEAD for one of
 // the fixed documentation assets (landing page, API explorer, openapi spec,
@@ -182,6 +200,22 @@ void SetGrantedTokenScopes(std::optional<std::set<TokenScope>> scopes);
 // their own required scope before doing anything, the same way an
 // equivalent REST route would be checked by RequiredScopeFor.
 bool ScopeAllowed(TokenScope scope);
+
+// Thrown by RequireScope. Becomes the same 403 insufficient_scope answer
+// the pre-routing handler gives for a route the token does not cover.
+class InsufficientScope : public std::runtime_error {
+public:
+	explicit InsufficientScope(TokenScope scope);
+
+	TokenScope scope = TokenScope::Read;
+};
+
+// For handlers whose required scope depends on the request body, which
+// the pre-routing handler never sees: POST /api/v1/wait observes
+// different things depending on "for", and a batch may or may not hand
+// data back. Call once the body is parsed and before doing any work.
+// Throws InsufficientScope unless ScopeAllowed(scope).
+void RequireScope(TokenScope scope);
 
 // The JSON error shape and HTTP status a caught exception maps to.
 // `message` stays a plain, caller-facing string; `code` and `retryable`

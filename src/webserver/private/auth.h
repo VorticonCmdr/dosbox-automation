@@ -5,8 +5,10 @@
 #ifndef DOSBOX_WEBSERVER_AUTH_H
 #define DOSBOX_WEBSERVER_AUTH_H
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <string>
@@ -371,6 +373,76 @@ inline OriginVerdict CheckRequestOrigin(const std::optional<std::string>& origin
 	}
 	return OriginVerdict::Allowed;
 }
+
+// Request data headed for the log. A Host header or path can be several
+// kilobytes of anything, including newlines that would forge extra log
+// lines and escape sequences that a terminal would act on. Keeps
+// printable ASCII, turns every other byte into '?', and cuts the text
+// off after max_len characters.
+constexpr size_t MaxLoggedRequestTextLen = 64;
+
+inline std::string SanitizeForLog(const std::string_view text,
+                                  const size_t max_len = MaxLoggedRequestTextLen)
+{
+	constexpr std::string_view Ellipsis = "...";
+
+	const auto kept = text.substr(0, max_len);
+	std::string clean(kept);
+	for (auto& c : clean) {
+		if (c < ' ' || c > '~') {
+			c = '?';
+		}
+	}
+	if (kept.size() < text.size()) {
+		clean += Ellipsis;
+	}
+	return clean;
+}
+
+// Caps how often one kind of message reaches the log. Anyone who can
+// reach the port can make the server reject requests as fast as it
+// accepts connections, and each rejection used to log a line.
+class LogThrottle {
+public:
+	using Clock = std::chrono::steady_clock;
+
+	LogThrottle(const int max_per_window, const Clock::duration window)
+	        : max_per_window(max_per_window),
+	          window(window)
+	{}
+
+	// nullopt when the caller should stay quiet. Otherwise the number
+	// of messages dropped since the last one that was let through, for
+	// the caller to mention.
+	std::optional<int64_t> Admit(const Clock::time_point now = Clock::now())
+	{
+		const std::lock_guard lock(mutex);
+
+		if (!has_window || now - window_start >= window) {
+			has_window    = true;
+			window_start  = now;
+			num_in_window = 0;
+		}
+		if (num_in_window >= max_per_window) {
+			++num_suppressed;
+			return std::nullopt;
+		}
+		++num_in_window;
+		const auto dropped = num_suppressed;
+		num_suppressed     = 0;
+		return dropped;
+	}
+
+private:
+	const int max_per_window     = 0;
+	const Clock::duration window = {};
+
+	std::mutex mutex               = {};
+	bool has_window                = false;
+	Clock::time_point window_start = {};
+	int num_in_window              = 0;
+	int64_t num_suppressed         = 0;
+};
 
 } // namespace Webserver
 
