@@ -9,6 +9,8 @@
 
 #include "json/json.h"
 
+#include <stdexcept>
+
 using json = nlohmann::json;
 using httplib::Request, httplib::Response;
 
@@ -63,6 +65,11 @@ void BacktraceCommand::Get(const Request& req, Response& res)
 	// magnitude as MaxDisassembleCount single-call decodes) - same
 	// raised deadline.
 	cmd.WaitForCompletion(2000);
+	// Execute() reports nothing itself: this is an exception the Bridge
+	// caught, and its text stays out of the response (generic 500).
+	if (!cmd.error.empty()) {
+		throw std::runtime_error(cmd.error);
+	}
 
 	json list = json::array();
 	for (const auto& f : cmd.frames) {

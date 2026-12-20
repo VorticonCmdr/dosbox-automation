@@ -11,13 +11,12 @@
 // Call-stack walking, available unconditionally (not gated behind
 // C_DEBUGGER - same reasoning as debugger_disasm.h: walking SS:BP and
 // decoding bytes to confirm a call site has nothing to do with breakpoints
-// or single-stepping). Real-mode-style segment:offset throughout
-// (seg << 4 + offset), matching every other debug/* route this session
-// added (execute/interrupt/memory breakpoints, disassemble) - no
-// protected-mode GDT resolution. In genuine protected mode (not vm86) a
-// segment value isn't paragraph-relative at all, so both the addresses
-// this walks and its own bounds checking would be wrong; treat results
-// as unreliable there, same as every other route in this area.
+// or single-stepping). The stack and near frames resolve through the
+// live SS and CS bases, so they are right in every CPU mode. A far frame's
+// segment (read off the stack at a far return) can only be taken as a
+// real-mode paragraph (seg << 4): there is no telling which descriptor
+// table a selector found on the stack belongs to, so in protected mode
+// everything above a far frame is unreliable.
 //
 // This is inherently a heuristic, best-effort feature (see mcp-plan.md
 // 2.7): DOS real-mode code is full of hand-written asm, interrupt
@@ -53,6 +52,11 @@ struct DebugStackFrame {
 	// routines, and far calls (deliberately not chased - see
 	// debugger_backtrace.cpp). A false frame's segment is a same-segment
 	// guess, propagated from its caller, and may be wrong.
+	//
+	// Frame 1 is also false when its call site is confirmed but there
+	// are signs that BP is not the frame of the routine at the PC (a
+	// routine without a frame leaves BP at its caller's), since the
+	// frame is then the caller's caller.
 	bool high_confidence = false;
 };
 
@@ -65,6 +69,11 @@ struct DebugBacktrace {
 // (frame 0 is always the live position; max_frames == 0 returns no
 // frames at all). Runs entirely within the caller's own Bridge Command -
 // reads live CPU/memory state directly, does not queue one itself.
+//
+// Where the instruction at CS:EIP shows that BP is not this routine's
+// frame yet or any more (its first instruction, between `push bp` and
+// `mov bp, sp`, at its ret), frame 1 is read off the top of the stack
+// instead and the BP chain continues from there.
 DebugBacktrace DEBUG_Backtrace(uint32_t max_frames);
 
 #endif // DOSBOX_DEBUGGER_BACKTRACE_H
