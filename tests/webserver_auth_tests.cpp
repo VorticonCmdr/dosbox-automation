@@ -14,16 +14,23 @@
 
 #include "json/json.h"
 
-using Webserver::AllowedOrigins;
+using Webserver::AcceptedHost;
+using Webserver::BuildHostPolicy;
 using Webserver::CheckRequestOrigin;
 using Webserver::ConstantTimeEquals;
 using Webserver::ControlHandlers;
 using Webserver::EngineName;
+using Webserver::HostAuthority;
+using Webserver::HostPolicy;
+using Webserver::IsBracketedIpv6Literal;
+using Webserver::IsIpv4Literal;
 using Webserver::IsLoopbackBindAddress;
 using Webserver::IsPublicApiPath;
 using Webserver::IsPublicDocPath;
 using Webserver::McpProtocol;
 using Webserver::OriginVerdict;
+using Webserver::ParseHostHeader;
+using Webserver::SameOriginsFor;
 
 namespace {
 
@@ -105,15 +112,310 @@ TEST(WebserverAuth, EmbeddedNullBytesCompared)
 	EXPECT_TRUE(ConstantTimeEquals(a, c));
 }
 
+// -- Host header check --
+
+bool accepts(const HostPolicy& policy, const std::optional<std::string>& host)
+{
+	return AcceptedHost(host, policy).has_value();
+}
+
+TEST(WebserverHost, ParsesHostnameAndPort)
+{
+	EXPECT_EQ(ParseHostHeader("localhost:8386"),
+	          (HostAuthority{"localhost", 8386}));
+	EXPECT_EQ(ParseHostHeader("localhost"),
+	          (HostAuthority{"localhost", std::nullopt}));
+	EXPECT_EQ(ParseHostHeader("127.0.0.1:1"), (HostAuthority{"127.0.0.1", 1}));
+	EXPECT_EQ(ParseHostHeader("[::1]:65535"), (HostAuthority{"[::1]", 65535}));
+	EXPECT_EQ(ParseHostHeader("[fd00::5]"),
+	          (HostAuthority{"[fd00::5]", std::nullopt}));
+	EXPECT_EQ(ParseHostHeader("my-box_2.lan:80"),
+	          (HostAuthority{"my-box_2.lan", 80}));
+}
+
+TEST(WebserverHost, HostnameIsLowercased)
+{
+	EXPECT_EQ(ParseHostHeader("LocalHost:8386"),
+	          (HostAuthority{"localhost", 8386}));
+	EXPECT_EQ(ParseHostHeader("[FD00::A]:8386"),
+	          (HostAuthority{"[fd00::a]", 8386}));
+}
+
+TEST(WebserverHost, MalformedHostRejected)
+{
+	for (const auto* host : {"",
+	                         ":8386",
+	                         "localhost:",
+	                         "localhost:0",
+	                         "localhost:65536",
+	                         "localhost:08386",
+	                         "localhost:+8386",
+	                         "localhost:-1",
+	                         "localhost:8386x",
+	                         "localhost:83 86",
+	                         "localhost:999999999999999999999",
+	                         "localhost:8386:8386",
+	                         "localhost.",
+	                         "localhost.:8386",
+	                         ".localhost",
+	                         "127.0.0.1.:8386",
+	                         " localhost",
+	                         "localhost ",
+	                         "local host",
+	                         "localhost\t",
+	                         "localhost,evil.example",
+	                         "localhost/",
+	                         "localhost/index.html",
+	                         "localhost?x",
+	                         "localhost#x",
+	                         "localhost\\evil.example",
+	                         "http://localhost",
+	                         "user@localhost",
+	                         "user:pw@localhost:8386",
+	                         "localhost:8386@evil.example",
+	                         "localhost@evil.example:8386",
+	                         "::1",
+	                         "::1:8386",
+	                         "fd00::5",
+	                         "[::1",
+	                         "::1]",
+	                         "[]",
+	                         "[]:8386",
+	                         "[:]",
+	                         "[::1]8386",
+	                         "[::1]]:8386",
+	                         "[[::1]]",
+	                         "[::1]:",
+	                         "[::1%25lo0]:8386",
+	                         "[::1%lo0]",
+	                         "[localhost]",
+	                         "[127.0.0.1]",
+	                         "[::g]",
+	                         "[::1]evil.example",
+	                         "[::1].evil.example:8386",
+	                         "l\xc3\xb6"
+	                         "calhost",
+	                         "*"}) {
+		EXPECT_FALSE(ParseHostHeader(host).has_value()) << host;
+	}
+
+	const std::string embedded_null("localhost\0:8386", 15);
+	EXPECT_FALSE(ParseHostHeader(embedded_null).has_value());
+	const std::string null_then_name("localhost\0.evil.example", 23);
+	EXPECT_FALSE(ParseHostHeader(null_then_name).has_value());
+
+	EXPECT_FALSE(ParseHostHeader(std::string(300, 'a')).has_value());
+}
+
+TEST(WebserverHost, Ipv4LiteralIsStrictDottedQuad)
+{
+	for (const auto* host :
+	     {"127.0.0.1", "0.0.0.0", "192.168.1.5", "255.255.255.255"}) {
+		EXPECT_TRUE(IsIpv4Literal(host)) << host;
+	}
+	// A name that only looks numeric must not pass for an address
+	for (const auto* host : {"",
+	                         "127.0.0",
+	                         "127.0.0.1.2",
+	                         "127.0.0.256",
+	                         "127.0.0.01",
+	                         "127.0.0.",
+	                         ".127.0.0.1",
+	                         "127..0.1",
+	                         "0x7f.0.0.1",
+	                         "2130706433",
+	                         "127.0.0.1a",
+	                         "127.0.0.1.evil.example",
+	                         "1.2.3.example",
+	                         "1.2.3.4444",
+	                         "-1.2.3.4",
+	                         "1.2.3.+4"}) {
+		EXPECT_FALSE(IsIpv4Literal(host)) << host;
+	}
+}
+
+TEST(WebserverHost, Ipv6LiteralNeedsBracketsAndColons)
+{
+	for (const auto* host :
+	     {"[::]", "[::1]", "[fd00::5]", "[::ffff:192.168.1.5]", "[2001:db8:0:0:0:0:0:1]"}) {
+		EXPECT_TRUE(IsBracketedIpv6Literal(host)) << host;
+	}
+	for (const auto* host : {"",
+	                         "::1",
+	                         "[]",
+	                         "[:]",
+	                         "[1]",
+	                         "[::1",
+	                         "::1]",
+	                         "[::1%lo0]",
+	                         "[evil.example]",
+	                         "[e:vil.example]",
+	                         "[::1]:8386",
+	                         "[FD00::5]"}) {
+		EXPECT_FALSE(IsBracketedIpv6Literal(host)) << host;
+	}
+}
+
+TEST(WebserverHost, LoopbackV4BindAcceptsItselfAndLocalhost)
+{
+	const auto policy = BuildHostPolicy("127.0.0.1");
+	EXPECT_FALSE(policy.accept_ip_literals);
+
+	EXPECT_TRUE(accepts(policy, "127.0.0.1:8386"));
+	EXPECT_TRUE(accepts(policy, "127.0.0.1"));
+	EXPECT_TRUE(accepts(policy, "localhost:8386"));
+	EXPECT_TRUE(accepts(policy, "LOCALHOST:8386"));
+	// The port takes no part in the rebinding defence, and a port
+	// forward changes it
+	EXPECT_TRUE(accepts(policy, "localhost:9000"));
+
+	EXPECT_FALSE(accepts(policy, "[::1]:8386"));
+	EXPECT_FALSE(accepts(policy, "192.168.1.5:8386"));
+	EXPECT_FALSE(accepts(policy, "127.0.0.2:8386"));
+	EXPECT_FALSE(accepts(policy, "0.0.0.0:8386"));
+}
+
+TEST(WebserverHost, LoopbackV6BindAcceptsBracketedForm)
+{
+	const auto policy = BuildHostPolicy("::1");
+	EXPECT_EQ(policy.hostnames, (std::set<std::string>{"[::1]", "localhost"}));
+
+	EXPECT_TRUE(accepts(policy, "[::1]:8386"));
+	EXPECT_TRUE(accepts(policy, "[::1]"));
+	EXPECT_TRUE(accepts(policy, "localhost:8386"));
+	EXPECT_FALSE(accepts(policy, "::1"));
+	EXPECT_FALSE(accepts(policy, "::1:8386"));
+	EXPECT_FALSE(accepts(policy, "[::2]:8386"));
+	EXPECT_FALSE(accepts(policy, "127.0.0.1:8386"));
+}
+
+TEST(WebserverHost, LocalhostBindAcceptsBothLoopbackFamilies)
+{
+	const auto policy = BuildHostPolicy("localhost");
+	EXPECT_TRUE(accepts(policy, "localhost:8386"));
+	EXPECT_TRUE(accepts(policy, "127.0.0.1:8386"));
+	EXPECT_TRUE(accepts(policy, "[::1]:8386"));
+	EXPECT_FALSE(accepts(policy, "192.168.1.5:8386"));
+}
+
+// A non-loopback IPv6 bind used to be stored without brackets, which
+// no Host header can ever match.
+TEST(WebserverHost, Ipv6BindAddressIsBracketed)
+{
+	const auto policy = BuildHostPolicy("FD00::5");
+	EXPECT_EQ(policy.hostnames, (std::set<std::string>{"[fd00::5]"}));
+	EXPECT_FALSE(policy.accept_ip_literals);
+
+	EXPECT_TRUE(accepts(policy, "[fd00::5]:8386"));
+	EXPECT_TRUE(accepts(policy, "[FD00::5]:8386"));
+	EXPECT_FALSE(accepts(policy, "fd00::5"));
+	EXPECT_FALSE(accepts(policy, "[fd00::6]:8386"));
+	EXPECT_FALSE(accepts(policy, "localhost:8386"));
+
+	EXPECT_EQ(BuildHostPolicy("[fd00::5]").hostnames,
+	          (std::set<std::string>{"[fd00::5]"}));
+}
+
+TEST(WebserverHost, SpecificBindAcceptsOnlyThatAddress)
+{
+	const auto policy = BuildHostPolicy("192.168.1.5");
+	EXPECT_TRUE(accepts(policy, "192.168.1.5:8386"));
+	EXPECT_FALSE(accepts(policy, "192.168.1.6:8386"));
+	EXPECT_FALSE(accepts(policy, "localhost:8386"));
+	EXPECT_FALSE(accepts(policy, "127.0.0.1:8386"));
+}
+
+TEST(WebserverHost, BindToANameIsMatchedCaseInsensitively)
+{
+	const auto policy = BuildHostPolicy("MyBox.lan");
+	EXPECT_TRUE(accepts(policy, "mybox.lan:8386"));
+	EXPECT_TRUE(accepts(policy, "MYBOX.LAN:8386"));
+	EXPECT_FALSE(accepts(policy, "mybox.lan.:8386"));
+	EXPECT_FALSE(accepts(policy, "mybox.lan.evil.example:8386"));
+}
+
+// The addresses a wildcard bind is reachable by cannot be listed, so
+// any IP literal passes.
+TEST(WebserverHost, WildcardBindAcceptsIpLiterals)
+{
+	for (const auto* bind_address : {"0.0.0.0", "::"}) {
+		const auto policy = BuildHostPolicy(bind_address);
+		EXPECT_TRUE(policy.accept_ip_literals) << bind_address;
+
+		for (const auto* host : {"192.168.1.5:8386",
+		                         "10.0.0.7",
+		                         "127.0.0.1:8386",
+		                         "[::1]:8386",
+		                         "[fd00::5]:8386",
+		                         "[FE80::1]:8386",
+		                         "localhost:8386",
+		                         "Localhost"}) {
+			EXPECT_TRUE(accepts(policy, host))
+			        << bind_address << " " << host;
+		}
+	}
+}
+
+// DNS rebinding: evil.example is re-pointed at this machine and the
+// browser sends that name. No DNS name other than localhost may pass,
+// however much it resembles an address.
+TEST(WebserverHost, WildcardBindStillRejectsDnsNames)
+{
+	for (const auto* bind_address : {"0.0.0.0", "::"}) {
+		const auto policy = BuildHostPolicy(bind_address);
+
+		for (const auto* host : {"evil.example",
+		                         "evil.example:8386",
+		                         "192.168.1.5.evil.example:8386",
+		                         "192.168.1.5.nip.io:8386",
+		                         "192.168.1.example:8386",
+		                         "192.168.1:8386",
+		                         "192.168.1.5.:8386",
+		                         "192.168.1.256:8386",
+		                         "0x7f.0.0.1:8386",
+		                         "2130706433:8386",
+		                         "localhost.evil.example:8386",
+		                         "localhost.:8386",
+		                         "evil-localhost:8386",
+		                         "192.168.1.5@evil.example",
+		                         "evil.example@192.168.1.5:8386",
+		                         "[evil.example]:8386",
+		                         "[::1].evil.example",
+		                         "fd00::5",
+		                         ""}) {
+			EXPECT_FALSE(accepts(policy, host))
+			        << bind_address << " " << host;
+		}
+	}
+}
+
+TEST(WebserverHost, MissingOrDuplicateHostRejected)
+{
+	for (const auto* bind_address : {"127.0.0.1", "::1", "0.0.0.0", "::"}) {
+		const auto policy = BuildHostPolicy(bind_address);
+		EXPECT_FALSE(accepts(policy, std::nullopt)) << bind_address;
+		// What the handler passes for a header sent twice
+		EXPECT_FALSE(accepts(policy, std::string())) << bind_address;
+	}
+}
+
+TEST(WebserverHost, EmptyBindAddressAcceptsNothing)
+{
+	const auto policy = BuildHostPolicy("");
+	EXPECT_TRUE(policy.hostnames.empty());
+	EXPECT_FALSE(accepts(policy, ""));
+	EXPECT_FALSE(accepts(policy, "localhost"));
+	EXPECT_FALSE(accepts(policy, "127.0.0.1:8386"));
+}
+
 // -- Cross-origin request check (Origin / Sec-Fetch-Site) --
 
 constexpr int TestPort = 8386;
 
-// What setup_security collects for the default 127.0.0.1 bind, plus
-// the IPv6 forms a "::1" bind adds.
-const std::set<std::string> test_hostnames = {"127.0.0.1", "localhost", "::1", "[::1]"};
+using Origins = std::set<std::string>;
 
-const std::set<std::string> test_origins = AllowedOrigins(test_hostnames, TestPort);
+// The request's own Host, as accepted for the default 127.0.0.1 bind
+const Origins test_origins = SameOriginsFor({"127.0.0.1", TestPort}, TestPort);
 
 OriginVerdict check_api(const std::optional<std::string>& origin,
                         const std::optional<std::string>& fetch_site = std::nullopt)
@@ -121,40 +423,99 @@ OriginVerdict check_api(const std::optional<std::string>& origin,
 	return CheckRequestOrigin(origin, fetch_site, test_origins, false);
 }
 
-TEST(WebserverOrigin, AllowedOriginsCarryThePort)
+TEST(WebserverOrigin, SameOriginCarriesTheHostsPort)
 {
-	const std::set<std::string> expected = {"http://127.0.0.1:8386",
-	                                        "http://localhost:8386",
-	                                        "http://[::1]:8386"};
-	EXPECT_EQ(test_origins, expected);
+	EXPECT_EQ(test_origins, Origins{"http://127.0.0.1:8386"});
+	EXPECT_EQ(SameOriginsFor({"localhost", TestPort}, TestPort),
+	          Origins{"http://localhost:8386"});
+	EXPECT_EQ(SameOriginsFor({"[::1]", TestPort}, TestPort),
+	          Origins{"http://[::1]:8386"});
+	// Behind a port forward the browser's port is the one that counts
+	EXPECT_EQ(SameOriginsFor({"localhost", 9000}, TestPort),
+	          Origins{"http://localhost:9000"});
 }
 
-// Browsers leave the port out of the Origin header on port 80.
-TEST(WebserverOrigin, AllowedOriginsOmitDefaultPort)
+// Browsers leave the port out of both Host and Origin on port 80.
+TEST(WebserverOrigin, SameOriginOmitsDefaultPort)
 {
-	const std::set<std::string> expected = {"http://127.0.0.1",
-	                                        "http://localhost"};
-	EXPECT_EQ(AllowedOrigins({"127.0.0.1", "localhost"}, 80), expected);
+	EXPECT_EQ(SameOriginsFor({"localhost", 80}, TestPort),
+	          Origins{"http://localhost"});
+	EXPECT_EQ(SameOriginsFor({"localhost", 80}, 80), Origins{"http://localhost"});
+	EXPECT_EQ(SameOriginsFor({"[::1]", std::nullopt}, 80),
+	          Origins{"http://[::1]"});
 }
 
-TEST(WebserverOrigin, AllowedOriginsSkipEmptyAndUnbracketedIpv6)
+// A Host without a port does not say which port the client used.
+TEST(WebserverOrigin, PortlessHostAlsoMatchesTheListenPort)
 {
-	EXPECT_TRUE(AllowedOrigins({"", "::1", "::"}, TestPort).empty());
+	const auto origins = SameOriginsFor({"127.0.0.1", std::nullopt}, TestPort);
+	EXPECT_EQ(origins, (Origins{"http://127.0.0.1", "http://127.0.0.1:8386"}));
+
+	EXPECT_EQ(CheckRequestOrigin("http://127.0.0.1:8386", std::nullopt, origins, false),
+	          OriginVerdict::Allowed);
+	for (const auto* origin : {"http://127.0.0.1:1",
+	                           "http://127.0.0.1:80",
+	                           "http://localhost:8386",
+	                           "http://127.0.0.1:8386@evil.example",
+	                           "http://evil.example"}) {
+		EXPECT_EQ(CheckRequestOrigin(origin, std::nullopt, origins, false),
+		          OriginVerdict::ForbiddenOrigin)
+		        << origin;
+	}
+}
+
+TEST(WebserverOrigin, SameOriginAllowedForEachHostForm)
+{
+	for (const auto* host : {"127.0.0.1:8386",
+	                         "localhost:8386",
+	                         "[::1]:8386",
+	                         "192.168.1.5:8386",
+	                         "localhost:9000",
+	                         "localhost"}) {
+		const auto authority = ParseHostHeader(host);
+		ASSERT_TRUE(authority.has_value()) << host;
+		const auto origin = std::string("http://") + host;
+		EXPECT_EQ(CheckRequestOrigin(origin,
+		                             "same-origin",
+		                             SameOriginsFor(*authority, TestPort),
+		                             false),
+		          OriginVerdict::Allowed)
+		        << host;
+	}
+}
+
+// Another accepted name is still another origin: a page on
+// localhost:8386 calling 127.0.0.1:8386 is cross-origin.
+TEST(WebserverOrigin, OriginMustMatchTheRequestsOwnHost)
+{
+	const auto own = SameOriginsFor({"localhost", TestPort}, TestPort);
+	for (const auto* origin : {"http://127.0.0.1:8386",
+	                           "http://[::1]:8386",
+	                           "http://localhost:9000",
+	                           "http://localhost"}) {
+		EXPECT_EQ(CheckRequestOrigin(origin, std::nullopt, own, false),
+		          OriginVerdict::ForbiddenOrigin)
+		        << origin;
+	}
+}
+
+// A Host in capitals is accepted, but the origin it yields is the
+// lowercase one a browser sends.
+TEST(WebserverOrigin, MixedCaseHostYieldsLowercaseOrigin)
+{
+	const auto authority = AcceptedHost("LocalHost:8386",
+	                                    BuildHostPolicy("127.0.0.1"));
+	ASSERT_TRUE(authority.has_value());
+	const auto own = SameOriginsFor(*authority, TestPort);
+	EXPECT_EQ(CheckRequestOrigin("http://localhost:8386", std::nullopt, own, false),
+	          OriginVerdict::Allowed);
+	EXPECT_EQ(CheckRequestOrigin("http://LocalHost:8386", std::nullopt, own, false),
+	          OriginVerdict::ForbiddenOrigin);
 }
 
 TEST(WebserverOrigin, NoHeadersAllowed)
 {
 	EXPECT_EQ(check_api(std::nullopt), OriginVerdict::Allowed);
-}
-
-TEST(WebserverOrigin, SameOriginAllowedForEachHostForm)
-{
-	for (const auto* origin :
-	     {"http://127.0.0.1:8386", "http://localhost:8386", "http://[::1]:8386"}) {
-		EXPECT_EQ(check_api(origin), OriginVerdict::Allowed) << origin;
-		EXPECT_EQ(check_api(origin, "same-origin"), OriginVerdict::Allowed)
-		        << origin;
-	}
 }
 
 TEST(WebserverOrigin, ForeignOriginRejected)
@@ -197,14 +558,15 @@ TEST(WebserverOrigin, PortMismatchRejected)
 	}
 }
 
-// On port 80 the explicit ":80" form is not what a browser sends, and
-// the server port must not leak in from another instance's set.
+// On port 80 the explicit ":80" form is not what a browser sends.
 TEST(WebserverOrigin, DefaultPortComparedExactly)
 {
-	const auto origins = AllowedOrigins({"127.0.0.1"}, 80);
-	EXPECT_EQ(CheckRequestOrigin("http://127.0.0.1", std::nullopt, origins, false),
+	const auto own = SameOriginsFor({"127.0.0.1", 80}, 80);
+	EXPECT_EQ(CheckRequestOrigin("http://127.0.0.1", std::nullopt, own, false),
 	          OriginVerdict::Allowed);
-	EXPECT_EQ(CheckRequestOrigin("http://127.0.0.1:8386", std::nullopt, origins, false),
+	EXPECT_EQ(CheckRequestOrigin("http://127.0.0.1:80", std::nullopt, own, false),
+	          OriginVerdict::ForbiddenOrigin);
+	EXPECT_EQ(CheckRequestOrigin("http://127.0.0.1:8386", std::nullopt, own, false),
 	          OriginVerdict::ForbiddenOrigin);
 }
 
@@ -316,10 +678,10 @@ TEST(WebserverOrigin, PublicDocPathsNavigableFromOtherSites)
 	          OriginVerdict::ForbiddenOrigin);
 }
 
-// No allowed origin at all must not turn into "allow everything".
-TEST(WebserverOrigin, EmptyAllowlistRejectsEveryOrigin)
+// No origin of our own must not turn into "allow everything".
+TEST(WebserverOrigin, EmptySameOriginsRejectEveryOrigin)
 {
-	const std::set<std::string> none;
+	const Origins none;
 	EXPECT_EQ(CheckRequestOrigin("http://127.0.0.1:8386", std::nullopt, none, false),
 	          OriginVerdict::ForbiddenOrigin);
 	EXPECT_EQ(CheckRequestOrigin("", std::nullopt, none, false),

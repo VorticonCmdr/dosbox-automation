@@ -569,25 +569,6 @@ std::optional<TokenScope> RequiredScopeFor(const std::string& method_in,
 	return std::nullopt;
 }
 
-static std::string strip_port(const std::string& host)
-{
-	// IPv6 literal: [::1]:8080
-	if (host.size() > 1 && host[0] == '[') {
-		const auto bracket = host.rfind(']');
-		if (bracket != std::string::npos) {
-			return host.substr(0, bracket + 1);
-		}
-		return host;
-	}
-
-	// IPv4 or hostname: 127.0.0.1:8080
-	const auto colon = host.rfind(':');
-	if (colon != std::string::npos) {
-		return host.substr(0, colon);
-	}
-	return host;
-}
-
 static void fill_random_bytes(uint8_t* buf, const size_t len)
 {
 #if defined(WIN32)
@@ -704,7 +685,7 @@ static std::string extract_bearer_token(const std::string& auth_header)
 
 // A header sent more than once is ambiguous, and which copy a browser
 // or proxy would honor is not ours to guess. Report it as present with
-// an empty value, which no origin check accepts.
+// an empty value, which neither the Host nor the origin check accepts.
 static std::optional<std::string> single_header(const httplib::Request& req,
                                                 const std::string& name)
 {
@@ -718,49 +699,32 @@ static std::optional<std::string> single_header(const httplib::Request& req,
 	return req.get_header_value(name);
 }
 
-static void setup_security(const std::string& addr, int port,
+static void setup_security(const std::string& addr, const int port,
                            const std::string& api_token,
                            const std::optional<std::set<TokenScope>>& granted_scopes,
                            bool require_auth)
 {
-	std::set<std::string> allowed_hosts;
-
-	const auto port_str = ":" + std::to_string(port);
-
-	std::set<std::string> hostnames;
-
-	auto add = [&](const std::string& hostname) {
-		hostnames.emplace(hostname);
-		allowed_hosts.emplace(hostname);
-		allowed_hosts.emplace(hostname + port_str);
-	};
-
-	add(addr);
-
-	if (addr == "127.0.0.1" || addr == "0.0.0.0") {
-		add("localhost");
-	}
-	if (addr == "::1" || addr == "::") {
-		add("localhost");
-		add("[::1]");
-	}
-	// Binding to "localhost" itself resolves to either loopback family
-	// depending on the platform/getaddrinfo order; accept a Host header
-	// naming the other family too, same generosity as the two cases above.
-	if (addr == "localhost") {
-		add("127.0.0.1");
-		add("[::1]");
-	}
-
-	server.set_pre_routing_handler([allowed_hosts = std::move(allowed_hosts),
-	                                allowed_origins = AllowedOrigins(hostnames, port),
+	server.set_pre_routing_handler([host_policy = BuildHostPolicy(addr),
+	                                port,
 	                                api_token,
 	                                granted_scopes,
 	                                require_auth](const httplib::Request& req,
 	                                              httplib::Response& res) {
-		const auto host = strip_port(req.get_header_value("Host"));
+		// Checked first so that a request arriving during shutdown
+		// never reaches a handler that could block the join in
+		// WEBSERVER_Destroy.
+		if (is_shutting_down) {
+			send_error(res,
+			           httplib::StatusCode::ServiceUnavailable_503,
+			           "The emulator is shutting down",
+			           "shutting_down");
+			return httplib::Server::HandlerResponse::Handled;
+		}
 
-		if (allowed_hosts.find(host) == allowed_hosts.end()) {
+		const auto host = AcceptedHost(single_header(req, "Host"),
+		                               host_policy);
+
+		if (!host) {
 			LOG_WARNING("WEBSERVER: Rejected request with Host header '%s'",
 			            req.get_header_value("Host").c_str());
 			send_error(res,
@@ -776,7 +740,7 @@ static void setup_security(const std::string& addr, int port,
 		const auto verdict =
 		        CheckRequestOrigin(single_header(req, "Origin"),
 			                   single_header(req, "Sec-Fetch-Site"),
-			                   allowed_origins,
+			                   SameOriginsFor(*host, port),
 			                   IsPublicDocPath(req.method, req.path));
 
 		if (verdict != OriginVerdict::Allowed) {
