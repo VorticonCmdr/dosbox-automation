@@ -27,6 +27,10 @@ struct ScriptParams {
 class ScriptValidator {
 public:
 	static constexpr size_t MaxBodySize    = 256 * 1024;
+
+	// Share of the body that may be control characters or bytes outside
+	// well-formed UTF-8. Not zero: scripts for DOS programs carry the odd
+	// raw code page 437 byte in a string.
 	static constexpr double MaxBinaryRatio = 0.01;
 
 	static ValidationResult ValidateBody(const std::string& body);
