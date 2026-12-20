@@ -10,15 +10,15 @@ Usage: $0 TYPE
 Print dosbox-automation version information.
 
 TYPE must be one of:
-  version            Current version without 'v' prefix
-                     (e.g., 0.84.0-da1)
+  version            Current version without 'v' prefix, as the build
+                     reports it (e.g., 0.84-vc1)
 
   hash               Minimum 5-char long Git hash of the currently checked
                      out commit; can be longer to guarantee uniqueness
                      (e.g., da3c5, c22ef8)
 
   version-and-hash   Version and Git hash concatenated with a dash
-                     (e.g., 0.79.1-da3c5, 0.81.1-alpha-c22ef8)
+                     (e.g., 0.84-vc1-c22ef8)
 "
 }
 
@@ -38,6 +38,18 @@ SUFFIX=$(
     grep "set(DOSBOX_VERSION" "$ROOT/CMakeLists.txt" | cut -d" " -f2 \
         | sed "s/\${PROJECT_VERSION}//g" | sed "s/)//g"
 )
+
+# Same rule as the top-level CMakeLists.txt applies to DOSBOX_VERSION: the
+# upstream base is written without a zero patch level (0.84-vc1, not
+# 0.84.0-vc1). Keep the two in step.
+case $VERSION in
+    *.*.0) VERSION=${VERSION%.0} ;;
+esac
+
+if [ -z "$VERSION" ]; then
+    echo "$0: no project version found in $ROOT/CMakeLists.txt" >&2
+    exit 1
+fi
 
 GIT_HASH=$(git rev-parse --short=5 HEAD)
 

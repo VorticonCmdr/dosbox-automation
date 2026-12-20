@@ -11,13 +11,14 @@
 """
 Set the dosbox-automation version across all relevant files.
 
-This script ensures version consistency across the codebase during the
-release process. It supports the following workflows:
+The version is <upstream base>-vc<release number>, e.g. 0.84-vc1. The
+upstream base keeps its patch level in CMakeLists.txt and vcpkg.json
+(0.84.0) and drops a zero patch level everywhere it is shown (0.84-vc1),
+the same way the top-level CMakeLists.txt builds DOSBOX_VERSION.
 
-  Preparing an RC:         ./scripts/set-version.py 0.81.0 --rc 1
-  Preparing final release: ./scripts/set-version.py 0.81.0
-  Post-release bump:       ./scripts/set-version.py 0.82.0 --alpha
-  Check version sync:      ./scripts/set-version.py --check
+  Next release on the same base: ./scripts/tools/set-version.py 0.84.0 --vc 2
+  New upstream base:             ./scripts/tools/set-version.py 0.85.0 --vc 1
+  Check version sync:            ./scripts/tools/set-version.py --check
 
 <h>FILES UPDATED BY THIS SCRIPT
 ----------------------------</>
@@ -25,10 +26,11 @@ release process. It supports the following workflows:
       <c>VERSION</> in project() and suffix in <c>DOSBOX_VERSION</>
 
   - <f>vcpkg.json</>
-      "version" field
+      "version" field (the upstream base only, X.Y.Z)
 
   - <f>.github/workflows/release-notes-preview.yml</>
-      <c>PRE_RELEASE_TAG</> environment variable
+      <c>PRE_RELEASE_TAG</> environment variable (skipped when the
+      workflow does not exist)
 
   - <f>.github/ISSUE_TEMPLATE/bug_report.yml</>
   - <f>.github/ISSUE_TEMPLATE/feature_request.yml</>
@@ -37,19 +39,19 @@ release process. It supports the following workflows:
 
 <h>FILES NOT UPDATED (require manual intervention)
 -----------------------------------------------</>
-  - <f>extras/linux/org.dosbox_staging.dosbox_staging.metainfo.xml</>
-      Requires release date; only updated for actual releases, not alpha.
-      Use --release-date flag to add a release entry.
+  - <f>extras/linux/org.dosbox_automation.dosbox_automation.metainfo.xml</>
+      Requires release date. Use --release-date flag to add a release
+      entry.
 
-  - <f>.github/actions/set-common-vars/action.yml</> (<c>VCPKG_EXT_DEPS_VERSION</>)
-      External dependency version with its own iteration counter (e.g.,
-      v0.83.0-4). Incremented independently when vcpkg deps change.
+  - <f>resources/webserver/openapi.json</> (<c>info.version</>)
+      Hand-maintained with the rest of the spec; --check compares it.
 
   - Copyright years in various files
       Updated annually, not per-release.
 """
 
 import argparse
+import json
 import os
 import re
 import sys
@@ -111,13 +113,20 @@ REPO_ROOT = Path(__file__).parent.parent.parent
 # Files to update
 CMAKE_FILE = REPO_ROOT / "CMakeLists.txt"
 VCPKG_FILE = REPO_ROOT / "vcpkg.json"
+OPENAPI_FILE = REPO_ROOT / "resources/webserver/openapi.json"
 RELEASE_NOTES_WORKFLOW = REPO_ROOT / ".github/workflows/release-notes-preview.yml"
 ISSUE_TEMPLATES = [
     REPO_ROOT / ".github/ISSUE_TEMPLATE/bug_report.yml",
     REPO_ROOT / ".github/ISSUE_TEMPLATE/feature_request.yml",
     REPO_ROOT / ".github/ISSUE_TEMPLATE/question.yml",
 ]
-METAINFO_FILE = REPO_ROOT / "extras/linux/org.dosbox_staging.dosbox_staging.metainfo.xml"
+METAINFO_FILE = (
+    REPO_ROOT / "extras/linux/org.dosbox_automation.dosbox_automation.metainfo.xml"
+)
+
+# A version as it is shown: 0.84-vc1, or 0.84.1-vc1 on a patch base.
+VERSION_PATTERN = r'\d+\.\d+(?:\.\d+)?(?:-\w+)?'
+
 
 def custom_error(message):
     sys.stderr.write(f'error: {message}\n')
@@ -136,15 +145,10 @@ def parse_args():
         help="Base version number (e.g., 0.83.0)"
     )
     parser.add_argument(
-        "--alpha",
-        action="store_true",
-        help="Add -alpha suffix (for post-release main branch)"
-    )
-    parser.add_argument(
-        "--rc",
+        "--vc",
         type=int,
         metavar="N",
-        help="Add -rcN suffix (for release candidates)"
+        help="Release number, the N in -vcN (default: keep the current one)"
     )
     parser.add_argument(
         "--release-date",
@@ -171,11 +175,8 @@ def parse_args():
 
     if args.version and not re.match(r"^\d+\.\d+\.\d+$", args.version):
         parser.error(f"Invalid version format: {args.version} (use X.Y.Z, e.g., 0.83.0)")
-    if args.alpha and args.rc:
-        parser.error("--alpha and --rc are mutually exclusive")
-
-    if args.rc is not None and args.rc < 1:
-        parser.error("RC number must be positive")
+    if args.vc is not None and args.vc < 1:
+        parser.error("release number must be positive")
     if args.release_date:
         try:
             date.fromisoformat(args.release_date)
@@ -185,22 +186,18 @@ def parse_args():
     return args
 
 
-def build_version_string(base_version, alpha=False, rc=None):
-    """Build the full version string with optional suffix."""
-    if rc:
-        return f"{base_version}-rc{rc}"
-    if alpha:
-        return f"{base_version}-alpha"
-    return base_version
+def display_base(base_version):
+    """The upstream base as it is shown: without a zero patch level.
+
+    Mirrors the string(REPLACE) on DOSBOX_VERSION in the top-level
+    CMakeLists.txt and scripts/ci/get-version.sh. Keep the three in step.
+    """
+    return base_version.removesuffix(".0")
 
 
-def get_suffix(alpha=False, rc=None):
-    """Get just the suffix part for CMakeLists.txt."""
-    if rc:
-        return f"-rc{rc}"
-    if alpha:
-        return "-alpha"
-    return ""
+def build_version_string(base_version, suffix):
+    """Build the version string the build reports, e.g. 0.84-vc1."""
+    return f"{display_base(base_version)}{suffix}"
 
 
 def read_file(path):
@@ -270,7 +267,10 @@ def update_vcpkg_json(full_version, dry_run=False):
 
 
 def update_release_notes_workflow(full_version, dry_run=False):
-    """Update PRE_RELEASE_TAG in release-notes-preview.yml."""
+    """Update PRE_RELEASE_TAG in release-notes-preview.yml, if there is one."""
+    if not RELEASE_NOTES_WORKFLOW.exists():
+        return False
+
     content = read_file(RELEASE_NOTES_WORKFLOW)
 
     new_content = re.sub(
@@ -297,9 +297,9 @@ def update_issue_templates(full_version, dry_run=False):
 
         content = read_file(template_path)
 
-        # Match pattern like: E.g., 0.83.0-alpha, git version
+        # Match pattern like: E.g., 0.84-vc1, git version
         new_content = re.sub(
-            r'(placeholder:\s*["\']E\.g\.,\s*)\d+\.\d+\.\d+(?:-\w+)?',
+            r'(placeholder:\s*["\']E\.g\.,\s*)' + VERSION_PATTERN,
             rf'\g<1>{full_version}',
             content
         )
@@ -313,6 +313,11 @@ def update_issue_templates(full_version, dry_run=False):
 
 def add_metainfo_release(base_version, release_date, dry_run=False):
     """Add a release entry to metainfo.xml."""
+    if not METAINFO_FILE.exists():
+        label = colorize("Warning:", Colors.YELLOW)
+        print(f"  {label} {filepath(METAINFO_FILE)} not found")
+        return False
+
     content = read_file(METAINFO_FILE)
 
     # Check if this version already exists
@@ -359,40 +364,85 @@ def extract_version_from_vcpkg():
 
 
 def extract_version_from_workflow():
-    """Extract current version from release-notes-preview.yml."""
+    """Extract current version from release-notes-preview.yml.
+
+    None when the workflow does not exist: it is optional.
+    """
+    if not RELEASE_NOTES_WORKFLOW.exists():
+        return None
     content = read_file(RELEASE_NOTES_WORKFLOW)
     match = re.search(r'PRE_RELEASE_TAG:\s*(\S+)', content)
     return match.group(1) if match else ""
 
 
-def extract_version_from_issue_template():
-    """Extract current version from first issue template."""
-    if not ISSUE_TEMPLATES[0].exists():
+def extract_version_from_openapi():
+    """Extract info.version from the API spec, None when there is no spec."""
+    if not OPENAPI_FILE.exists():
+        return None
+    try:
+        spec = json.loads(read_file(OPENAPI_FILE))
+    except json.JSONDecodeError:
         return ""
-    content = read_file(ISSUE_TEMPLATES[0])
-    match = re.search(r'placeholder:\s*["\']E\.g\.,\s*(\d+\.\d+\.\d+(?:-\w+)?)', content)
-    return match.group(1) if match else ""
+    return str(spec.get("info", {}).get("version", ""))
+
+
+def extract_versions_from_issue_templates():
+    """Extract the placeholder version of every issue template that has one."""
+    versions = {}
+    for template_path in ISSUE_TEMPLATES:
+        if not template_path.exists():
+            continue
+        match = re.search(
+            r'placeholder:\s*["\']E\.g\.,\s*(' + VERSION_PATTERN + ')',
+            read_file(template_path)
+        )
+        if match:
+            versions[template_path.name] = match.group(1)
+    return versions
 
 
 def check_versions():
     """Check if all versions are in sync."""
     base_version, suffix = extract_version_from_cmake()
-    cmake_full = f"{base_version}{suffix}" if base_version else "NOT FOUND"
+    if not base_version:
+        custom_error(f"no project version found in {CMAKE_FILE}")
+    cmake_full = build_version_string(base_version, suffix)
 
-    vcpkg_version = extract_version_from_vcpkg()
+    # (label, version found, version expected). vcpkg.json holds the
+    # upstream base alone: its "version" field does not take our suffix.
+    found = [
+        ("CMakeLists.txt", cmake_full, cmake_full),
+        ("vcpkg.json", extract_version_from_vcpkg(), base_version),
+    ]
+
+    openapi_version = extract_version_from_openapi()
+    if openapi_version is not None:
+        found.append(("openapi.json", openapi_version, cmake_full))
+
     workflow_version = extract_version_from_workflow()
-    template_version = extract_version_from_issue_template()
+    if workflow_version is not None:
+        found.append(("release-notes-preview.yml", workflow_version, cmake_full))
 
+    for name, version in extract_versions_from_issue_templates().items():
+        found.append((f"ISSUE_TEMPLATE/{name}", version, cmake_full))
+
+    width = max(len(label) for label, _version, _expected in found) + 1
     print("Current versions:")
-    print(f"  {filepath('CMakeLists.txt')}:              {cmake_full}")
-    print(f"  {filepath('vcpkg.json')}:                  {vcpkg_version}")
-    print(f"  {filepath('release-notes-preview.yml')}:   {workflow_version}")
-    print(f"  {filepath('Issue templates')}:             {template_version}")
 
-    all_versions = [cmake_full, vcpkg_version, workflow_version, template_version]
-    all_versions = [v for v in all_versions if v and v != "NOT FOUND"]
+    in_sync = True
+    for label, version, expected in found:
+        note = ""
+        if version != expected:
+            in_sync = False
+            note = f"  (expected {expected})"
+        padding = " " * (width - len(label))
+        print(f"  {filepath(label)}:{padding}{version or 'NOT FOUND'}{note}")
 
-    if all_versions and len(set(all_versions)) == 1:
+    if not suffix.startswith("-vc"):
+        in_sync = False
+        print(f"\nDOSBOX_VERSION suffix '{suffix}' is not of the form -vc<N>")
+
+    if in_sync:
         msg = colorize("All versions are in sync.", Colors.GREEN)
         print(f"\n{msg}")
         return True
@@ -409,8 +459,16 @@ def main():
         sys.exit(0 if check_versions() else 1)
 
     base_version = args.version
-    full_version = build_version_string(base_version, args.alpha, args.rc)
-    suffix = get_suffix(args.alpha, args.rc)
+    if args.vc is not None:
+        suffix = f"-vc{args.vc}"
+    else:
+        _current_base, suffix = extract_version_from_cmake()
+        if not re.fullmatch(r"-vc\d+", suffix):
+            custom_error(
+                f"no -vc<N> suffix to keep in {CMAKE_FILE} (found '{suffix}'); "
+                "pass --vc"
+            )
+    full_version = build_version_string(base_version, suffix)
 
     print(f"Setting version to: {const(full_version)}")
     if args.dry_run:
@@ -419,7 +477,7 @@ def main():
 
     # Update all files
     update_cmake(base_version, suffix, args.dry_run)
-    update_vcpkg_json(full_version, args.dry_run)
+    update_vcpkg_json(base_version, args.dry_run)
     update_release_notes_workflow(full_version, args.dry_run)
     update_issue_templates(full_version, args.dry_run)
 
@@ -432,11 +490,12 @@ def main():
     header = colorize("Files not updated", Colors.YELLOW, Colors.BOLD)
     print(f"{header} (require manual intervention):")
 
-    print(f"  - {const('RELEASE_START_TIME')} in "
-          f"{filepath(RELEASE_NOTES_WORKFLOW.relative_to(REPO_ROOT))}")
+    if RELEASE_NOTES_WORKFLOW.exists():
+        print(f"  - {const('RELEASE_START_TIME')} in "
+              f"{filepath(RELEASE_NOTES_WORKFLOW.relative_to(REPO_ROOT))}")
 
-    print(f"  - {const('VCPKG_EXT_DEPS_VERSION')} in "
-          f"{filepath('.github/actions/set-common-vars/action.yml')}")
+    print(f"  - {const('info.version')} in "
+          f"{filepath('resources/webserver/openapi.json')}")
 
     if not args.release_date:
         print(f"  - {filepath(METAINFO_FILE.relative_to(REPO_ROOT))} "

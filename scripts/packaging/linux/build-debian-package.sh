@@ -40,7 +40,7 @@ setup_common_variables() {
 
     PACKAGE="$(grep Package: debian/control | sed 's/.*: //')"
 
-    PACKAGE_VERSION="$(./scripts/get-version.sh version-and-hash)"
+    PACKAGE_VERSION="$(./scripts/ci/get-version.sh version-and-hash)"
 
     # Debianize the package version by replacing the first dash after
     # the numbered tag with a tilde. Subsequence dashes are ok.
