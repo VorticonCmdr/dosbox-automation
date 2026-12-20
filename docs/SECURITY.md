@@ -39,6 +39,38 @@ webserver an attack surface by design. The short version:
   start with it off unless bound to a loopback address
   (`127.0.0.1`/`::1`/`localhost`) with `webserver_allow_remote = false`, and
   the token file is not served over HTTP while auth is off.
+- The token file (`api_token` in the config directory, see
+  `webserver_token_file`) is readable by its owner only from the moment it
+  exists: mode 0600 on POSIX, the directory's ACL on Windows. It is written
+  under a unique temporary name that must not exist yet, never through a
+  symlink, and renamed into place. On exit the file is only removed if it
+  still holds this instance's token.
+- A token can be limited with `webserver_token_scopes` (`read`, `write`,
+  `input`, `script`, `media`, `debug`, `control`; unset means no
+  restriction). A route needs one scope, and a request without it gets 403
+  `insufficient_scope`. Two routes need a second scope that depends on the
+  request, because the answer gives away the same data another route
+  guards. `POST /api/v1/wait` (read) also needs the scope of what it waits
+  on: `media` for `text` and `screen_change`, `input` for `replay_done`,
+  `debug` for `stopped`, `script` for `script_done`. So a read-only token
+  cannot use a wait to probe the screen for text. `frames`, `memory` and
+  `program` waits need nothing beyond `read`. `POST /api/v1/batch` (write)
+  also needs `read` when it contains an op that returns data (`mem_read`,
+  `mem_cas`, `cpu_read`, `port_read`). A running Lua script is held to the
+  same grant.
+- The documentation pages (landing page, API explorer, `openapi.json`, the
+  Swagger UI assets) are served without a token, but only when the file
+  comes from the bundled resource directory. That directory is looked up
+  among the installed resources, never in the working directory, so a game
+  folder the emulator is started from cannot supply pages for this origin.
+  If a bundled file is missing, the same path falls through to the config
+  directory and needs the token like everything else there. A resource
+  directory that is, or contains, the config directory is not served at
+  all, since it would expose the token file.
+- Log lines about rejected requests carry request data (method, path,
+  `Host`) only as printable ASCII, cut to a fixed length, so a request
+  cannot forge log lines or send terminal escape sequences. They are
+  limited to five per second in total, with a count of what was dropped.
 - The webserver binds to localhost only by default; any `webserver_bind_address`
   other than `127.0.0.1`, `::1`, or `localhost` needs `webserver_allow_remote=true`
   (stricter than upstream, which only special-cases `0.0.0.0`/`::`).
@@ -77,6 +109,12 @@ webserver an attack surface by design. The short version:
   including guest `MOUNT` and `BOOT` commands. Image mounts and swaps accept
   the config anchor as well as explicitly allowed image roots. Image backends
   receive the canonical path that passed validation.
+  Over the API (`drive/mount`, `drive/swap`, `mount/directories`) a path
+  outside the allowed roots gets one answer, `outside_whitelist`, before
+  anything else about it is checked, so the API does not tell whether a
+  path outside the roots exists or what it is. A path counts as inside
+  only if it is under a root as written and again with its symlinks
+  resolved.
   A one-way mount lock can freeze the mount configuration until
   restart. Whitelists are read from the primary config only, so a bundled
   game config cannot widen them.

@@ -3,7 +3,7 @@
   "info": {
     "title": "dosbox-automation control API",
     "version": "0.84-vc1",
-    "description": "REST API for programmatic control of dosbox-automation. Automate installations, drive games, capture frames, and record or replay input.\n\nThe API is intended for local automation. By default the server binds to 127.0.0.1 and is not designed to be exposed to untrusted networks. Every endpoint under /api/v1 requires a bearer token by default; the documentation assets (this page, the landing page, openapi.json) are served without a token so the docs are browsable. Use the Authorize button to paste your token before running a request. Authentication can be disabled entirely for local development (webserver_require_auth=false, loopback binds only) - see the security scheme description. With or without a token, requests whose Host header is not the bind address or a localhost name, and requests a browser sends from another origin, are refused with 403; the security scheme description has the exact rule.\n\nAll endpoints read or write internal state atomically between emulated CPU steps. They never run during native DOS functions or interrupts, so the internal data structures are always consistent.\n\nNumeric fields in JSON request bodies on the memory, batch, freeze, cpu and port routes must be JSON integers inside the documented range. Floats (2.0 and 1e3 included), booleans, strings and out-of-range numbers get a 400; nothing is rounded, truncated or wrapped.\n\nOnce the emulator starts shutting down, every request, whatever the route, is answered with 503 and error_code `shutting_down` (see the ShuttingDown response).",
+    "description": "REST API for programmatic control of dosbox-automation. Automate installations, drive games, capture frames, and record or replay input.\n\nThe API is intended for local automation. By default the server binds to 127.0.0.1 and is not designed to be exposed to untrusted networks. Every endpoint under /api/v1 requires a bearer token by default; the documentation assets (this page, the landing page, openapi.json) are served without a token so the docs are browsable. Use the Authorize button to paste your token before running a request. Authentication can be disabled entirely for local development (webserver_require_auth=false, loopback binds only) - see the security scheme description. With or without a token, requests whose Host header is not the bind address or a localhost name, and requests a browser sends from another origin, are refused with 403; the security scheme description has the exact rule.\n\nAll endpoints read or write internal state atomically between emulated CPU steps. They never run during native DOS functions or interrupts, so the internal data structures are always consistent.\n\nNumeric fields in JSON request bodies on the memory, batch, freeze, cpu, port and debug routes must be JSON integers inside the documented range. An integer of 2^63 or more is out of range everywhere and never wraps into a negative or small value. Floats (2.0 and 1e3 included), booleans, strings and out-of-range numbers get a 400; nothing is rounded, truncated or wrapped.\n\nOnce the emulator starts shutting down, every request, whatever the route, is answered with 503 and error_code `shutting_down` (see the ShuttingDown response).",
     "license": {
       "name": "GPL-2.0-or-later"
     }
@@ -330,7 +330,7 @@
                 },
                 "example": {
                   "name": "dosbox-automation",
-                  "mcp_protocol": "1.15",
+                  "mcp_protocol": "1.16",
                   "version": "0.84-vc1 (abc12)",
                   "features": {
                     "memory": true,
@@ -455,7 +455,7 @@
         ],
         "summary": "DOS data structures and MCB memory map",
         "operationId": "getDosInternals",
-        "description": "Returns pointers to internal DOS structures and walks the MCB chain to build a memory map of all allocated blocks.",
+        "description": "Returns pointers to internal DOS structures and walks the MCB chain to build a memory map of all allocated blocks. The MCB chain lives in the guest's first megabyte; while the guest has paging on and part of that is not mapped the route answers 409 `page_not_present`.",
         "responses": {
           "200": {
             "description": "List of lists, DOS swappable area, first shell, and MCB chain.",
@@ -508,6 +508,21 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "The guest has paging on and part of its first megabyte is not mapped, so the DOS memory structures there cannot be reached without raising a page fault in the guest. error_code is `page_not_present`. Nothing was read or changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "address range 0x0 + 1048576 touches a page the guest has not mapped (page not present)",
+                  "error_code": "page_not_present",
+                  "retryable": false
+                }
+              }
+            }
           }
         }
       }
@@ -726,7 +741,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "The DOS allocator was not run. error_code is `mcb_chain_corrupt` when the guest's MCB chain is not well formed, or `umb_unavailable` when area UMA was asked for and the machine has no upper memory blocks. retryable is false.",
+            "description": "The DOS allocator was not run. error_code is `mcb_chain_corrupt` when the guest's MCB chain is not well formed, `umb_unavailable` when area UMA was asked for and the machine has no upper memory blocks, or `page_not_present` when area CONV or UMA was asked for while the guest has paging on and part of its first megabyte is not mapped. retryable is false.",
             "content": {
               "application/json": {
                 "schema": {
@@ -756,7 +771,7 @@
             }
           }
         },
-        "description": "Allocates a block from conventional memory, the upper memory area or the XMS page pool. CONV and UMA blocks come from the DOS allocator and are then handed to the system (MCB owner 0x0008), so they are not released when the running program exits. Every block lives until POST /memory/free releases it or the guest frees it itself."
+        "description": "Allocates a block from conventional memory, the upper memory area or the XMS page pool. CONV and UMA blocks come from the DOS allocator and are then handed to the system (MCB owner 0x0008), so they are not released when the running program exits. Every block lives until POST /memory/free releases it or the guest frees it itself. Areas CONV and UMA answer 409 `page_not_present` while the guest has paging on and part of its first megabyte is not mapped; XMS allocations do not need that memory."
       }
     },
     "/api/v1/memory/free": {
@@ -834,9 +849,24 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "The guest has paging on and part of its first megabyte is not mapped, so the DOS memory structures there cannot be reached without raising a page fault in the guest. error_code is `page_not_present`. CONV and UMA blocks only. The block is still allocated and still listed by GET /memory/allocations.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "address range 0x0 + 1048576 touches a page the guest has not mapped (page not present)",
+                  "error_code": "page_not_present",
+                  "retryable": false
+                }
+              }
+            }
           }
         },
-        "description": "Frees a block that POST /memory/allocate returned. Only addresses this API handed out are accepted."
+        "description": "Frees a block that POST /memory/allocate returned. Only addresses this API handed out are accepted. A CONV or UMA block cannot be freed while the guest has paging on and part of its first megabyte is not mapped: the call answers 409 `page_not_present` and the block stays allocated and registered, so the same call works later."
       }
     },
     "/api/v1/memory/allocations": {
@@ -846,7 +876,7 @@
         ],
         "summary": "Live allocations and free-memory totals",
         "operationId": "getMemoryAllocations",
-        "description": "Lists every allocation memory/allocate has made and not yet freed, plus free-memory totals for conventional, UMB, and XMS. Not part of dos/internals, which exists only to hand out pointers. CONV and UMA entries whose block the guest has since freed, resized or overwritten are dropped from the list (the MCB in front of the block must still show the recorded size and owner 0x0008).",
+        "description": "Lists every allocation memory/allocate has made and not yet freed, plus free-memory totals for conventional, UMB, and XMS. Not part of dos/internals, which exists only to hand out pointers. CONV and UMA entries whose block the guest has since freed, resized or overwritten are dropped from the list (the MCB in front of the block must still show the recorded size and owner 0x0008). Answers 409 `page_not_present` while the guest has paging on and part of its first megabyte is not mapped, since the MCB chains cannot be read then.",
         "responses": {
           "200": {
             "description": "Allocations and free-memory totals.",
@@ -875,6 +905,21 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "The guest has paging on and part of its first megabyte is not mapped, so the DOS memory structures there cannot be reached without raising a page fault in the guest. error_code is `page_not_present`. Nothing was read or changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "address range 0x0 + 1048576 touches a page the guest has not mapped (page not present)",
+                  "error_code": "page_not_present",
+                  "retryable": false
+                }
+              }
+            }
           }
         }
       }
@@ -886,7 +931,7 @@
         ],
         "summary": "Read memory at an offset",
         "operationId": "readMemory",
-        "description": "Reads `len` bytes from the given address. Parameters accept hex strings when prefixed with `0x`. The default response is raw binary; send `Accept: application/json` to get the bytes Base64-encoded under `memory.data`, together with the resolved linear address and a register snapshot taken in the same step.",
+        "description": "Reads `len` bytes from the given address. Parameters accept hex strings when prefixed with `0x`. The default response is raw binary; send `Accept: application/json` to get the bytes Base64-encoded under `memory.data`, together with the resolved linear address and a register snapshot taken in the same step. On a debugger build without the heavy debugger an armed execute breakpoint is a 0xCC byte patched into guest memory. Reads never show it: the byte the breakpoint replaced is returned, the same on every route that reads guest memory (memory read, search, scan, snapshot and diff, batch mem_read and mem_cas, wait for memory, disassembly, Lua). That includes a patch the debugger has not been able to put back yet because its page was unmapped when the breakpoint was disarmed.",
         "parameters": [
           {
             "$ref": "#/components/parameters/MemoryOffset"
@@ -1150,7 +1195,7 @@
         ],
         "summary": "Inject a sequence of input events",
         "operationId": "postInputSequence",
-        "description": "Returns immediately once the chain is armed (events_scheduled), before any of it has actually dispatched - use GET /input/replay/status to track progress, and DELETE /input/replay to cancel. Events with `t > 0` are scheduled via the PIC timer for cycle-accurate delivery; events carrying a `frame` field are scheduled against the frame counter instead. Frame numbers count from the first frame rendered after the chain was armed: `frame: 0` is dispatched on that frame, never on the one in progress when the request arrived. Returns 400 for unknown key names, event types, or button names, for a key event without a string `key`, and for an `x_rel`, `y_rel` or `delta` that is not a number, not finite, or outside -32767..32767. Returns 409 if a chain of the same kind (PIC-timed or frame-timed) is already running.\n\nA chain aborts itself when its next event has waited 5000 ms for keyboard buffer space (capabilities.input.limits.replay_stall_threshold_ms), or when its timer event was lost. The threshold is counted in emulated time, so a pause or a debugger stop does not use it up. A chain that aborts or is cancelled releases the keys and mouse buttons it had pressed and not yet released. A chain that runs to its end leaves down whatever the sequence itself left down.",
+        "description": "Returns immediately once the chain is armed (events_scheduled), before any of it has actually dispatched - use GET /input/replay/status to track progress, and DELETE /input/replay to cancel. Events with `t > 0` are scheduled via the PIC timer for cycle-accurate delivery; events carrying a `frame` field are scheduled against the frame counter instead. Frame numbers count from the first frame rendered after the chain was armed: `frame: 0` is dispatched on that frame, never on the one in progress when the request arrived. Returns 400 for unknown key names, event types, or button names, for a key event without a string `key`, and for an `x_rel`, `y_rel` or `delta` that is not a number, not finite, or outside -32767..32767. `frame` has to be on every event or on none: a sequence where only some events carry it is a 400, since it cannot be timed both ways. A mouse_move takes `x_rel`/`y_rel`, an exact guest pixel position (`x_abs`/`y_abs`) or a pointer position as a fraction of the screen (`x_norm`/`y_norm`); a pair must be given whole, and x_abs/y_abs and x_norm/y_norm cannot be combined. `host_x_abs`/`host_y_abs` are accepted and ignored so that a recording dump can be posted back as it is. Returns 409 if a chain of the same kind (PIC-timed or frame-timed) is already running, and 503 `event_queue_full` (retryable) if the chain could not be scheduled.\n\nA chain aborts itself when its next event has waited 5000 ms for keyboard buffer space (capabilities.input.limits.replay_stall_threshold_ms), or when its timer event was lost. The threshold is counted in emulated time, so a pause or a debugger stop does not use it up. A chain that aborts or is cancelled releases the keys and mouse buttons it had pressed and not yet released. A chain that runs to its end leaves down whatever the sequence itself left down; GET /input/replay/status lists it under `held` and DELETE /input/replay releases it.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1215,7 +1260,20 @@
             }
           },
           "400": {
-            "$ref": "#/components/responses/BadRequest"
+            "description": "Invalid body: an unknown key name, event type, button name or field, a value out of range, `frame` on only some of the events, half of an x_abs/y_abs or x_norm/y_norm pair, or both pairs on one event.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Only 1 of 2 events have 'frame'. A frame-timed sequence needs it on every event; leave it out of all of them to time the sequence by 't'/'delay_ms'"
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
             "description": "No recording by that name (only when 'recording' was given)."
@@ -1223,8 +1281,20 @@
           "409": {
             "description": "A replay chain of the same kind (PIC-timed or frame-timed) is already in progress."
           },
-          "401": {
-            "$ref": "#/components/responses/Unauthorized"
+          "503": {
+            "description": "The emulator's timer event queue had no room to schedule the chain. error_code is `event_queue_full` and retryable is true: nothing was dispatched and nothing is held, and the queue drains by itself, so the same request can be sent again shortly.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Replay not started, the PIC event queue is full",
+                  "error_code": "event_queue_full",
+                  "retryable": true
+                }
+              }
+            }
           }
         }
       }
@@ -1386,7 +1456,7 @@
         ],
         "summary": "Stop recording and return captured events",
         "operationId": "recordStop",
-        "description": "The returned events can be replayed via POST /input/sequence's 'events' array. Pass 'name' to also save the recording under that name for POST /input/sequence's 'recording' field - GET /input/recordings lists what's stored, DELETE /input/recordings/{name} removes one.",
+        "description": "The returned events can be replayed as they are via POST /input/sequence's 'events' array. Mouse recordings start with a cursor anchor event and replay onto the same guest pixels (see RecordedInputEvent). Pass 'name' to also save the recording under that name for POST /input/sequence's 'recording' field - GET /input/recordings lists what's stored, DELETE /input/recordings/{name} removes one.",
         "responses": {
           "200": {
             "description": "Captured events.",
@@ -1485,7 +1555,7 @@
         ],
         "summary": "Capture the current video frame",
         "operationId": "getFrame",
-        "description": "Returns the current frame. The format is chosen by the `format` query parameter or the `Accept` header. The `mode` parameter selects the source: `raw` (default) is the clean emulator framebuffer at native resolution, `rendered` is the post-shader image as shown on screen at window resolution. Neither includes the on-screen automation overlay (OSD). Returns 503 if no frame is available (raw: nothing rendered yet; rendered: nothing is being presented).\n\nThe raw format is a binary header (uint32 width, uint32 height, int32 pitch, uint8 pixel_format, uint16 palette_count) followed by palette data when paletted, then the image data.\n\nAn unknown `format` value is rejected with 400; only `jpeg`, `png` and `raw` exist. Without `format`, `Accept: image/png` or `Accept: application/octet-stream` selects png or raw and anything else gets jpeg, so the response carries `Vary: Accept`.\n\nEvery response carries an `ETag`. It stands for the exact bytes served: the frame (pixels, palette, dimensions and pixel format) together with format, quality or png_level, scale and crop. Send it back in `If-None-Match` on the same request to get a 304 when nothing changed. A tag from one representation never matches another, and none of them equals `frame_hash` from GET /video/frame/info. With `mode=rendered` a frame request waits up to two seconds for the next presented frame.",
+        "description": "Returns the current frame. The format is chosen by the `format` query parameter or the `Accept` header. The `mode` parameter selects the source: `raw` (default) is the clean emulator framebuffer at native resolution, `rendered` is the post-shader image as shown on screen at window resolution. Neither includes the on-screen automation overlay (OSD). Returns 503 if no frame is available (raw: nothing rendered yet; rendered: nothing is being presented).\n\nThe raw format is a binary header (uint32 width, uint32 height, int32 pitch, uint8 pixel_format, uint16 palette_count) followed by palette data when paletted, then the image data.\n\nAn unknown `format` value is rejected with 400; only `jpeg`, `png` and `raw` exist. Without `format`, `Accept: image/png` or `Accept: application/octet-stream` selects png or raw and anything else gets jpeg, so the response carries `Vary: Accept`.\n\nEvery response carries an `ETag`. It stands for the exact bytes served: the frame (pixels, palette, dimensions and pixel format) together with format, quality or png_level, scale and crop. Send it back in `If-None-Match` on the same request to get a 304 when nothing changed. A tag from one representation never matches another, and none of them equals `frame_hash` from GET /video/frame/info. With `mode=rendered` a frame request waits up to two seconds for the next presented frame. Rendered requests are served one at a time and the two seconds include the time spent queued behind others, so a request can come back with 503 without having had its own turn. At most four may wait at once; a fifth gets 429.",
         "parameters": [
           {
             "name": "format",
@@ -1539,7 +1609,7 @@
           {
             "name": "scale",
             "in": "query",
-            "description": "Integer upscale factor for jpeg and png. Not supported with format=raw.",
+            "description": "Integer downscale divisor for jpeg and png: the image is shrunk to 1/scale of its width and height with a box filter (each scale x scale block of pixels averages into one). 400 if the frame is smaller than the divisor in either direction. Not supported with format=raw.",
             "schema": {
               "type": "integer",
               "enum": [
@@ -1671,6 +1741,29 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "429": {
+            "description": "mode=rendered only: four rendered frame requests are already waiting for the next presented frame. error_code is `too_many_waiters`; retry shortly.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Too many concurrent rendered frame requests (max 4)",
+                  "error_code": "too_many_waiters",
+                  "retryable": true
+                }
+              }
+            }
+          },
           "503": {
             "description": "No frame available yet.",
             "content": {
@@ -1768,6 +1861,29 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "429": {
+            "description": "mode=rendered only: four rendered frame requests are already waiting for the next presented frame. error_code is `too_many_waiters`; retry shortly.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Too many concurrent rendered frame requests (max 4)",
+                  "error_code": "too_many_waiters",
+                  "retryable": true
+                }
+              }
+            }
+          },
           "503": {
             "description": "No frame available yet.",
             "content": {
@@ -1853,7 +1969,7 @@
         ],
         "summary": "Mount or swap a disk image on a drive",
         "operationId": "driveSwap",
-        "description": "Mount or swap a FAT floppy or hard disk image on a drive letter. For multi-disk installs, call this when the installer prompts for the next disk. A drive already on the letter is unmounted first, then replaced; the internal Z: drive cannot be replaced. Hard disk images (anything over 2880 KB) get the CHS geometry IMGMOUNT would detect: 16 heads and 63 sectors per track, which needs a boot signature in the first sector and a size that is a whole number of cylinders. CD-ROM images (ISO, CUE and the like) pass the mount policy but cannot be swapped in. GET /mount/images lists what's available under the configured image roots; GET /mount/policy shows those roots and whether mounting is locked.",
+        "description": "Mount or swap a FAT floppy or hard disk image on a drive letter. For multi-disk installs, call this when the installer prompts for the next disk. A drive already on the letter is unmounted first, then replaced; the internal Z: drive cannot be replaced. Hard disk images (anything over 2880 KB) get the CHS geometry IMGMOUNT would detect: 16 heads and 63 sectors per track, which needs a boot signature in the first sector and a size that is a whole number of cylinders. CD-ROM images (ISO, CUE and the like) pass the mount policy but cannot be swapped in. GET /mount/images lists what's available under the configured image roots; GET /mount/policy shows those roots and whether mounting is locked. `drive` is one letter A-Z in either case, optionally followed by a colon (\"C\" or \"c:\"); anything longer, such as \"CDROM\", is a 400 with error_code `invalid_drive_letter`. A path outside the allowed roots always gets 400 `outside_whitelist`, whether it exists or not and whatever it is; the other policy codes are only given for paths inside the roots. Outside means not under a root as written (made absolute, with . and .. folded) or not under one once its symlinks are resolved, so a symlinked alias of a root does not count as the root. For images the roots are mount_allowed_image_roots plus the directory of the last -conf file given on the command line, if any.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1892,7 +2008,7 @@
             }
           },
           "400": {
-            "description": "Rejected: a missing field, an invalid drive letter, an image path that failed mount policy, or an image swap cannot mount. error_code is one of missing_field, invalid_drive_letter, does_not_resolve, not_regular_file, symlink_component, system_path, outside_whitelist, not_a_disk_image - see GET /mount/policy for the configured roots a policy-denied path must be under - or unsupported_image_type for a CD-ROM image, or unknown_geometry for a hard disk image whose CHS geometry cannot be detected. Nothing was changed.",
+            "description": "Rejected: a missing field, an invalid drive letter, an image path outside the allowed roots or one that failed mount policy, or an image swap cannot mount. error_code is one of missing_field, invalid_drive_letter, outside_whitelist, does_not_resolve, not_regular_file, symlink_component, system_path, not_a_disk_image, or unsupported_image_type for a CD-ROM image, or unknown_geometry for a hard disk image whose CHS geometry cannot be detected. outside_whitelist is decided first and is the only code a path outside the roots ever gets; see GET /mount/policy for the configured roots. Nothing was changed.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1940,7 +2056,7 @@
             }
           },
           "409": {
-            "description": "The letter cannot be taken over. error_code is virtual_drive for the internal Z: drive, or unmount_refused when the drive mounted there would not unmount (MSCDEX only releases the first or last of several CD-ROM letters). Nothing was changed.",
+            "description": "The letter cannot be taken over. error_code is virtual_drive for the internal Z: drive, or unmount_refused when the drive mounted there would not unmount (MSCDEX only releases the first or last of several CD-ROM letters). error_code is `page_not_present` when the guest has paging on and part of its first megabyte is not mapped: mounting updates DOS tables there. Try again once the guest has that memory mapped. Nothing was changed.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1979,7 +2095,7 @@
         ],
         "summary": "Mount a host directory as a drive",
         "operationId": "driveMount",
-        "description": "Mount a host directory as a drive letter - the REST equivalent of the guest's own MOUNT command, directory form only (image files stay on POST /drive/swap). Unlike MOUNT, an already-mounted letter is not refused: the drive on it is unmounted first, then replaced. The internal Z: drive cannot be replaced. GET /mount/policy shows the configured directory roots a policy-denied path must be under.",
+        "description": "Mount a host directory as a drive letter - the REST equivalent of the guest's own MOUNT command, directory form only (image files stay on POST /drive/swap). Unlike MOUNT, an already-mounted letter is not refused: the drive on it is unmounted first, then replaced. The internal Z: drive cannot be replaced. GET /mount/policy shows the configured directory roots a policy-denied path must be under. `drive` is one letter A-Z in either case, optionally followed by a colon (\"C\" or \"c:\"); anything longer, such as \"CDROM\", is a 400 with error_code `invalid_drive_letter`. A path outside the allowed roots always gets 400 `outside_whitelist`, whether it exists or not and whatever it is; the other policy codes are only given for paths inside the roots. Outside means not under a root as written (made absolute, with . and .. folded) or not under one once its symlinks are resolved, so a symlinked alias of a root does not count as the root.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2019,7 +2135,7 @@
             }
           },
           "400": {
-            "description": "Rejected: a missing field, an invalid drive letter, the path isn't a directory, or it failed mount policy. error_code is one of missing_field, invalid_drive_letter, not_a_directory, does_not_resolve, symlink_component, system_path, outside_whitelist - see GET /mount/policy for the configured roots a policy-denied path must be under.",
+            "description": "Rejected: a missing field, an invalid drive letter, a path outside the allowed bases, one that failed mount policy, isn't a directory, or is too long. error_code is one of missing_field, invalid_drive_letter, outside_whitelist, does_not_resolve, symlink_component, system_path, not_a_directory, path_too_long. outside_whitelist is decided first and is the only code a path outside the bases ever gets; see GET /mount/policy for the configured bases. path_too_long means the resolved directory, with its trailing path separator, is longer than 511 bytes. Nothing was changed.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2052,7 +2168,7 @@
             }
           },
           "409": {
-            "description": "The letter cannot be taken over. error_code is virtual_drive for the internal Z: drive, or unmount_refused when the drive mounted there would not unmount (MSCDEX only releases the first or last of several CD-ROM letters). Nothing was changed.",
+            "description": "The letter cannot be taken over. error_code is virtual_drive for the internal Z: drive, or unmount_refused when the drive mounted there would not unmount (MSCDEX only releases the first or last of several CD-ROM letters). error_code is `page_not_present` when the guest has paging on and part of its first megabyte is not mapped: mounting updates DOS tables there. Try again once the guest has that memory mapped. Nothing was changed.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2138,7 +2254,7 @@
         ],
         "summary": "Load a Lua automation script",
         "operationId": "scriptLoad",
-        "description": "The request body is the Lua source, at most 256 KiB. It may contain well-formed UTF-8 (comments, strings); control characters and bytes outside well-formed UTF-8 are tolerated up to 1% of the body, for the odd raw code page 437 byte. Loading replaces any previously loaded script, but only once the new one compiles: after a failed load (400) the previous script stays loaded with its name, parameters and log. After a successful load GET /script/status reports state `loaded` until POST /script/start.",
+        "description": "The request body is the Lua source, at most 256 KiB. It may contain well-formed UTF-8 (comments, strings); control characters and bytes outside well-formed UTF-8 are tolerated up to 1% of the body, for the odd raw code page 437 byte. Loading replaces any previously loaded script, but only once the new one compiles: after a failed load (400) the previous script stays loaded with its name, parameters and log. After a successful load GET /script/status reports state `loaded` until POST /script/start. Loads are rate limited to one accepted load every 2 seconds; a load inside that window is a 429 with a Retry-After header. A request refused before it reaches the engine (413, 415, a bad parameter or body) does not use up the window. A load the engine itself refuses with 400, a compile error mostly, can be retried 100 ms after it was sent, so fixing a script does not cost the full wait.",
         "parameters": [
           {
             "name": "name",
@@ -2204,6 +2320,54 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "413": {
+            "description": "The script body is larger than 256 KiB.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "script body exceeds 256 KB limit"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The Content-Type header is missing or is not a text type the route accepts. Send the script as text/plain.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "missing Content-Type header"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Loads are rate limited to one every 2 seconds. Retry after the number of seconds in the Retry-After header. Requests refused with 413, 415 or a 400 from request validation do not count. After a load the engine refused with 400 (a compile error) the next one is accepted 100 ms after that load was sent.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before the next load.",
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "too many requests"
+                }
+              }
+            }
           }
         }
       }
@@ -2484,7 +2648,8 @@
                     },
                     "bytes_written": {
                       "type": "integer",
-                      "description": "Bytes of video/audio chunk data written so far, or in total once stopped."
+                      "description": "Bytes of video/audio chunk data written so far, or in total once stopped. A 64-bit count: it passes 2^31 on long recordings and can reach just under 4 GiB.",
+                      "format": "int64"
                     },
                     "compression_level": {
                       "type": "integer",
@@ -2498,9 +2663,10 @@
                         "none",
                         "clean",
                         "write_error",
-                        "disk_space_low"
+                        "disk_space_low",
+                        "size_limit"
                       ],
-                      "description": "Why the most recent video capture ended. 'none' means no capture has ended yet; 'write_error' covers failed writes and a failed final flush; 'disk_space_low' means the recording was stopped cleanly before the capture drive ran out of space (capture_min_free_space_mb setting)."
+                      "description": "Why the most recent video capture ended. 'none' means no capture has ended yet; 'write_error' covers failed writes and a failed final flush; 'disk_space_low' means the recording was stopped cleanly before the capture drive ran out of space (capture_min_free_space_mb setting). 'size_limit' means the AVI file reached the 4 GB limit of the AVI 1.0 format: the recording was stopped cleanly, the file is finished and playable, and only the frame that would not fit is missing. Start a new capture to go on recording."
                     },
                     "mode": {
                       "type": "string",
@@ -2634,7 +2800,7 @@
         ],
         "summary": "Type a string with paced key injection",
         "operationId": "postInputType",
-        "description": "Translates each character to its key equivalent and injects them paced to avoid overflowing the keyboard buffer. The optional cps parameter controls characters per second. Maximum 4096 characters per call. Characters with no key on the US layout are left out; `typed` and `skipped` in the response say how many.",
+        "description": "Translates each character to its key equivalent and injects them paced to avoid overflowing the keyboard buffer. The optional cps parameter controls characters per second. Maximum 4096 characters per call. Characters with no key on the US layout are left out; `typed` and `skipped` in the response say how many. Returns 503 `event_queue_full` (retryable) if the emulator had no room to schedule the keys; nothing was typed then.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2706,6 +2872,21 @@
           },
           "409": {
             "description": "Injection failed (e.g. another type in progress)."
+          },
+          "503": {
+            "description": "The emulator's timer event queue had no room to schedule the chain. error_code is `event_queue_full` and retryable is true: nothing was dispatched and nothing is held, and the queue drains by itself, so the same request can be sent again shortly.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Replay not started, the PIC event queue is full",
+                  "error_code": "event_queue_full",
+                  "retryable": true
+                }
+              }
+            }
           }
         }
       }
@@ -2717,7 +2898,7 @@
         ],
         "summary": "Scan memory for a value",
         "operationId": "searchMemory",
-        "description": "Scans a memory range for all occurrences of a value. The width selects byte (1), word (2), or dword (4) matching. Maximum scan span is 16 MB. 'matches' is capped at 'limit' (default 256, max 4096); 'total' reports the real match count even when it exceeds that, and 'truncated' says whether it did.",
+        "description": "Scans a memory range for all occurrences of a value. The width selects byte (1), word (2), or dword (4) matching. Maximum scan span is 16 MB. 'matches' is capped at 'limit' (default 256, max 4096); 'total' reports the real match count even when it exceeds that, and 'truncated' says whether it did. Bytes under armed execute breakpoints are compared as the original instruction, not the 0xCC trap byte (see GET /memory/{offset}/{len}).",
         "requestBody": {
           "required": true,
           "content": {
@@ -2789,7 +2970,7 @@
         ],
         "summary": "Scan memory for a masked byte signature",
         "operationId": "scanMemory",
-        "description": "Scans a memory range for a masked byte signature, e.g. Ghidra's copyable byte string '8B 46 ?? 50 E8': space-separated hex-pair bytes and '??' wildcards, 1-256 tokens, at least one fixed byte. Maximum scan span is 16 MB. Rejected with 400 when the pattern isn't selective enough for the requested span (too many wildcards would make it match almost everywhere) or when its fixed-byte count is too high for the span (would risk exceeding the scan time budget). 'matches' is capped at 'limit' (default 256, max 4096); 'total' reports the real match count even when it exceeds that, and 'truncated' says whether it did. If an execute breakpoint is active inside the range, the scan reads through its 0xCC trap byte to the real instruction underneath.",
+        "description": "Scans a memory range for a masked byte signature, e.g. Ghidra's copyable byte string '8B 46 ?? 50 E8': space-separated hex-pair bytes and '??' wildcards, 1-256 tokens, at least one fixed byte. Maximum scan span is 16 MB. Rejected with 400 when the pattern isn't selective enough for the requested span (too many wildcards would make it match almost everywhere) or when its fixed-byte count is too high for the span (would risk exceeding the scan time budget). 'matches' is capped at 'limit' (default 256, max 4096); 'total' reports the real match count even when it exceeds that, and 'truncated' says whether it did. Bytes under armed execute breakpoints are compared as the original instruction, not the 0xCC trap byte (see GET /memory/{offset}/{len}).",
         "requestBody": {
           "required": true,
           "content": {
@@ -2859,7 +3040,7 @@
         ],
         "summary": "Capture a memory range for later comparison",
         "operationId": "createMemorySnapshot",
-        "description": "Captures [start, end) (max 16 MB) so it can be compared against later with POST /memory/diff - the first step of a snapshot-and-refine workflow for locating an unknown value's address. Returns a handle. Snapshots are capped by total bytes across every live snapshot (32 MB, LRU-evicted, not capped by count), plus a backstop cap on the number of live snapshots.",
+        "description": "Captures [start, end) (max 16 MB) so it can be compared against later with POST /memory/diff - the first step of a snapshot-and-refine workflow for locating an unknown value's address. Returns a handle. Snapshots are capped by total bytes across every live snapshot (32 MB, LRU-evicted, not capped by count), plus a backstop cap on the number of live snapshots. Bytes under armed execute breakpoints are compared as the original instruction, not the 0xCC trap byte (see GET /memory/{offset}/{len}).",
         "requestBody": {
           "required": true,
           "content": {
@@ -2925,7 +3106,7 @@
         ],
         "summary": "Compare current memory against a snapshot and narrow the candidates",
         "operationId": "diffMemorySnapshot",
-        "description": "Compares current guest memory against a memory/snapshot handle and narrows it to whatever satisfies 'op'. The first diff call on a handle compares the whole captured range against fresh memory; every call after that re-checks only the addresses that survived the previous call, so repeated calls on the same handle progressively refine - each call re-baselines, so 'increased' means increased since the *previous* diff call, not the original snapshot. 'width' (1, 2, or 4 bytes, default 1) is only settable on a handle's first diff call and locks in from then on; a later call that names a different width is rejected. A handle that narrows to zero candidates is removed - the next diff on it, or on any handle that doesn't currently exist, fails with 404.",
+        "description": "Compares current guest memory against a memory/snapshot handle and narrows it to whatever satisfies 'op'. The first diff call on a handle compares the whole captured range against fresh memory; every call after that re-checks only the addresses that survived the previous call, so repeated calls on the same handle progressively refine - each call re-baselines, so 'increased' means increased since the *previous* diff call, not the original snapshot. 'width' (1, 2, or 4 bytes, default 1) is only settable on a handle's first diff call and locks in from then on; a later call that names a different width is rejected. A handle that narrows to zero candidates is removed - the next diff on it, or on any handle that doesn't currently exist, fails with 404. Bytes under armed execute breakpoints are compared as the original instruction, not the 0xCC trap byte (see GET /memory/{offset}/{len}).",
         "requestBody": {
           "required": true,
           "content": {
@@ -3352,7 +3533,7 @@
         ],
         "summary": "Write a CPU register",
         "operationId": "writeRegister",
-        "description": "Sets a general-purpose or segment register. General registers: eax, ebx, ecx, edx, esi, edi, esp, ebp. Segment registers: cs, ds, es, ss, fs, gs (values must be 0..0xFFFF).",
+        "description": "Sets a general-purpose or segment register. General registers: eax, ebx, ecx, edx, esi, edi, esp, ebp. Segment registers: cs, ds, es, ss, fs, gs (values must be 0..0xFFFF). In real and virtual 8086 mode a segment register takes any value, CS included. In protected mode a segment register is loaded the way a guest MOV would load it, with the same checks on the selector, and CS cannot be written at all: it takes a far transfer, which also changes CPL and the code size. A refused write answers 409 and leaves the register unchanged; the guest gets no exception from it.",
         "requestBody": {
           "required": true,
           "content": {
@@ -3415,6 +3596,21 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "Protected mode only: the segment register was not written. error_code is `selector_rejected` when the selector fails the checks a MOV to that register makes (outside its descriptor table, wrong type or privilege, segment not present), `cs_write_unsupported` for any write to CS, or `page_not_present` when the selector's descriptor is on a page the guest has not mapped. retryable is false.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "The guest is in protected mode and this selector cannot be loaded into that segment register; the register is unchanged",
+                  "error_code": "selector_rejected",
+                  "retryable": false
+                }
+              }
+            }
           }
         }
       }
@@ -3426,7 +3622,7 @@
         ],
         "summary": "Execute a batch of memory/CPU/port/freeze operations atomically",
         "operationId": "executeBatch",
-        "description": "Applies 1-64 memory, CPU register, I/O port, and freeze operations in order, in a single pass on the emulation thread - no other request can interleave mid-batch. Not a transaction: there is no rollback, only in-order application and (with on_error='abort', the default) an early stop once one op fails. Every op that was attempted gets a result; every op skipped by an abort gets status 'skipped'. Op count and per-batch byte budgets are deliberately tighter than the equivalent single-op routes - see /api/v1/dosbox/info's capabilities.batch.",
+        "description": "Applies 1-64 memory, CPU register, I/O port, and freeze operations in order, in a single pass on the emulation thread - no other request can interleave mid-batch. Not a transaction: there is no rollback, only in-order application and (with on_error='abort', the default) an early stop once one op fails. Every op that was attempted gets a result; every op skipped by an abort gets status 'skipped'. Op count and per-batch byte budgets are deliberately tighter than the equivalent single-op routes - see /api/v1/dosbox/info's capabilities.batch. With webserver_token_scopes set, the route needs `write`, and `read` as well when the batch contains an op that hands data back (mem_read, mem_cas, cpu_read, port_read). Without it the whole batch is refused with 403 and error_code `insufficient_scope` before any op runs. A cpu_write to a segment register follows the rules of PUT /cpu/register: in protected mode a refused selector or any write to CS gives that op status `register_rejected`, and a selector whose descriptor is on an unmapped page gives `page_not_present`; both carry `message` and count as a failed op for on_error.",
         "requestBody": {
           "required": true,
           "content": {
@@ -3480,6 +3676,21 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The batch contains an op that hands data back (mem_read, mem_cas, cpu_read, port_read) and the token lacks the `read` scope (error_code `insufficient_scope`), or the request was refused before routing (see the Forbidden response).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Token is missing the 'read' scope",
+                  "error_code": "insufficient_scope",
+                  "retryable": false
+                }
+              }
+            }
           }
         }
       }
@@ -3603,13 +3814,13 @@
         ],
         "summary": "Browse directories under the configured mount bases",
         "operationId": "mountDirectories",
-        "description": "Directory browser backing mount_allowed_bases: with no path parameter, lists the configured bases themselves; with one, lists the immediate subdirectories of that path (which must resolve to a directory under one of the bases). Lets an agent or the web control panel navigate to a mount target without already knowing the exact host path. Returned paths are independently re-validated against the same policy drive/mount enforces, so a path returned here will not then be refused.",
+        "description": "Directory browser backing mount_allowed_bases: with no path parameter, lists the configured bases themselves; with one, lists the immediate subdirectories of that path (which must be a directory under one of the bases). Lets an agent or the web control panel navigate to a mount target without already knowing the exact host path. Returned paths are independently re-validated against the same policy drive/mount enforces, so a path returned here will not then be refused. The whitelist check comes before anything else is said about the path: whatever lies outside the bases gets the same 403, whether it exists or not and whether it is a directory or a file. The path has to be under a base as written (made absolute, with . and .. folded) and again with its symlinks resolved, so a path that only reaches a base through a symlinked alias of it is outside too. Use the paths this route returns.",
         "parameters": [
           {
             "name": "path",
             "in": "query",
             "required": false,
-            "description": "Directory to list. Omit to list the configured allowed_bases themselves.",
+            "description": "Directory to list. Omit to list the configured allowed_bases themselves. An empty value or one with a NUL byte counts as outside the bases.",
             "schema": {
               "type": "string"
             }
@@ -3638,13 +3849,37 @@
             }
           },
           "400": {
-            "description": "path does not resolve to an existing directory, or is not a directory."
-          },
-          "403": {
-            "description": "path resolves outside every allowed mount base."
+            "description": "The path is under an allowed base but cannot be listed. error_code is `does_not_resolve` when it does not exist, or `not_a_directory`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "path is not a directory",
+                  "error_code": "not_a_directory",
+                  "retryable": false
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "error_code `outside_whitelist`: the path is not under any allowed mount base. Checked first, so this is also the answer for a nonexistent path or a file outside the bases, for a symlink below a base that leads out of it or nowhere, and for a path that reaches a base only through a symlinked alias. Other 403s are refusals before routing (see the Forbidden response).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "path is outside every allowed mount base",
+                  "error_code": "outside_whitelist",
+                  "retryable": false
+                }
+              }
+            }
           }
         }
       }
@@ -3656,7 +3891,7 @@
         ],
         "summary": "Query replay progress",
         "operationId": "getReplayStatus",
-        "description": "A finished, cancelled, or self-aborted chain keeps reporting its final total/dispatched/elapsed_ms/drift_ms rather than zeroing them out - checking status right after a replay ends is the normal sequence.",
+        "description": "A finished, cancelled, or self-aborted chain keeps reporting its final total/dispatched/elapsed_ms/drift_ms rather than zeroing them out - checking status right after a replay ends is the normal sequence. `held` lists the keys and mouse buttons that sequences currently hold down, finished ones included.",
         "responses": {
           "200": {
             "description": "Replay state.",
@@ -3673,7 +3908,13 @@
                   "remaining": 4,
                   "elapsed_ms": 317.76,
                   "drift_ms": -0.12,
-                  "current_frame": 2741
+                  "current_frame": 2741,
+                  "held": {
+                    "keys": [
+                      "KBD_leftshift"
+                    ],
+                    "buttons": []
+                  }
                 }
               }
             }
@@ -3691,22 +3932,56 @@
         ],
         "summary": "Cancel an active replay",
         "operationId": "deleteReplay",
-        "description": "Drains both the PIC-timed and frame-timed chains unconditionally, whichever (if either) is active. Safe to call when nothing is running - reports cancelled:false rather than erroring. Keys and mouse buttons the cancelled chain had pressed and not yet released are released, so nothing is left held down or auto-repeating in the guest.",
+        "description": "Drains both the PIC-timed and frame-timed chains unconditionally, whichever (if either) is active. Safe to call when nothing is running - reports cancelled:false rather than erroring. Keys and mouse buttons the cancelled chain had pressed and not yet released are released, and so is everything that sequences which already ran to their end left held, chain or no chain. After this call nothing injected is held down or auto-repeating in the guest. `released` names what was let go; `cancelled` only says whether a chain was running.",
         "responses": {
           "200": {
-            "description": "Cancelled (or nothing was running).",
+            "description": "Cancelled, or nothing was running. Held inputs are released either way.",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
                   "properties": {
                     "cancelled": {
-                      "type": "boolean"
+                      "type": "boolean",
+                      "description": "True if a chain was active and has been stopped."
+                    },
+                    "released": {
+                      "type": "object",
+                      "properties": {
+                        "keys": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          },
+                          "description": "Key names (KBD_...), in the order they were pressed."
+                        },
+                        "buttons": {
+                          "type": "array",
+                          "items": {
+                            "type": "string",
+                            "enum": [
+                              "left",
+                              "right",
+                              "middle"
+                            ]
+                          },
+                          "description": "Mouse button names."
+                        }
+                      },
+                      "description": "The keys and mouse buttons this call released. Both arrays are empty when nothing was held."
                     }
                   }
                 },
                 "example": {
-                  "cancelled": true
+                  "cancelled": true,
+                  "released": {
+                    "keys": [
+                      "KBD_leftshift"
+                    ],
+                    "buttons": [
+                      "left"
+                    ]
+                  }
                 }
               }
             }
@@ -3836,7 +4111,7 @@
           "Debug"
         ],
         "summary": "Pause execution",
-        "description": "Idempotent: pausing an already-paused emulator does nothing and returns status 'ok' with the stop it is already in (same stop_id); no new stop is published.",
+        "description": "Idempotent: pausing an already-paused emulator does nothing and returns status 'ok' with the stop it is already in (same stop_id); no new stop is published. Pausing leaves the guest's keyboard buffer alone, and so does a breakpoint stop: keys already typed or injected for the guest are still there after the resume. Only the debugger hotkey clears the buffer.",
         "operationId": "debugPause",
         "responses": {
           "200": {
@@ -4320,7 +4595,7 @@
           "Debug"
         ],
         "summary": "Disassemble instructions starting at segment:offset",
-        "description": "Real-mode-style seg:off addressing, decoded with the live CS's current operand-size default - not a protected-mode GDT resolution. Always available, regardless of the debugger capability. Reading never faults the guest. Where an execute breakpoint is armed, `bytes` and `text` show the original instruction, not the 0xCC trap byte. `target` of a relative branch decoded with a 16-bit operand size wraps inside the 64K of the segment, like IP does.",
+        "description": "Real-mode-style seg:off addressing, decoded with the live CS's current operand-size default - not a protected-mode GDT resolution. Always available, regardless of the debugger capability. Reading never faults the guest. Where an execute breakpoint is armed, `bytes` and `text` show the original instruction, not the 0xCC trap byte. The target of a relative branch decoded with a 16-bit operand size wraps inside the 64K of the segment, like IP does, and `text` prints the same wrapped address that `target` reports: a jump at FFFE to $+10 shows 0010, not 10010.",
         "operationId": "debugDisassemble",
         "parameters": [
           {
@@ -4890,7 +5165,7 @@
           "Wait"
         ],
         "summary": "Long-poll for a condition",
-        "description": "One request, one wait: blocks the calling connection (never the emulation thread) until the condition named by 'for' is satisfied or timeout_ms elapses. 'for' is one of text, screen_change, frames, replay_done, memory, stopped, script_done, program, each taking its own extra fields - see the engine's wait.h for the full per-condition field list. reason on return is 'matched', 'timeout', 'emulator_stopped' (a frame-driven condition can't progress while paused), 'shutting_down', or 'error'.",
+        "description": "One request, one wait: blocks the calling connection (never the emulation thread) until the condition named by 'for' is satisfied or timeout_ms elapses. 'for' is one of text, screen_change, frames, replay_done, memory, stopped, script_done, program, each taking its own extra fields - see the engine's wait.h for the full per-condition field list. reason on return is 'matched', 'timeout', 'emulator_stopped' (a frame-driven condition can't progress while paused), 'shutting_down', or 'error'. With webserver_token_scopes set, the route needs `read` plus the scope of whatever the condition observes: `media` for text and screen_change, `input` for replay_done, `debug` for stopped, `script` for script_done; frames, memory and program need nothing beyond `read`. A token without that scope gets 403 with error_code `insufficient_scope` once the body has parsed, and no wait is started.",
         "operationId": "waitFor",
         "requestBody": {
           "required": true,
@@ -5002,12 +5277,55 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
-          "501": {
-            "description": "for: 'stopped' needs a debugger-enabled build.",
+          "403": {
+            "description": "The token lacks the scope the requested condition needs (error_code `insufficient_scope`), or the request was refused before routing (see the Forbidden response).",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Token is missing the 'media' scope",
+                  "error_code": "insufficient_scope",
+                  "retryable": false
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Four waits are already blocked. error_code is `too_many_waiters`; retry once one of them has returned.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Too many concurrent /api/v1/wait requests (max 4)",
+                  "error_code": "too_many_waiters",
+                  "retryable": true
+                }
+              }
+            }
+          },
+          "501": {
+            "description": "for: 'stopped' needs a debugger-enabled build. error_code is `not_implemented`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "wait_for stopped: debugger capability not built in this binary",
+                  "error_code": "not_implemented",
+                  "retryable": false
                 }
               }
             }
@@ -5053,7 +5371,7 @@
                 "example": {
                   "name": "dosbox-automation",
                   "version": "0.84-vc1 (abc12)",
-                  "mcp_protocol": "1.15"
+                  "mcp_protocol": "1.16"
                 }
               }
             }
@@ -5111,10 +5429,23 @@
     "responses": {
       "Unauthorized": {
         "description": "Missing or invalid bearer token.",
+        "headers": {
+          "WWW-Authenticate": {
+            "description": "Always `Bearer realm=\"dosbox-automation\"`.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        },
         "content": {
           "application/json": {
             "schema": {
               "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": "Unauthorized",
+              "error_code": "unauthorized",
+              "retryable": false
             }
           }
         }
@@ -5172,7 +5503,7 @@
         }
       },
       "Forbidden": {
-        "description": "Refused before routing. error_code is `forbidden_host` (Host header missing, repeated, malformed or not an accepted name), `forbidden_origin` (Origin header is not this request's own Host), `forbidden_fetch_site` (Sec-Fetch-Site is neither same-origin nor none on an API route) or `insufficient_scope` (the token lacks the scope the route needs, see webserver_token_scopes). Any route can return this.",
+        "description": "Refused before routing. error_code is `forbidden_host` (Host header missing, repeated, malformed or not an accepted name), `forbidden_origin` (Origin header is not this request's own Host), `forbidden_fetch_site` (Sec-Fetch-Site is neither same-origin nor none on an API route) or `insufficient_scope` (the token lacks the scope the route needs, see webserver_token_scopes). Any route can return this. POST /api/v1/wait and POST /api/v1/batch decide their scope from the request body and so answer `insufficient_scope` from the handler, after the body has parsed.",
         "content": {
           "application/json": {
             "schema": {
@@ -5238,7 +5569,8 @@
             "type": "boolean"
           },
           "is_shell": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "True while a DOS shell is waiting at its prompt for a command. False during startup, while AUTOEXEC.BAT or another batch file runs, and while a program or command started from the prompt is running."
           },
           "program": {
             "type": "string"
@@ -5306,7 +5638,8 @@
             "type": "string"
           },
           "is_shell": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "True while a DOS shell is waiting at its prompt for a command. False during startup, while AUTOEXEC.BAT or another batch file runs, and while a program or command started from the prompt is running."
           },
           "is_booted": {
             "type": "boolean"
@@ -5509,7 +5842,7 @@
           },
           "x_rel": {
             "type": "number",
-            "description": "Horizontal mouse delta in pixels, positive right (mouse_move events). Ignored if 'x_abs'/'y_abs' are also given on the same event. Must be a finite number in -32767..32767.",
+            "description": "Horizontal mouse delta in pixels, positive right (mouse_move events). Ignored if 'x_abs'/'y_abs' are also given on the same event. With 'x_norm'/'y_norm' the deltas still feed the mickey counters. Must be a finite number in -32767..32767.",
             "minimum": -32767,
             "maximum": 32767
           },
@@ -5541,19 +5874,39 @@
           },
           "frame": {
             "type": "integer",
-            "description": "Frame number for frame-locked replay (recording format), counted from the first frame rendered after the chain was armed."
+            "description": "Frame number for frame-locked replay (recording format), counted from the first frame rendered after the chain was armed. Give it on every event of the sequence or on none; a mix is a 400."
           },
           "x_abs": {
             "type": "integer",
             "minimum": 0,
             "maximum": 65535,
-            "description": "Warp the DOS mouse driver's cursor to this exact guest pixel X position (mouse_move events) - the same closed loop as POST /input/mouse, folded into a sequence event. Must be given together with 'y_abs', or not at all; when given, 'x_rel'/'y_rel' on the same event are ignored. No effect if the guest never started the INT 33h driver (see GET /input/mouse's driver_started)."
+            "description": "Warp the DOS mouse driver's cursor to this exact guest pixel X position (mouse_move events) - the same closed loop as POST /input/mouse, folded into a sequence event. Must be given together with 'y_abs', or not at all; when given, 'x_rel'/'y_rel' on the same event are ignored. No effect if the guest never started the INT 33h driver (see GET /input/mouse's driver_started). Cannot be combined with 'x_norm'/'y_norm'."
           },
           "y_abs": {
             "type": "integer",
             "minimum": 0,
             "maximum": 65535,
             "description": "Guest pixel Y position. See 'x_abs'."
+          },
+          "x_norm": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Pointer X position inside the emulated screen as a fraction, 0.0 (left) to 1.0 (right), for mouse_move events. The mouse is moved the way an uncaptured (seamless) host pointer moves it: the INT 33h driver places its cursor from this position. Recordings made with the mouse not captured carry it. Must be given together with 'y_norm', or not at all, and not on an event that has 'x_abs'/'y_abs'."
+          },
+          "y_norm": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Pointer Y position, 0.0 (top) to 1.0 (bottom). See 'x_norm'."
+          },
+          "host_x_abs": {
+            "type": "number",
+            "description": "Accepted on mouse_move events and ignored. Present in recording dumps (host window pixels at record time); allowed here so a dump can be posted back unchanged. Must be a number."
+          },
+          "host_y_abs": {
+            "type": "number",
+            "description": "Accepted and ignored. See 'host_x_abs'."
           }
         }
       },
@@ -5588,10 +5941,11 @@
       },
       "RecordedInputEvent": {
         "type": "object",
-        "description": "The shape of one entry in RecordingResult.events (GET/POST .../record/stop?include_events=true) - a recorded event as captured, not a request body. Shares most fields with InputEvent, but a recorded mouse_move's absolute position is host window pixels at record time (host_x_abs/host_y_abs), a different coordinate space from InputEvent's 'x_abs'/'y_abs' (guest DOS screen pixels) - deliberately different field names, so reposting a dump verbatim as a /input/sequence body can't silently warp the cursor to the wrong place.",
+        "description": "The shape of one entry in RecordingResult.events (POST .../record/stop?include_events=true) - a recorded event as captured. A dump can be posted back unchanged as the 'events' array of POST /input/sequence. A recorded mouse_move has the movement (x_rel/y_rel) and the pointer's host window position at record time (host_x_abs/host_y_abs), which /input/sequence accepts and ignores: host window pixels are not InputEvent's 'x_abs'/'y_abs' (guest DOS screen pixels), hence the different names. A move made while the mouse was not captured also has x_norm/y_norm, which replay uses to place the cursor. Ahead of the first mouse event of a recording (move or button) sits the cursor anchor: a mouse_move with x_abs/y_abs in guest pixels and no host_* fields, at the same t and frame, which warps the INT 33h cursor to where it was at that moment so the relative movement that follows lands on the same pixels. No anchor is recorded when the guest has no INT 33h driver to ask.",
         "properties": {
           "t": {
-            "type": "integer"
+            "type": "number",
+            "description": "Milliseconds since the recording started."
           },
           "type": {
             "type": "string",
@@ -5630,11 +5984,31 @@
           },
           "host_x_abs": {
             "type": "number",
-            "description": "Host window pixel X position at record time. Diagnostic only - not the coordinate space InputEvent's 'x_abs' expects."
+            "description": "Host window pixel X position at record time. For inspection only; /input/sequence ignores it. Not on the cursor anchor event."
           },
           "host_y_abs": {
             "type": "number",
             "description": "Host window pixel Y position at record time. See 'host_x_abs'."
+          },
+          "x_abs": {
+            "type": "number",
+            "description": "Cursor anchor event only: guest pixel X position of the INT 33h cursor, the same meaning as InputEvent's 'x_abs'."
+          },
+          "y_abs": {
+            "type": "number",
+            "description": "Cursor anchor event only: guest pixel Y position."
+          },
+          "x_norm": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Pointer X position inside the emulated screen, 0.0 to 1.0. Only on a mouse_move recorded while the mouse was not captured. Same meaning as InputEvent's 'x_norm'."
+          },
+          "y_norm": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 1,
+            "description": "Pointer Y position, 0.0 to 1.0. See 'x_norm'."
           }
         }
       },
@@ -5816,7 +6190,7 @@
         "properties": {
           "drive": {
             "type": "string",
-            "description": "Drive letter, e.g. A."
+            "description": "Drive letter: one letter A-Z in either case, optionally followed by a colon. The response gives it back in upper case without the colon."
           },
           "image": {
             "type": "string",
@@ -6318,6 +6692,31 @@
           },
           "current_frame": {
             "type": "integer"
+          },
+          "held": {
+            "type": "object",
+            "properties": {
+              "keys": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                },
+                "description": "Key names (KBD_...), in the order they were pressed."
+              },
+              "buttons": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "left",
+                    "right",
+                    "middle"
+                  ]
+                },
+                "description": "Mouse button names."
+              }
+            },
+            "description": "Keys and mouse buttons the replay engines have pressed and not released: by a running chain, and by sequences that ran to their end with something still down (a lone press is how a client holds a key across requests). An entry goes away when a release for it arrives from any source, API or user. DELETE /input/replay releases all of them."
           }
         }
       },
@@ -6450,8 +6849,10 @@
               "registry_full",
               "out_of_range",
               "page_not_present",
+              "register_rejected",
               "skipped"
-            ]
+            ],
+            "description": "`register_rejected` is cpu_write only: the guest is in protected mode and the segment register did not take the selector, or the register is CS. `page_not_present` comes from the memory ops and from a cpu_write whose selector's descriptor is on an unmapped page. In both cases the register is unchanged."
           },
           "addr": {
             "type": "integer",
@@ -6479,7 +6880,7 @@
           },
           "message": {
             "type": "string",
-            "description": "Present only for status out_of_range and page_not_present."
+            "description": "Present only for status out_of_range, page_not_present and register_rejected."
           }
         }
       },
@@ -6667,7 +7068,7 @@
         "properties": {
           "drive": {
             "type": "string",
-            "description": "Drive letter, e.g. C."
+            "description": "Drive letter: one letter A-Z in either case, optionally followed by a colon. The response gives it back in upper case without the colon."
           },
           "path": {
             "type": "string",

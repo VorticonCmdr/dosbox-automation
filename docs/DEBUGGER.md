@@ -209,6 +209,11 @@ Limits are in `capabilities.debug_call` of `GET /api/v1/dosbox/info`.
   removed at the next stop of any kind, not only at its target.
 - `POST /debug/pause` while paused does nothing and returns the stop the
   guest is already in.
+- A REST pause and a breakpoint stop leave the guest's keyboard buffer
+  alone, so keys typed or injected before the stop are still there after
+  the resume. Only the `Alt+Pause` hotkey clears it.
+- Integers in request bodies of the debug routes must fit their documented
+  range. A value of 2^63 or more is a 400 and never wraps.
 - `GET /debug/wait` without `since_stop_id` returns the current stop when
   paused and otherwise waits for the next one.
 - `DELETE /debug/watches` with an address removes every watch at that
@@ -219,7 +224,21 @@ Limits are in `capabilities.debug_call` of `GET /api/v1/dosbox/info`.
 - Disassembly shows the original bytes under armed breakpoints, never
   faults the guest, and only reports `page_not_present` or `truncated`
   when an instruction itself needs an unmapped byte. Branch targets of
-  16-bit code wrap at 64K.
+  16-bit code wrap at 64K, and `text` prints the same wrapped address
+  that `target` reports.
+- Every route that reads guest memory (memory read, search, scan,
+  snapshot/diff, batch, memory waits, Lua) returns the original
+  instruction byte where an execute breakpoint has its `0xCC` patched in.
+  This also covers a patch that could not be put back yet because its
+  page was unmapped when the breakpoint was disarmed.
+- `PUT /cpu/register` in protected mode loads a segment register like a
+  guest `MOV` would. A selector that fails those checks is a 409
+  `selector_rejected`, any write to CS a 409 `cs_write_unsupported`, and
+  a selector whose descriptor sits on an unmapped page a 409
+  `page_not_present`. The register is unchanged and the guest gets no
+  exception. In a batch the same cases are the per-op statuses
+  `register_rejected` and `page_not_present`. Real and virtual 8086 mode
+  take any value, CS included.
 
 Stepping out of the current function and running to a specific address exist
 through the debugger REST API (`/api/v1/debug/step_out`,

@@ -64,6 +64,9 @@
     "program": "COMMAND",
     "canonical_name": "COMMAND.COM"
 }</code></pre>
+            <p><code>is_shell</code> is true only while a shell waits at its
+            prompt. It is false during startup, while a batch file runs, and
+            while a program or command started from the prompt is running.</p>
 
             <h2 class="single">GET /api/v1/program/state</h2>
             <p>Currently running program information.</p>
@@ -108,7 +111,21 @@
             <code>KBD_right</code>, and all modifier/special keys.</p>
             <p>Button names: <code>left</code>, <code>right</code>,
             <code>middle</code>.</p>
-            <p>Returns 400 for unknown key names, event types, or button names.</p>
+            <p>Returns 400 for unknown key names, event types, or button names,
+            and when only some of the events carry <code>frame</code>: give it
+            on every event or on none.</p>
+            <p>A <code>mouse_move</code> can also carry an exact guest pixel
+            position (<code>x_abs</code>/<code>y_abs</code>) or a pointer
+            position as a fraction of the screen
+            (<code>x_norm</code>/<code>y_norm</code>, 0.0 to 1.0). Each pair
+            must be given whole, and the two cannot be combined.</p>
+            <p>Returns 503 with <code>error_code</code>
+            <code>event_queue_full</code> when the emulator had no room to
+            schedule the sequence. Nothing was sent; retry shortly.</p>
+            <p>Keys and buttons a finished sequence left pressed show up under
+            <code>held</code> in <code>GET /api/v1/input/replay/status</code>.
+            <code>DELETE /api/v1/input/replay</code> releases them and reports
+            them under <code>released</code>.</p>
 
             <!-- ========== RECORDING ========== -->
 
@@ -122,7 +139,11 @@
 
             <h2 class="single">POST /api/v1/input/record/stop</h2>
             <p>Stop recording and return all captured events. The returned
-            events can be replayed via <code>/input/sequence</code>.</p>
+            events can be posted back to <code>/input/sequence</code> as they
+            are. A recording with mouse input starts with a
+            <code>mouse_move</code> that carries the cursor position in guest
+            pixels (<code>x_abs</code>/<code>y_abs</code>), so the replay
+            starts from the same place.</p>
             <pre><code>{
     "event_count": 42,
     "duration_ms": 5234.5,
@@ -151,6 +172,8 @@
                 <li><code>format</code>: <code>jpeg</code> (default),
                 <code>png</code>, or <code>raw</code></li>
                 <li><code>quality</code>: 1–100 (JPEG only, default 98)</li>
+                <li><code>scale</code>: 1, 2, 4 or 8. Shrinks the image to
+                1/scale of its size (JPEG and PNG only)</li>
             </ul>
             <p>Also respects the <code>Accept</code> header:
             <code>image/png</code> or
@@ -182,13 +205,28 @@
     "drive": "A",
     "image": "/path/to/disk2.img"
 }</code></pre>
-            <p>Returns 400 for missing fields, invalid drive letters, or
-            files that do not exist.</p>
+            <p><code>drive</code> is a single letter, optionally followed by
+            a colon.</p>
+            <p>Returns 400 for missing fields, invalid drive letters, and
+            images the mount policy refuses. A path outside the allowed
+            image roots always gets <code>error_code</code>
+            <code>outside_whitelist</code>, whether the file exists or
+            not.</p>
 
             <!-- ========== CPU ========== -->
 
             <h2 class="single">GET /api/v1/cpu/state</h2>
             <p>Read all CPU registers.</p>
+
+            <h2 class="single">PUT /api/v1/cpu/register</h2>
+            <p>Write one register.</p>
+            <pre><code>{"register": "eax", "value": 0}</code></pre>
+            <p>In protected mode a segment register is loaded like a guest
+            <code>MOV</code> would load it. A selector that fails those
+            checks gets 409 with <code>error_code</code>
+            <code>selector_rejected</code>, and CS cannot be written at all
+            (<code>cs_write_unsupported</code>). The register is unchanged in
+            both cases.</p>
 
             <!-- ========== MEMORY ========== -->
 
@@ -204,6 +242,9 @@
             <p>By default this outputs the raw binary data; set <code>Accept:
               application/json</code> to request a JSON response with the data
             encoded in Base64.</p>
+
+            <p>Where an execute breakpoint is armed, reads return the
+            original instruction byte, not the breakpoint's trap byte.</p>
 
             <h2 class="first">PUT /api/v1/memory/:offset</h2>
             <h2 class="last">PUT /api/v1/memory/:segment/:offset</h2>
@@ -234,11 +275,20 @@
             <p><strong>Response</strong></p>
             <pre><code>{"addr": physical_address}</code></pre>
             <p>The XMS allocator only supports <code>BEST_FIT</code>.</p>
+            <p>Conventional and upper memory blocks belong to the system,
+            not to the running program, and stay allocated until freed
+            through <code>memory/free</code>.</p>
 
             <h2 class="single">POST /api/v1/memory/free</h2>
             <p>Free allocated memory at the given address.</p>
             <pre><code>{"addr": physical_address}</code></pre>
+            <p><strong>Response</strong></p>
+            <pre><code>{"status": "ok", "addr": physical_address}</code></pre>
             <p>Returns 400 on invalid addresses.</p>
+            <p>Conventional and upper memory calls on both routes return 409
+            with <code>error_code</code> <code>page_not_present</code> while
+            the guest has paging on and part of its first megabyte is not
+            mapped. Nothing is changed then.</p>
 
             <!-- ========== DOS ========== -->
 

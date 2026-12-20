@@ -657,7 +657,7 @@ Cheap follow-on: honour `x_abs` in `dispatch_input_event` when present, tracked 
 **Shipped.** Every piece of the plan text landed, plus one deliberate design addition the plan didn't spell out (the coordinate-space rename below) and one deliberate scope narrowing found necessary during review (the Win386 refusal below).
 
 - **Engine (`src/hardware/input/mouse.h`/`mouseif_dos_driver.cpp`)**: `MOUSEDOS_GetPosition()` / `MOUSEDOS_GetButtons()` return `std::optional<MouseDosPosition{x,y}>` / `std::optional<MouseDosButtons{left,right,middle}>` (`std::nullopt` rather than an out-param `started` bool, matching this codebase's "prefer optional over sentinel values" rule) over `get_pos_x`/`get_pos_y`/`state.GetButtons()`. `MOUSEDOS_SetPosition(x,y)` sets `state.SetPosX`/`SetPosY` directly (bypassing `move_cursor()`, which has no path that lands on an exact guest pixel - the plan's own analysis), `limit_coordinates()`, `draw_cursor()` for immediate redraw. Triggering "the guest callback fires" needed a new mechanism beyond the plan text: a `pending.force_moved_event` flag, checked at the top of `update_moved()` (the function `MOUSEDOS_DoInterrupt` calls to compute the event mask) - short-circuits straight to reporting `MouseHasMoved` once, since `move_cursor()`'s own before/after position comparison would otherwise see nothing left to do (the position was already applied directly) and report no event at all in the default non-immediate-mode configuration. `GET`/`POST /api/v1/input/mouse` (`src/webserver/input.h`/`.cpp`) are Bridge Commands (`MouseGetPositionCommand`/`MouseSetPositionCommand`) since `MouseDriverState` reads/writes live guest memory; `POST` re-reads the position after the clamp via `MOUSEDOS_GetPosition` and returns what was actually applied, not an echo of the request. `capabilities.input.limits.max_mouse_coordinate` (65535) added to `capabilities.cpp`.
-- **Coordinate-space redesign, not in the plan text.** A hand-authored `mouse_move` event's `x_abs`/`y_abs` now means guest DOS pixels (this item's whole point), but `InputRecording::OnMouseMove` already recorded genuine `x_abs`/`y_abs` in a *different* space - raw host window pixels from SDL, unchanged by this item. Reposting a `record_stop` dump verbatim into `/input/sequence` (an established, tested pattern - see 2.13) would have silently fed host pixels into the new guest-pixel warp. Closed by field name, not by trust: `event_to_json` (renamed `EventToJson`, exposed for testing) now serializes a recorded `mouse_move`'s absolute position as `host_x_abs`/`host_y_abs`, outside the request-body whitelist, so a reposted dump 400s loudly on the unrecognized field instead of warping the cursor with the wrong numbers. `InputEvent` gained `has_abs` (only ever set by the `/input/sequence` JSON parser, never by the recording pipeline), and `dispatch_input_event`'s `MouseMove` case branches on it: `has_abs` calls `MOUSEDOS_SetPosition`, otherwise the existing `MOUSE_InjectMoved(x_rel,y_rel)`. The JSON parser requires `x_abs`/`y_abs` given together or not at all (400 otherwise, matching 3.3's `crop_x/y/w/h` `dependentRequired` precedent) and validates each through a new `parse_mouse_coordinate`, built on an exported `IsValidMouseCoordinateDouble(double)` (NaN/Inf/fractional/range-checked without ever narrowing an out-of-range-but-finite double to an integer type, which would be UB) layered over the also-exported `IsValidMouseCoordinate(int64_t)` - confirmed directly, not assumed, that `nlohmann::json::get<uint16_t>()` silently wraps a negative or an over-65535 value rather than throwing.
+- **Coordinate-space redesign, not in the plan text.** A hand-authored `mouse_move` event's `x_abs`/`y_abs` now means guest DOS pixels (this item's whole point), but `InputRecording::OnMouseMove` already recorded genuine `x_abs`/`y_abs` in a *different* space - raw host window pixels from SDL, unchanged by this item. Reposting a `record_stop` dump verbatim into `/input/sequence` (an established, tested pattern - see 2.13) would have silently fed host pixels into the new guest-pixel warp. Closed by field name, not by trust: `event_to_json` (renamed `EventToJson`, exposed for testing) now serializes a recorded `mouse_move`'s absolute position as `host_x_abs`/`host_y_abs`, outside the request-body whitelist, so a reposted dump 400s loudly on the unrecognized field instead of warping the cursor with the wrong numbers. (Later changed: `/input/sequence` now accepts and ignores `host_x_abs`/`host_y_abs`, so a dump reposts as it is. See "Behaviour changed since" near the end.) `InputEvent` gained `has_abs` (only ever set by the `/input/sequence` JSON parser, never by the recording pipeline), and `dispatch_input_event`'s `MouseMove` case branches on it: `has_abs` calls `MOUSEDOS_SetPosition`, otherwise the existing `MOUSE_InjectMoved(x_rel,y_rel)`. The JSON parser requires `x_abs`/`y_abs` given together or not at all (400 otherwise, matching 3.3's `crop_x/y/w/h` `dependentRequired` precedent) and validates each through a new `parse_mouse_coordinate`, built on an exported `IsValidMouseCoordinateDouble(double)` (NaN/Inf/fractional/range-checked without ever narrowing an out-of-range-but-finite double to an integer type, which would be UB) layered over the also-exported `IsValidMouseCoordinate(int64_t)` - confirmed directly, not assumed, that `nlohmann::json::get<uint16_t>()` silently wraps a negative or an over-65535 value rather than throwing.
 - **Bridge (`dosbox_mcp/tools/input.py`)**: new `mouse_position` (`risk="read"`) and `mouse_set_position` (`risk="mutate_guest"`, `interact_ok=True`, `idempotent=True` - warping to the same `(x,y)` twice leaves the same end state) tools. `mouse_move`'s `x_abs`/`y_abs` schema properties changed from `number`/"recording metadata, not used for injection" to `integer` `0..65535`/"warp the cursor", with a new `dependentRequired` on the `mouse_move` branch only. `input_sequence`'s corner-sweep-hack paragraph deleted and replaced with the real capability, per the plan's explicit instruction.
 - **Adversarial review (4 dimensions - engine correctness, trust-boundary security, coordinate-space consistency, bridge/plan conformance - each finding independently re-verified by 2 skeptical agents): 12 raw findings, all 12 confirmed, 0 rejected.** All fixed:
   1. **(high) `MOUSEDOS_SetPosition` never cleared `pending.x_rel`/`y_rel`, so a relative delta queued just before the warp (real host motion, or an `x_rel`/`y_rel` event batched alongside the `x_abs` one in the same `/input/sequence` call) silently re-applied on top of the just-warped position the next time *any* unrelated movement occurred** - and the new `force_moved_event` short-circuit made this worse by returning from `update_moved()` before `move_cursor()` (the only place that resets those fields) ever ran. Confirmed independently from two review dimensions with an exact reproduction (`x_rel:500` then `x_abs` in one batch, then any small unrelated move later jumps the cursor by the stale 500). Fixed: `MOUSEDOS_SetPosition` now zeroes `pending.x_rel`/`y_rel` itself - a warp supersedes any relative motion already queued. Live-verified (direct HTTP and the real MCP dispatch path) and covered by a new `tests/integration/test_api_contract.py` regression test reproducing the exact scenario.
@@ -1850,6 +1850,74 @@ build in use rather than carried between projects.
 re-derived from source independently of the measurement, so the finding transfers; the two numbers
 do not. They move with the plugin version, and would move again if a future release adds a service
 to one construction site and not the other, which is the whole failure being described.
+
+---
+
+## Behaviour changed since
+
+The item write-ups above are history and were not rewritten. Where they
+disagree with the list below, the list (and `resources/webserver/openapi.json`)
+is right. Protocol 1.16.
+
+- **Recording dumps repost as they are (2.13, 2.14).** `/input/sequence`
+  accepts and ignores `host_x_abs`/`host_y_abs` on a `mouse_move`. A move
+  recorded with the mouse not captured carries `x_norm`/`y_norm` (0.0-1.0),
+  which replay uses to place the cursor; hand-written events may use them
+  too (both or neither, not together with `x_abs`/`y_abs`). A recording puts
+  a cursor anchor ahead of its first mouse event: a `mouse_move` with
+  `x_abs`/`y_abs` in guest pixels and no `host_*` fields.
+- **`frame` on all events or none.** A sequence with `frame` on only some
+  events is a 400.
+- **Held inputs are visible and releasable.** `GET /input/replay/status`
+  has `held: {keys, buttons}`, which includes what finished sequences left
+  down. `DELETE /input/replay` releases those too and returns
+  `released: {keys, buttons}`.
+- **`event_queue_full`.** `/input/sequence` and `/input/type` answer 503
+  (retryable) when the PIC event queue has no room for the chain.
+- **Segment register writes (2.18).** In protected mode
+  `PUT /cpu/register` loads a segment register like a guest `MOV`: 409
+  `selector_rejected`, `cs_write_unsupported` (CS is never writable there)
+  or `page_not_present`. Batch `cpu_write` reports `register_rejected` or
+  `page_not_present` per op, with `message`.
+- **Batch scope (4.7).** `mem_cas` counts as a read: its conflict answer
+  carries the bytes found, so a batch with one needs `read` too.
+- **Wait scope (1.8, 4.7).** `POST /wait` also needs the scope of what it
+  waits on: `media` for `text`/`screen_change`, `input` for `replay_done`,
+  `debug` for `stopped`, `script` for `script_done`.
+- **Mount paths (2.11).** `drive/mount`, `drive/swap` and
+  `mount/directories` answer `outside_whitelist` first and uniformly for
+  anything outside the allowed roots (400 on the two POSTs, 403 on the
+  browser), including nonexistent paths, files, and paths that reach a root
+  only through a symlinked alias. `drive/mount` has 400 `path_too_long`
+  (resolved directory over 511 bytes). `drive` is one letter with an
+  optional colon; "CDROM" is no longer taken for C.
+- **`page_not_present` on DOS structure routes (2.10, 2.11).** `drive/mount`,
+  `drive/swap`, `memory/allocate` (CONV/UMA), `memory/free` (DOS blocks),
+  `memory/allocations` and `dos/internals` answer 409 while the guest has
+  paging on and part of its first megabyte is not mapped.
+- **Breakpoint bytes (2.5, 2.9).** Every route that reads guest memory
+  returns the original byte under an armed execute breakpoint, not only
+  disassembly and the scan.
+- **Disassembly.** For 16-bit branches `text` shows the same wrapped
+  target as `target`.
+- **Keyboard buffer.** `debug/pause` and breakpoint stops no longer empty
+  the guest keyboard buffer; only the hotkey does.
+- **Integers.** 2^63 and above is a 400 on the debug routes as well.
+- **Video capture (2.15).** `last_stop_reason` has `size_limit` for the
+  4 GB limit of AVI 1.0; the file is finished cleanly. `bytes_written` is
+  a 64-bit count.
+- **`scale` (3.3).** It is a divisor (box-filter downscale), which is what
+  3.3 built; the spec used to call it an upscale factor.
+- **script/load rate limit (3.5).** One accepted load per 2 s. A load the
+  engine refuses with 400 (compile error) can be retried after 100 ms.
+  Debug log names can carry an ordinal after the timestamp
+  (`lua-debug-<ts>.2-<name>.log`) when two logs open in the same second.
+- **`is_shell`.** True only while a shell waits at its prompt, not during
+  startup, batch files or a running program.
+- **Token file and doc pages (4.6).** The token file is created owner-only
+  through a unique temp file. Doc pages are public only when served from the
+  bundled resource directory, which is never looked up in the working
+  directory. See `docs/SECURITY.md`.
 
 ---
 
