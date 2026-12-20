@@ -265,6 +265,23 @@ def test_drive_swap_empty_drive(dosbox_e2e, tmp_path):
     assert r.status_code == 400
 
 
+def test_drive_swap_virtual_drive_refused(dosbox_e2e, tmp_path):
+    """Swapping an image onto the internal Z: drive is refused, Z: stays."""
+    game_dir = tmp_path / "game"
+    game_dir.mkdir()
+    disk = write_floppy_image(game_dir / "disk.img")
+
+    inst = dosbox_e2e(conf_dir=game_dir, allowed_image_roots=[game_dir])
+    r = inst.client.drive_swap("Z", str(disk))
+    assert r.status_code == 409, f"Expected 409, got {r.status_code}: {r.text}"
+    assert r.json().get("error_code") == "virtual_drive"
+
+    listing = inst.client.drive_list().json()
+    entry = next(d for d in listing["drives"] if d["letter"] == "Z")
+    assert entry["mounted"] is True
+    assert entry["type"] == "virtual"
+
+
 # -----------------------------------------------------------------------
 # Mount lock: initial state is unlocked
 # -----------------------------------------------------------------------
@@ -558,7 +575,7 @@ def test_drive_mount_file_rejected(dosbox_e2e, tmp_path):
 
 
 def test_drive_mount_remount_overwrites(dosbox_e2e, tmp_path):
-    """Mounting over an already-mounted letter overwrites it, no unmount needed."""
+    """Mounting over an already-mounted letter replaces it in one call."""
     game_dir = tmp_path / "game"
     game_dir.mkdir()
     data_dir = tmp_path / "data"
@@ -573,6 +590,44 @@ def test_drive_mount_remount_overwrites(dosbox_e2e, tmp_path):
     listing = inst.client.drive_list().json()
     entry = next(d for d in listing["drives"] if d["letter"] == "W")
     assert entry["read_only"] is True
+
+
+def test_drive_mount_virtual_drive_refused(dosbox_e2e, tmp_path):
+    """Mounting over the internal Z: drive is refused, Z: stays."""
+    game_dir = tmp_path / "game"
+    game_dir.mkdir()
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+
+    inst = dosbox_e2e(conf_dir=game_dir, allowed_bases=[data_dir])
+    r = inst.client.drive_mount("Z", str(data_dir))
+    assert r.status_code == 409, f"Expected 409, got {r.status_code}: {r.text}"
+    assert r.json().get("error_code") == "virtual_drive"
+
+    listing = inst.client.drive_list().json()
+    entry = next(d for d in listing["drives"] if d["letter"] == "Z")
+    assert entry["mounted"] is True
+    assert entry["type"] == "virtual"
+
+
+def test_drive_mount_remount_replaces_directory(dosbox_e2e, tmp_path):
+    """A remount onto another directory shows the new one in the drive list."""
+    game_dir = tmp_path / "game"
+    game_dir.mkdir()
+    first_dir = tmp_path / "first"
+    first_dir.mkdir()
+    second_dir = tmp_path / "second"
+    second_dir.mkdir()
+
+    inst = dosbox_e2e(conf_dir=game_dir, allowed_bases=[first_dir, second_dir])
+    assert inst.client.drive_mount("W", str(first_dir)).status_code == 200
+    r = inst.client.drive_mount("W", str(second_dir))
+    assert r.status_code == 200, f"Expected 200, got {r.status_code}: {r.text}"
+
+    listing = inst.client.drive_list().json()
+    entry = next(d for d in listing["drives"] if d["letter"] == "W")
+    assert entry["mounted"] is True
+    assert Path(entry["info"]).name == "second"
 
 
 def test_drive_mount_invalid_drive_letter(dosbox_e2e, tmp_path):

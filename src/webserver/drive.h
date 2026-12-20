@@ -13,9 +13,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
+
+class DOS_Drive;
 
 namespace Webserver {
 
@@ -24,6 +27,39 @@ namespace Webserver {
 // means "allowed" and never reaches a caller as an error; mapped to
 // "none" anyway so the switch stays exhaustive.
 std::string_view DriveDenyReasonCode(DenyReason reason);
+
+enum class DriveInstallResult {
+	Ok,
+	// The letter holds the internal drive with the built-in commands.
+	VirtualDrive,
+	// The drive already on the letter would not unmount, e.g. MSCDEX
+	// only gives up the first or last of several CD-ROM letters.
+	UnmountRefused,
+	// The image file did not yield a usable FAT drive.
+	ImageRejected,
+};
+
+// Puts new_drive on a drive letter (0 = A:). Emulation thread only. An
+// occupied letter is released first, the way MOUNT -u does it: MSCDEX and
+// IDE registration, DriveManager's disk list and the BIOS disk slot all go
+// with the old drive. On any result other than Ok nothing has changed.
+//
+// As with MOUNT -u, guest file handles still open on the old drive are not
+// closed, and the default drive is left alone since the letter stays valid.
+// The new drive starts in its root directory.
+//
+// Exposed for testing.
+DriveInstallResult InstallDrive(int drive_index,
+                                const std::shared_ptr<DOS_Drive>& new_drive);
+
+// Opens image_path as a read-only FAT drive and installs it with
+// InstallDrive(), then does IMGMOUNT's BIOS bookkeeping (INT 13h disk slot,
+// disk parameter table). The drive is built before the old one is released,
+// so a bad image leaves the letter untouched.
+//
+// Exposed for testing.
+DriveInstallResult InstallFatImage(int drive_index,
+                                   const std::string& image_path, bool is_floppy);
 
 class DriveSwapCommand : public Command {
 public:
@@ -39,18 +75,18 @@ private:
 	// human-readable message, so Post() can report a stable
 	// error_code and the right HTTP status instead of the single
 	// generic 400 every failure used to collapse into.
-	bool locked            = false;
-	DenyReason deny_reason = DenyReason::None;
-	bool file_not_found    = false;
-	bool invalid_drive     = false;
-	bool mount_failed      = false;
+	bool locked                       = false;
+	DenyReason deny_reason            = DenyReason::None;
+	bool file_not_found               = false;
+	bool invalid_drive                = false;
+	DriveInstallResult install_result = DriveInstallResult::Ok;
 };
 
 // POST /api/v1/drive/mount - mount a host directory as a drive letter, the
 // REST equivalent of the guest's own MOUNT command (directory form only;
-// image files stay on DriveSwapCommand/IMGMOUNT). Mirrors an existing,
-// already-mounted letter the same way MOUNT itself does: it overwrites it,
-// no unmount required first.
+// image files stay on DriveSwapCommand/IMGMOUNT). Unlike MOUNT, which
+// refuses an occupied letter, this unmounts whatever is there and mounts
+// over it. See InstallDrive().
 class DriveMountCommand : public Command {
 public:
 	DriveMountCommand(char drive_letter, std::string host_path,
@@ -67,10 +103,11 @@ private:
 	// Set by Execute() on failure, alongside Command::error's
 	// human-readable message, mirroring DriveSwapCommand's split between
 	// a stable error_code and the message meant for a human.
-	bool locked            = false;
-	DenyReason deny_reason = DenyReason::None;
-	bool invalid_drive     = false;
-	bool not_a_directory   = false;
+	bool locked                       = false;
+	DenyReason deny_reason            = DenyReason::None;
+	bool invalid_drive                = false;
+	bool not_a_directory              = false;
+	DriveInstallResult install_result = DriveInstallResult::Ok;
 };
 
 // Non-recursive per-root cap for GET /mount/images - a backstop

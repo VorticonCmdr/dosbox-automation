@@ -187,9 +187,12 @@ DriveManager::drive_infos_t DriveManager::drive_infos = {};
 void DriveManager::RegisterFilesystemImage(const int drive,
                                            std::shared_ptr<DOS_Drive> image)
 {
-	auto& disks = drive_infos.at(drive).disks;
-	disks.clear();
-	disks.push_back(image);
+	// The slot may have been a multi-image mount cycled past its first
+	// disk. A stale index would point outside the new one-entry list.
+	auto& drive_info = drive_infos.at(drive);
+	drive_info.disks.clear();
+	drive_info.disks.push_back(image);
+	drive_info.current_disk = 0;
 }
 
 void DriveManager::AppendFilesystemImages(const int drive,
@@ -284,8 +287,10 @@ int DriveManager::UnmountDrive(int drive) {
 	// dettach CDROM from controller, if attached
 	const auto is_cdrom = Drives.at(drive) &&
 	                      (Drives[drive]->GetType() == DosDriveType::Iso);
+	int8_t ide_index = -1;
+	bool ide_slave   = false;
 	if (is_cdrom) {
-		IDE_CDROM_Detach(drive);
+		IDE_CDROM_Detach_Ret(ide_index, ide_slave, check_cast<int8_t>(drive));
 	}
 
 	// short-hand reference
@@ -303,6 +308,10 @@ int DriveManager::UnmountDrive(int drive) {
 	if (result == 0) {
 		drive_infos.at(drive) = {};
 		Drives.at(drive)      = nullptr;
+	} else if (is_cdrom && ide_index > -1) {
+		// The drive stays mounted, so it keeps its place on the
+		// controller too.
+		IDE_CDROM_Attach(ide_index, ide_slave, check_cast<int8_t>(drive));
 	}
 	return result;
 }

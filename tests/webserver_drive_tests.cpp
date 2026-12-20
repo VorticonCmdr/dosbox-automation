@@ -5,12 +5,20 @@
 #include "webserver/drive.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <fstream>
+#include <memory>
 #include <random>
 
 #include <gtest/gtest.h>
 
+#include "dos/dos.h"
+#include "dos/drives.h"
+#include "dosbox_test_fixture.h"
+#include "hardware/memory.h"
+#include "ints/bios_disk.h"
 #include "libs/json/json.h"
+#include "misc/cross.h"
 
 namespace {
 
@@ -468,6 +476,217 @@ TEST(DriveMountPost, RejectsNonAlphabeticDriveLetter)
 	EXPECT_EQ(res.status, 400);
 	const auto j = nlohmann::json::parse(res.body);
 	EXPECT_EQ(j.at("error_code").get<std::string>(), "invalid_drive_letter");
+}
+
+// -- InstallDrive / InstallFatImage --
+//
+// The emulator-side half of drive/mount and drive/swap. The commands
+// themselves need MountPolicy's one-way init (see above), so the policy
+// checks in front of these calls are live-verified instead.
+
+constexpr int VirtualDriveIndex = 'Z' - 'A';
+constexpr int TestDriveIndex    = 'W' - 'A';
+constexpr int BiosHddDriveIndex = 'C' - 'A';
+
+// Stands in for a CD-ROM drive MSCDEX will not let go of.
+class RefusingDrive : public localDrive {
+public:
+	explicit RefusingDrive(const std::string& dir)
+	        : localDrive(dir.c_str(), 512, 32, 32765, 16000,
+		             MediaId::HardDisk, false)
+	{}
+
+	Bits UnMount() override
+	{
+		return refuse ? 2 : 0;
+	}
+
+	bool refuse = true;
+};
+
+class DriveInstallTest : public DOSBoxTestFixture {
+protected:
+	std::string host_dir                    = {};
+	std::shared_ptr<RefusingDrive> refusing = {};
+
+	void SetUp() override
+	{
+		DOSBoxTestFixture::SetUp();
+		host_dir = fs::temp_directory_path().string() + CROSS_FILESPLIT;
+	}
+
+	// DriveManager's disk lists and the BIOS disk slots are process-wide
+	// and outlive DOS_Destroy(), so they are put back by hand.
+	void TearDown() override
+	{
+		if (refusing) {
+			refusing->refuse = false;
+		}
+		for (const auto index : {TestDriveIndex, BiosHddDriveIndex}) {
+			if (Drives.at(index) ||
+			    !DriveManager::GetFilesystemImages(index).empty()) {
+				DriveManager::UnmountDrive(index);
+			}
+		}
+		imageDiskList.at(BiosHddDriveIndex) = nullptr;
+		DOSBoxTestFixture::TearDown();
+	}
+
+	std::shared_ptr<localDrive> MakeLocalDrive() const
+	{
+		return std::make_shared<localDrive>(
+		        host_dir.c_str(), 512, 32, 32765, 16000, MediaId::HardDisk, false);
+	}
+
+	static uint8_t MediaByteInTable(const int drive_index)
+	{
+		return mem_readb(RealToPhysical(dos.tables.mediaid) +
+		                 static_cast<PhysPt>(drive_index) * 9);
+	}
+};
+
+TEST_F(DriveInstallTest, InstallsOnAFreeLetter)
+{
+	ASSERT_EQ(Drives.at(TestDriveIndex), nullptr);
+	const auto drive = MakeLocalDrive();
+
+	EXPECT_EQ(InstallDrive(TestDriveIndex, drive), DriveInstallResult::Ok);
+
+	EXPECT_EQ(Drives.at(TestDriveIndex), drive);
+	EXPECT_EQ(DriveManager::GetFilesystemImages(TestDriveIndex).size(), 1u);
+	EXPECT_EQ(MediaByteInTable(TestDriveIndex), MediaId::HardDisk);
+}
+
+TEST_F(DriveInstallTest, RefusesTheVirtualDrive)
+{
+	const auto virtual_drive = Drives.at(VirtualDriveIndex);
+	ASSERT_NE(virtual_drive, nullptr);
+	ASSERT_EQ(virtual_drive->GetType(), DosDriveType::Virtual);
+
+	EXPECT_EQ(InstallDrive(VirtualDriveIndex, MakeLocalDrive()),
+	          DriveInstallResult::VirtualDrive);
+
+	EXPECT_EQ(Drives.at(VirtualDriveIndex), virtual_drive);
+	const auto& images = DriveManager::GetFilesystemImages(VirtualDriveIndex);
+	ASSERT_EQ(images.size(), 1u);
+	EXPECT_EQ(images.front(), virtual_drive);
+}
+
+// The image path does not exist, so getting VirtualDrive rather than
+// ImageRejected shows the letter is refused before the image is opened.
+TEST_F(DriveInstallTest, FatImageRefusesTheVirtualDriveBeforeOpeningTheImage)
+{
+	const auto virtual_drive = Drives.at(VirtualDriveIndex);
+	const auto missing_image = host_dir + "drive_install_test_missing.img";
+
+	EXPECT_EQ(InstallFatImage(VirtualDriveIndex, missing_image, true),
+	          DriveInstallResult::VirtualDrive);
+
+	EXPECT_EQ(Drives.at(VirtualDriveIndex), virtual_drive);
+}
+
+TEST_F(DriveInstallTest, RemountReleasesTheOldDrive)
+{
+	auto old_drive                                  = MakeLocalDrive();
+	const std::weak_ptr<localDrive> old_drive_watch = old_drive;
+	ASSERT_EQ(InstallDrive(TestDriveIndex, old_drive), DriveInstallResult::Ok);
+	old_drive.reset();
+	ASSERT_FALSE(old_drive_watch.expired());
+
+	const auto new_drive = MakeLocalDrive();
+	EXPECT_EQ(InstallDrive(TestDriveIndex, new_drive), DriveInstallResult::Ok);
+
+	EXPECT_TRUE(old_drive_watch.expired());
+	EXPECT_EQ(Drives.at(TestDriveIndex), new_drive);
+	const auto& images = DriveManager::GetFilesystemImages(TestDriveIndex);
+	ASSERT_EQ(images.size(), 1u);
+	EXPECT_EQ(images.front(), new_drive);
+}
+
+// A multi-image mount cycled to its second disk, then remounted: the disk
+// index must not survive into the new one-entry list, or the next unmount
+// reads past its end.
+TEST_F(DriveInstallTest, RemountResetsACycledDiskPosition)
+{
+	DriveManager::AppendFilesystemImages(TestDriveIndex,
+	                                     {MakeLocalDrive(), MakeLocalDrive()});
+	DriveManager::InitializeDrive(TestDriveIndex);
+	DriveManager::CycleDisks(TestDriveIndex, false);
+	ASSERT_STREQ(DriveManager::GetDrivePosition(TestDriveIndex), "2 / 2");
+
+	EXPECT_EQ(InstallDrive(TestDriveIndex, MakeLocalDrive()),
+	          DriveInstallResult::Ok);
+
+	EXPECT_STREQ(DriveManager::GetDrivePosition(TestDriveIndex), "1 / 1");
+	EXPECT_EQ(DriveManager::UnmountDrive(TestDriveIndex), 0);
+	EXPECT_EQ(Drives.at(TestDriveIndex), nullptr);
+}
+
+TEST_F(DriveInstallTest, RegisterFilesystemImageResetsACycledDiskPosition)
+{
+	DriveManager::AppendFilesystemImages(TestDriveIndex,
+	                                     {MakeLocalDrive(), MakeLocalDrive()});
+	DriveManager::InitializeDrive(TestDriveIndex);
+	DriveManager::CycleDisks(TestDriveIndex, false);
+	ASSERT_STREQ(DriveManager::GetDrivePosition(TestDriveIndex), "2 / 2");
+
+	const auto drive = MakeLocalDrive();
+	DriveManager::RegisterFilesystemImage(TestDriveIndex, drive);
+	Drives.at(TestDriveIndex) = drive;
+
+	EXPECT_STREQ(DriveManager::GetDrivePosition(TestDriveIndex), "1 / 1");
+}
+
+// INT 13h goes through imageDiskList, not Drives. A disk left there would
+// keep answering for an image that is no longer mounted.
+TEST_F(DriveInstallTest, RemountClearsTheBiosDiskSlot)
+{
+	ASSERT_EQ(Drives.at(BiosHddDriveIndex), nullptr);
+	ASSERT_EQ(InstallDrive(BiosHddDriveIndex, MakeLocalDrive()),
+	          DriveInstallResult::Ok);
+
+	const auto backing_file = std::tmpfile();
+	if (!backing_file) {
+		GTEST_SKIP() << "temporary file creation not permitted in this environment";
+	}
+	imageDiskList.at(BiosHddDriveIndex) =
+	        std::make_shared<imageDisk>(backing_file, "stale.img", 0, true);
+
+	EXPECT_EQ(InstallDrive(BiosHddDriveIndex, MakeLocalDrive()),
+	          DriveInstallResult::Ok);
+
+	EXPECT_EQ(imageDiskList.at(BiosHddDriveIndex), nullptr);
+}
+
+TEST_F(DriveInstallTest, UnmountRefusalLeavesTheOldDriveInPlace)
+{
+	refusing = std::make_shared<RefusingDrive>(host_dir);
+	DriveManager::RegisterFilesystemImage(TestDriveIndex, refusing);
+	Drives.at(TestDriveIndex) = refusing;
+
+	EXPECT_EQ(InstallDrive(TestDriveIndex, MakeLocalDrive()),
+	          DriveInstallResult::UnmountRefused);
+
+	EXPECT_EQ(Drives.at(TestDriveIndex), refusing);
+	const auto& images = DriveManager::GetFilesystemImages(TestDriveIndex);
+	ASSERT_EQ(images.size(), 1u);
+	EXPECT_EQ(images.front(), refusing);
+}
+
+TEST_F(DriveInstallTest, RejectedImageLeavesTheOldDriveInPlace)
+{
+	const auto old_drive = MakeLocalDrive();
+	ASSERT_EQ(InstallDrive(TestDriveIndex, old_drive), DriveInstallResult::Ok);
+	const auto missing_image = host_dir + "drive_install_test_missing.img";
+
+	EXPECT_EQ(InstallFatImage(TestDriveIndex, missing_image, true),
+	          DriveInstallResult::ImageRejected);
+
+	EXPECT_EQ(Drives.at(TestDriveIndex), old_drive);
+	const auto& images = DriveManager::GetFilesystemImages(TestDriveIndex);
+	ASSERT_EQ(images.size(), 1u);
+	EXPECT_EQ(images.front(), old_drive);
+	EXPECT_EQ(MediaByteInTable(TestDriveIndex), MediaId::HardDisk);
 }
 
 } // namespace

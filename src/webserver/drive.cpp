@@ -15,6 +15,7 @@
 
 #include "libs/json/json.h"
 
+#include <cassert>
 #include <cctype>
 #include <filesystem>
 #include <sys/stat.h>
@@ -38,6 +39,128 @@ std::string_view DriveDenyReasonCode(DenyReason reason)
 	case DenyReason::NotADiskImage: return "not_a_disk_image";
 	}
 	return "unknown";
+}
+
+namespace {
+
+struct InstallFailure {
+	httplib::StatusCode status  = httplib::StatusCode::Conflict_409;
+	std::string_view error_code = {};
+	std::string_view message    = {};
+};
+
+InstallFailure DescribeInstallFailure(const DriveInstallResult result)
+{
+	switch (result) {
+	case DriveInstallResult::Ok: break;
+	case DriveInstallResult::VirtualDrive:
+		return {httplib::StatusCode::Conflict_409,
+		        "virtual_drive",
+		        "The internal virtual drive cannot be replaced"};
+	case DriveInstallResult::UnmountRefused:
+		return {httplib::StatusCode::Conflict_409,
+		        "unmount_refused",
+		        "The drive mounted on this letter could not be unmounted"};
+	case DriveInstallResult::ImageRejected:
+		return {httplib::StatusCode::InternalServerError_500,
+		        "mount_failed",
+		        "Failed to mount image"};
+	}
+	return {httplib::StatusCode::InternalServerError_500, "unknown", "Unknown error"};
+}
+
+// Decided by drive type rather than by letter, as MOUNT -u does through
+// Virtual_Drive::UnMount(). Z: is only where the internal drive starts out.
+bool IsVirtualDrive(const int drive_index)
+{
+	const auto& drive = Drives.at(drive_index);
+	return drive && drive->GetType() == DosDriveType::Virtual;
+}
+
+} // namespace
+
+DriveInstallResult InstallDrive(const int drive_index,
+                                const std::shared_ptr<DOS_Drive>& new_drive)
+{
+	assert(drive_index >= 0 && drive_index < DOS_DRIVES);
+	assert(new_drive);
+
+	if (IsVirtualDrive(drive_index)) {
+		return DriveInstallResult::VirtualDrive;
+	}
+
+	if (Drives.at(drive_index)) {
+		// Return codes are those of DOS_Drive::UnMount(): 1 from the
+		// virtual drive, 2 when MSCDEX keeps the drive.
+		switch (DriveManager::UnmountDrive(drive_index)) {
+		case 0: break;
+		case 1: return DriveInstallResult::VirtualDrive;
+		default: return DriveInstallResult::UnmountRefused;
+		}
+
+		// Otherwise INT 13h keeps serving the old image.
+		if (drive_index < MAX_DISK_IMAGES) {
+			imageDiskList.at(drive_index) = nullptr;
+		}
+	}
+
+	DriveManager::RegisterFilesystemImage(drive_index, new_drive);
+	Drives.at(drive_index) = new_drive;
+
+	constexpr PhysPt MediaIdEntrySize = 9;
+	mem_writeb(RealToPhysical(dos.tables.mediaid) +
+	                   static_cast<PhysPt>(drive_index) * MediaIdEntrySize,
+	           new_drive->GetMediaByte());
+
+	return DriveInstallResult::Ok;
+}
+
+DriveInstallResult InstallFatImage(const int drive_index,
+                                   const std::string& image_path, const bool is_floppy)
+{
+	assert(drive_index >= 0 && drive_index < DOS_DRIVES);
+
+	// Checked up front so a refused letter never gets as far as opening
+	// the image.
+	if (IsVirtualDrive(drive_index)) {
+		return DriveInstallResult::VirtualDrive;
+	}
+
+	// Geometry is left at zero. For floppies the constructor derives it
+	// from the image size; hard disk images get no CHS geometry here,
+	// unlike IMGMOUNT, which works it out from the image size.
+	const auto new_drive = std::make_shared<fatDrive>(image_path.c_str(),
+	                                                  512,
+	                                                  0,
+	                                                  0,
+	                                                  0,
+	                                                  is_floppy ? MediaId::Floppy1_44MB
+	                                                            : MediaId::HardDisk,
+	                                                  true);
+
+	if (!new_drive->created_successfully) {
+		return DriveInstallResult::ImageRejected;
+	}
+
+	const auto result = InstallDrive(drive_index, new_drive);
+	if (result != DriveInstallResult::Ok) {
+		return result;
+	}
+
+	// Same rule as IMGMOUNT: only floppies on A:/B: and hard disks on
+	// C:/D: are reachable through INT 13h.
+	const auto& disk          = new_drive->loadedDisk;
+	const auto is_hard_disk   = disk && disk->hardDrive;
+	const auto is_bios_floppy = (drive_index == 0 || drive_index == 1) &&
+	                            !is_hard_disk;
+	const auto is_bios_hdd    = (drive_index == 2 || drive_index == 3) &&
+	                            is_hard_disk;
+	if (is_bios_floppy || is_bios_hdd) {
+		imageDiskList.at(drive_index) = disk;
+		updateDPT();
+	}
+
+	return DriveInstallResult::Ok;
 }
 
 DriveSwapCommand::DriveSwapCommand(char drive_letter, std::string image_path)
@@ -101,23 +224,10 @@ void DriveSwapCommand::Execute()
 		return;
 	}
 
-	// Build the new drive before releasing the old one so a
-	// construction failure does not leave the slot empty.
-	auto new_drive = std::make_shared<fatDrive>(
-	        resolved.c_str(), 512, 0, 0, 0, is_floppy ? 0xF0 : 0xF8, true);
-
-	if (!new_drive->created_successfully) {
-		mount_failed = true;
-		error        = "Failed to mount image";
-		return;
-	}
-
-	Drives[drv_idx].reset();
-
-	Drives[drv_idx] = new_drive;
-
-	if (drv_idx < MAX_DISK_IMAGES) {
-		imageDiskList[drv_idx] = new_drive->loadedDisk;
+	install_result = InstallFatImage(drv_idx, resolved, is_floppy);
+	if (install_result != DriveInstallResult::Ok) {
+		error = DescribeInstallFailure(install_result).message;
+		LOG_WARNING("DRIVE-SWAP: %s", error.c_str());
 	}
 }
 
@@ -181,9 +291,10 @@ void DriveSwapCommand::Post(const Request& req, Response& res)
 		} else if (cmd.invalid_drive) {
 			res.status        = httplib::StatusCode::BadRequest_400;
 			err["error_code"] = "invalid_drive_letter";
-		} else if (cmd.mount_failed) {
-			res.status = httplib::StatusCode::InternalServerError_500;
-			err["error_code"] = "mount_failed";
+		} else if (cmd.install_result != DriveInstallResult::Ok) {
+			const auto failure = DescribeInstallFailure(cmd.install_result);
+			res.status        = failure.status;
+			err["error_code"] = std::string(failure.error_code);
 		} else {
 			res.status        = httplib::StatusCode::BadRequest_400;
 			err["error_code"] = "unknown";
@@ -279,18 +390,15 @@ void DriveMountCommand::Execute()
 	        readonly,
 	        section->GetBool("allow_write_protected_files"));
 
-	// RegisterFilesystemImage replaces this slot's swap-disk list outright
-	// (drive_infos.at(idx).disks = {new_drive}), so a directory mount over
-	// a letter that a prior drive_swap left in managed, multi-disk state
-	// cannot leave stale swap-slot bookkeeping behind. Overwriting an
-	// already-mounted letter without requiring an unmount first mirrors
-	// MOUNT.COM's own directory-mount behavior exactly - it has never
-	// required `-u` before remounting either.
-	DriveManager::RegisterFilesystemImage(drv_idx, new_drive);
-	Drives.at(drv_idx) = new_drive;
-
-	mem_writeb(RealToPhysical(dos.tables.mediaid) + drv_idx * 9,
-	           new_drive->GetMediaByte());
+	// MOUNT.COM refuses an occupied letter (PROGRAM_MOUNT_ALREADY_MOUNTED).
+	// API clients remount in one call instead, so InstallDrive unmounts
+	// the old drive the way MOUNT -u would before putting this one in.
+	install_result = InstallDrive(drv_idx, new_drive);
+	if (install_result != DriveInstallResult::Ok) {
+		error = DescribeInstallFailure(install_result).message;
+		LOG_WARNING("DRIVE-MOUNT: %s", error.c_str());
+		return;
+	}
 
 	// Matches MountLocal's own default when no label is given, and its
 	// choice to lock the label at mount time (allowupdate=false) rather
@@ -373,6 +481,10 @@ void DriveMountCommand::Post(const Request& req, Response& res)
 		} else if (cmd.invalid_drive) {
 			res.status        = httplib::StatusCode::BadRequest_400;
 			err["error_code"] = "invalid_drive_letter";
+		} else if (cmd.install_result != DriveInstallResult::Ok) {
+			const auto failure = DescribeInstallFailure(cmd.install_result);
+			res.status        = failure.status;
+			err["error_code"] = std::string(failure.error_code);
 		} else {
 			res.status        = httplib::StatusCode::BadRequest_400;
 			err["error_code"] = "unknown";

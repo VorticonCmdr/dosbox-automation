@@ -1339,7 +1339,7 @@
         ],
         "summary": "Mount or swap a disk image on a drive",
         "operationId": "driveSwap",
-        "description": "Mount or swap a floppy or hard disk image on a drive letter. For multi-disk installs, call this when the installer prompts for the next disk. GET /mount/images lists what's available under the configured image roots; GET /mount/policy shows those roots and whether mounting is locked.",
+        "description": "Mount or swap a floppy or hard disk image on a drive letter. For multi-disk installs, call this when the installer prompts for the next disk. A drive already on the letter is unmounted first, then replaced; the internal Z: drive cannot be replaced. GET /mount/images lists what's available under the configured image roots; GET /mount/policy shows those roots and whether mounting is locked.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1425,6 +1425,21 @@
               }
             }
           },
+          "409": {
+            "description": "The letter cannot be taken over. error_code is virtual_drive for the internal Z: drive, or unmount_refused when the drive mounted there would not unmount (MSCDEX only releases the first or last of several CD-ROM letters). Nothing was changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "The internal virtual drive cannot be replaced",
+                  "error_code": "virtual_drive",
+                  "retryable": false
+                }
+              }
+            }
+          },
           "500": {
             "description": "The image passed mount policy validation but the drive itself failed to construct (unexpected image structure).",
             "content": {
@@ -1450,7 +1465,7 @@
         ],
         "summary": "Mount a host directory as a drive",
         "operationId": "driveMount",
-        "description": "Mount a host directory as a drive letter - the REST equivalent of the guest's own MOUNT command, directory form only (image files stay on POST /drive/swap). Mirrors an already-mounted letter the same way MOUNT itself does: it overwrites whatever was there, no unmount required first. GET /mount/policy shows the configured directory roots a policy-denied path must be under.",
+        "description": "Mount a host directory as a drive letter - the REST equivalent of the guest's own MOUNT command, directory form only (image files stay on POST /drive/swap). Unlike MOUNT, an already-mounted letter is not refused: the drive on it is unmounted first, then replaced. The internal Z: drive cannot be replaced. GET /mount/policy shows the configured directory roots a policy-denied path must be under.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1517,6 +1532,21 @@
                 "example": {
                   "error": "mount is locked",
                   "error_code": "mount_locked",
+                  "retryable": false
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The letter cannot be taken over. error_code is virtual_drive for the internal Z: drive, or unmount_refused when the drive mounted there would not unmount (MSCDEX only releases the first or last of several CD-ROM letters). Nothing was changed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "The internal virtual drive cannot be replaced",
+                  "error_code": "virtual_drive",
                   "retryable": false
                 }
               }
