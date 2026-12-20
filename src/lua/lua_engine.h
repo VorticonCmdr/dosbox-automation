@@ -70,8 +70,18 @@ public:
 
 	// Used by the instruction count hook callback (free function in
 	// the .cpp file, not a member). Returns nullptr if ok, or an
-	// error message if a limit was exceeded.
+	// error message if a limit was exceeded. A tripped limit is
+	// sticky: every later call returns the same message until the
+	// timers are reset or a new script is loaded.
 	const char* CheckLimits(int instruction_count);
+
+	// The limit that ended the current script, or nullptr. The script's
+	// own error object is not reliable for this; it can be replaced
+	// while the error unwinds.
+	const char* LimitError() const
+	{
+		return limit_error;
+	}
 
 private:
 	struct AllocState {
@@ -91,9 +101,11 @@ private:
 	int64_t wall_clock_limit_ms   = DefaultWallClockLimitMs;
 	Clock::time_point exec_start  = {};
 	bool has_loaded_script        = false;
+	const char* limit_error       = nullptr;
 
 	void CreateState();
 	void DestroyState();
+	void RearmLimits();
 };
 
 } // namespace Lua

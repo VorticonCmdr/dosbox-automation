@@ -5,6 +5,7 @@
 #include "lua/lua_engine.h"
 
 #include <string>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -196,6 +197,319 @@ TEST(LuaEngine, InstructionLimitAllowsShortScripts)
 	        "for i = 1, 1000 do sum = sum + i end\n",
 	        "short-script");
 	EXPECT_TRUE(result.ok);
+}
+
+// -- Limits cannot be caught or outlasted --
+
+constexpr auto InstructionLimitError = "instruction limit exceeded";
+
+// The sandbox withholds setmetatable. These tests hand it back so they
+// can cover __close handlers, as if some API leaked a metatable.
+int LeakedSetMetatable(lua_State* L)
+{
+	lua_settop(L, 2);
+	lua_setmetatable(L, 1);
+	return 1;
+}
+
+bool GlobalIsNil(const Lua::LuaEngine& engine, const char* name)
+{
+	auto* L = engine.GetState();
+	lua_getglobal(L, name);
+	const bool is_nil = lua_isnil(L, -1);
+	lua_pop(L, 1);
+	return is_nil;
+}
+
+// Runs a script that must die on the instruction limit, then checks the
+// engine still runs a normal script. The scripts only use bounded loops
+// around the endless one, so a regression fails instead of hanging.
+// Globals the script would set by outliving the limit are passed in
+// must_stay_nil.
+void ExpectStoppedByInstructionLimit(const std::string& script,
+                                     const std::vector<const char*>& must_stay_nil = {})
+{
+	auto engine = Lua::LuaEngine();
+	engine.SetInstructionLimit(20000);
+
+	lua_pushcfunction(engine.GetState(), LeakedSetMetatable);
+	lua_setglobal(engine.GetState(), "setmt");
+
+	const auto result = engine.RunScript(script, "limit-bypass");
+	EXPECT_FALSE(result.ok);
+	EXPECT_EQ(result.error, InstructionLimitError);
+	EXPECT_STREQ(engine.LimitError(), InstructionLimitError);
+
+	for (const auto* name : must_stay_nil) {
+		EXPECT_TRUE(GlobalIsNil(engine, name)) << name << " was set";
+	}
+
+	const auto next = engine.RunScript(
+	        "local sum = 0\n"
+	        "for i = 1, 5000 do sum = sum + i end\n"
+	        "local ok = pcall(error, 'x')\n"
+	        "assert(not ok)\n"
+	        "assert(coroutine.wrap(function() return 7 end)() == 7)\n",
+	        "after-limit");
+	EXPECT_TRUE(next.ok) << next.error;
+	EXPECT_EQ(engine.LimitError(), nullptr);
+}
+
+TEST(LuaEngine, LimitNotCaughtByPcallLoop)
+{
+	ExpectStoppedByInstructionLimit(
+	        "for i = 1, 100 do\n"
+	        "  pcall(function() while true do end end)\n"
+	        "  rounds = i\n"
+	        "end\n"
+	        "survived = true\n",
+	        {"rounds", "survived"});
+}
+
+TEST(LuaEngine, LimitNotCaughtByNestedPcall)
+{
+	ExpectStoppedByInstructionLimit(
+	        "local function spin() while true do end end\n"
+	        "pcall(pcall, pcall, spin)\n"
+	        "pcall(function()\n"
+	        "  pcall(spin)\n"
+	        "  inner = true\n"
+	        "  pcall(spin)\n"
+	        "end)\n"
+	        "survived = true\n",
+	        {"inner", "survived"});
+}
+
+TEST(LuaEngine, LimitSkipsXpcallMessageHandler)
+{
+	// Lua calls the handler inside the hook, where hooks are off, so a
+	// handler that got to run could spin unchecked.
+	ExpectStoppedByInstructionLimit(
+	        "xpcall(function() while true do end end, function(msg)\n"
+	        "  handler_ran = true\n"
+	        "  for i = 1, 20000000 do end\n"
+	        "  return msg\n"
+	        "end)\n"
+	        "survived = true\n",
+	        {"handler_ran", "survived"});
+}
+
+TEST(LuaEngine, LimitNotCaughtByFailingXpcallHandler)
+{
+	ExpectStoppedByInstructionLimit(
+	        "for i = 1, 100 do\n"
+	        "  xpcall(function() while true do end end,\n"
+	        "         function() error('again') end)\n"
+	        "  rounds = i\n"
+	        "end\n",
+	        {"rounds"});
+}
+
+TEST(LuaEngine, LimitTripsInsideXpcallHandler)
+{
+	ExpectStoppedByInstructionLimit(
+	        "local function spin() for i = 1, 20000000 do end end\n"
+	        "xpcall(error, function()\n"
+	        "  xpcall(error, spin)\n"
+	        "  inner = true\n"
+	        "  spin()\n"
+	        "end)\n"
+	        "survived = true\n",
+	        {"inner", "survived"});
+}
+
+TEST(LuaEngine, XpcallHandlerStillRunsBelowLimit)
+{
+	auto engine       = Lua::LuaEngine();
+	const auto result = engine.RunScript(
+	        "local ok, msg = xpcall(function() error('boom', 0) end,\n"
+	        "                       function(m) return 'handled ' .. m end)\n"
+	        "assert(not ok and msg == 'handled boom', tostring(msg))\n"
+	        "local ok2, a, b = xpcall(function(x, y) return y, x end,\n"
+	        "                         print, 1, 2)\n"
+	        "assert(ok2 and a == 2 and b == 1)\n"
+	        "assert(not pcall(xpcall, print))\n",
+	        "xpcall-ok");
+	EXPECT_TRUE(result.ok) << result.error;
+}
+
+TEST(LuaEngine, LimitNotCaughtByCoroutineWrapLoop)
+{
+	ExpectStoppedByInstructionLimit(
+	        "for i = 1, 100 do\n"
+	        "  pcall(coroutine.wrap(function() while true do end end))\n"
+	        "  for j = 1, 1000 do end\n"
+	        "  rounds = i\n"
+	        "end\n",
+	        {"rounds"});
+}
+
+TEST(LuaEngine, LimitNotCaughtByCoroutineResume)
+{
+	ExpectStoppedByInstructionLimit(
+	        "local co = coroutine.create(function()\n"
+	        "  coroutine.yield()\n"
+	        "  while true do end\n"
+	        "end)\n"
+	        "coroutine.resume(co)\n"
+	        "-- The resuming thread has its own countdown and may run up to\n"
+	        "-- one hook interval before the limit reaches it too.\n"
+	        "for i = 1, 100 do\n"
+	        "  coroutine.resume(co)\n"
+	        "  for j = 1, 1000 do end\n"
+	        "  rounds = i\n"
+	        "end\n",
+	        {"rounds"});
+}
+
+TEST(LuaEngine, LimitCountsShortLivedCoroutines)
+{
+	// Each thread has its own hook countdown. No coroutine here runs
+	// long enough to reach it, so only the charge per new thread stops
+	// the tree.
+	ExpectStoppedByInstructionLimit(
+	        "local function spawn(depth)\n"
+	        "  if depth == 0 then return end\n"
+	        "  for i = 1, 20 do coroutine.wrap(spawn)(depth - 1) end\n"
+	        "end\n"
+	        "spawn(3)\n"
+	        "survived = true\n",
+	        {"survived"});
+}
+
+TEST(LuaEngine, NoNewCoroutinesAfterLimit)
+{
+	ExpectStoppedByInstructionLimit(
+	        "local mt = {__close = coroutine.wrap}\n"
+	        "pcall(function()\n"
+	        "  local x <close> = setmt({}, mt)\n"
+	        "  while true do end\n"
+	        "end)\n"
+	        "survived = true\n",
+	        {"survived"});
+}
+
+TEST(LuaEngine, LimitNotOutlastedByCloseHandler)
+{
+	// The handler re-arms itself with a fresh to-be-closed variable,
+	// which would restart it on every unwind if it got to run at all.
+	ExpectStoppedByInstructionLimit(
+	        "local mt = {}\n"
+	        "mt.__close = function()\n"
+	        "  closes = (closes or 0) + 1\n"
+	        "  if closes > 50 then return end\n"
+	        "  local again <close> = setmt({}, mt)\n"
+	        "  while true do end\n"
+	        "end\n"
+	        "pcall(function()\n"
+	        "  local x <close> = setmt({}, mt)\n"
+	        "  while true do end\n"
+	        "end)\n"
+	        "survived = true\n",
+	        {"closes", "survived"});
+}
+
+TEST(LuaEngine, LimitNotOutlastedByCloseHandlerInCoroutine)
+{
+	// coroutine.wrap and coroutine.close run a dead coroutine's pending
+	// __close handlers. After a hook error that used to happen with
+	// hooks off.
+	ExpectStoppedByInstructionLimit(
+	        "local mt = {__close = function()\n"
+	        "  close_ran = true\n"
+	        "  for i = 1, 20000000 do end\n"
+	        "end}\n"
+	        "local function body()\n"
+	        "  local x <close> = setmt({}, mt)\n"
+	        "  while true do end\n"
+	        "end\n"
+	        "pcall(coroutine.wrap(body))\n"
+	        "local co = coroutine.create(body)\n"
+	        "coroutine.resume(co)\n"
+	        "coroutine.close(co)\n"
+	        "survived = true\n",
+	        {"close_ran", "survived"});
+}
+
+TEST(LuaEngine, LimitNotCaughtInsideStringCallback)
+{
+	ExpectStoppedByInstructionLimit(
+	        "string.gsub(string.rep('a', 100), 'a', function()\n"
+	        "  pcall(function() while true do end end)\n"
+	        "  calls = (calls or 0) + 1\n"
+	        "end)\n"
+	        "survived = true\n",
+	        {"calls", "survived"});
+}
+
+TEST(LuaEngine, LimitNotCaughtInsideSortComparator)
+{
+	ExpectStoppedByInstructionLimit(
+	        "local t = {}\n"
+	        "for i = 1, 50 do t[i] = i end\n"
+	        "pcall(table.sort, t, function(a, b)\n"
+	        "  pcall(function() while true do end end)\n"
+	        "  compared = true\n"
+	        "  return a < b\n"
+	        "end)\n"
+	        "survived = true\n",
+	        {"compared", "survived"});
+}
+
+TEST(LuaEngine, WallClockLimitNotCaughtByPcallLoop)
+{
+	auto engine = Lua::LuaEngine();
+	engine.SetInstructionLimit(1'000'000'000'000);
+	engine.SetWallClockLimit(50);
+
+	const auto result = engine.RunScript(
+	        "for i = 1, 100 do\n"
+	        "  pcall(function() while true do end end)\n"
+	        "end\n",
+	        "wall-clock-pcall");
+	EXPECT_FALSE(result.ok);
+	EXPECT_EQ(result.error, "wall-clock time limit exceeded");
+
+	const auto next = engine.RunScript("local x = 1", "after-wall-clock");
+	EXPECT_TRUE(next.ok) << next.error;
+}
+
+TEST(LuaEngine, CoroutineErrorsStillPropagate)
+{
+	auto engine       = Lua::LuaEngine();
+	const auto result = engine.RunScript(
+	        "local co = coroutine.create(function(a)\n"
+	        "  local b = coroutine.yield(a + 1)\n"
+	        "  error('boom ' .. b, 0)\n"
+	        "end)\n"
+	        "local ok, v = coroutine.resume(co, 1)\n"
+	        "assert(ok and v == 2)\n"
+	        "local ok2, err = coroutine.resume(co, 'x')\n"
+	        "assert(not ok2 and err == 'boom x', tostring(err))\n"
+	        "assert(coroutine.status(co) == 'dead')\n"
+	        "local gen = coroutine.wrap(function()\n"
+	        "  for i = 1, 3 do coroutine.yield(i) end\n"
+	        "end)\n"
+	        "assert(gen() == 1 and gen() == 2 and gen() == 3)\n"
+	        "assert(not pcall(coroutine.create, 42))\n",
+	        "coroutine-semantics");
+	EXPECT_TRUE(result.ok) << result.error;
+}
+
+TEST(LuaEngine, ResetTimersClearsTrippedLimit)
+{
+	auto engine = Lua::LuaEngine();
+	engine.SetInstructionLimit(10000);
+
+	const auto r1 = engine.RunScript("while true do end", "trip");
+	EXPECT_FALSE(r1.ok);
+	EXPECT_STREQ(engine.LimitError(), InstructionLimitError);
+
+	engine.ResetTimers();
+	EXPECT_EQ(engine.LimitError(), nullptr);
+
+	engine.Reset();
+	EXPECT_EQ(engine.LimitError(), nullptr);
 }
 
 // -- Reset and sequential script isolation --

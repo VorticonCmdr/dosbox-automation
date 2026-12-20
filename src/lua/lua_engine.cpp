@@ -14,8 +14,9 @@ extern "C" {
 
 namespace {
 
-constexpr int HookInterval        = 1000;
-constexpr const char* RegistryKey = "LuaEngine";
+constexpr int HookInterval = 1000;
+
+static_assert(LUA_EXTRASPACE >= sizeof(void*));
 
 // Subject and pattern caps for the pattern-matching functions.
 // The Lua pattern matcher runs entirely in one C call, which neither
@@ -142,6 +143,127 @@ static std::string SafeErrorString(lua_State* L, int idx)
 	return std::string("(non-string error: ") + lua_typename(L, t) + ")";
 }
 
+// The engine pointer lives in the state's extra space. Lua copies it
+// into every new thread, and reading it never allocates, so the limit
+// path still works with the memory cap exhausted.
+static LuaEngine* EngineFromState(lua_State* L)
+{
+	return *static_cast<LuaEngine**>(lua_getextraspace(L));
+}
+
+static void InstructionHook(lua_State* L, lua_Debug* ar);
+
+// Raises the limit error on L and drops L's count interval to 1. From
+// then on the hook fires before every VM instruction of this thread,
+// so whatever catches the error (pcall, a __close handler run while
+// unwinding, the code after a failed coroutine.resume) cannot execute
+// anything and the unwind only ever consumes frames.
+static int RaiseLimitError(lua_State* L, const char* reason)
+{
+	lua_sethook(L, InstructionHook, LUA_MASKCOUNT, 1);
+	lua_pushstring(L, reason);
+	return lua_error(L);
+}
+
+static void CheckLimitsOrRaise(lua_State* L)
+{
+	auto* engine = EngineFromState(L);
+	if (!engine) {
+		return;
+	}
+
+	const auto* reason = engine->CheckLimits(HookInterval);
+	if (reason) {
+		RaiseLimitError(L, reason);
+	}
+}
+
+static void InstructionHook(lua_State* L, [[maybe_unused]] lua_Debug* ar)
+{
+	CheckLimitsOrRaise(L);
+}
+
+// Lua calls an xpcall message handler before it unwinds, so for an error
+// raised by the hook the handler would run inside the hook, where Lua
+// keeps hooks disabled (ldo.c luaD_hook). A handler that loops there
+// could never be stopped. Once a limit has tripped the script's handler
+// is skipped and the error object passes through as is.
+static int GuardedMessageHandler(lua_State* L)
+{
+	lua_settop(L, 1);
+
+	const auto* engine = EngineFromState(L);
+	if (engine && engine->LimitError()) {
+		return 1;
+	}
+
+	lua_pushvalue(L, lua_upvalueindex(1));
+	lua_insert(L, 1);
+	lua_call(L, 1, 1);
+	return 1;
+}
+
+static int ReturnAll(lua_State* L, [[maybe_unused]] int status,
+                     [[maybe_unused]] lua_KContext ctx)
+{
+	return lua_gettop(L);
+}
+
+// Stock xpcall (upvalue 1) with the handler swapped for the guarded one.
+static int GuardedXpcall(lua_State* L)
+{
+	luaL_checktype(L, 2, LUA_TFUNCTION);
+	lua_pushvalue(L, 2);
+	lua_pushcclosure(L, GuardedMessageHandler, 1);
+	lua_replace(L, 2);
+
+	lua_pushvalue(L, lua_upvalueindex(1));
+	lua_insert(L, 1);
+	lua_callk(L, lua_gettop(L) - 1, LUA_MULTRET, 0, ReturnAll);
+	return ReturnAll(L, LUA_OK, 0);
+}
+
+static int FinishCoroutineBody(lua_State* L, const int status,
+                               [[maybe_unused]] lua_KContext ctx)
+{
+	if (status != LUA_OK && status != LUA_YIELD) {
+		return lua_error(L);
+	}
+	return lua_gettop(L);
+}
+
+// Runs a script coroutine's body (upvalue 1) under a protected call and
+// rethrows its errors. An error raised by the hook would otherwise kill
+// the thread with hooks still disabled, and coroutine.wrap/close then
+// run the thread's pending __close handlers in that state, where a
+// looping handler cannot be stopped. Catching here restores the hook
+// state and closes those variables first (ldo.c luaD_pcall).
+static int GuardedCoroutineBody(lua_State* L)
+{
+	lua_pushvalue(L, lua_upvalueindex(1));
+	lua_insert(L, 1);
+	const auto status = lua_pcallk(
+	        L, lua_gettop(L) - 1, LUA_MULTRET, 0, 0, FinishCoroutineBody);
+	return FinishCoroutineBody(L, status, 0);
+}
+
+// Wraps coroutine.create and coroutine.wrap (upvalue 1). Every thread
+// has its own hook countdown, so up to HookInterval - 1 instructions of
+// each one go unseen; a tree of short-lived coroutines could run without
+// ever reaching the hook. A new thread is charged a full interval up
+// front, which also refuses new threads once a limit has tripped.
+static int GuardedCoroutineFactory(lua_State* L)
+{
+	luaL_checktype(L, 1, LUA_TFUNCTION);
+	CheckLimitsOrRaise(L);
+
+	lua_pushvalue(L, lua_upvalueindex(1));
+	lua_pushvalue(L, 1);
+	lua_pushcclosure(L, GuardedCoroutineBody, 1);
+	lua_call(L, 1, 1);
+	return 1;
+}
+
 LuaEngine::LuaEngine(const size_t memory_cap)
 {
 	alloc_state.cap = memory_cap;
@@ -165,9 +287,14 @@ void LuaEngine::CreateState()
 		return;
 	}
 
+	*static_cast<LuaEngine**>(lua_getextraspace(state)) = this;
+
 	// Open only the safe subset of standard libraries.
 	// os, io, debug, package are deliberately excluded.
 	luaL_requiref(state, "_G", luaopen_base, 1);
+	lua_getfield(state, -1, "xpcall");
+	lua_pushcclosure(state, GuardedXpcall, 1);
+	lua_setfield(state, -2, "xpcall");
 	lua_pop(state, 1);
 	luaL_requiref(state, LUA_TABLIBNAME, luaopen_table, 1);
 	lua_pop(state, 1);
@@ -192,11 +319,20 @@ void LuaEngine::CreateState()
 	luaL_requiref(state, LUA_MATHLIBNAME, luaopen_math, 1);
 	lua_pop(state, 1);
 	luaL_requiref(state, LUA_COLIBNAME, luaopen_coroutine, 1);
+	const char* thread_funcs[] = {"create", "wrap", nullptr};
+	for (const char** fn = thread_funcs; *fn; ++fn) {
+		lua_getfield(state, -1, *fn);
+		lua_pushcclosure(state, GuardedCoroutineFactory, 1);
+		lua_setfield(state, -2, *fn);
+	}
 	lua_pop(state, 1);
 	luaL_requiref(state, LUA_UTF8LIBNAME, luaopen_utf8, 1);
 	lua_pop(state, 1);
 
 	// getmetatable('') reaches the string metatable -> _G escape.
+	// setmetatable must stay blocked for the limits as well: Lua runs
+	// __gc finalizers with hooks disabled (lgc.c GCTM), so a finalizer
+	// that loops could not be stopped, not even by lua_close.
 	const char* blocked[] = {"dofile",
 	                         "loadfile",
 	                         "load",
@@ -263,22 +399,6 @@ void* LuaEngine::LuaAllocator(void* ud, void* ptr, size_t osize, size_t nsize)
 	return block;
 }
 
-static void InstructionHook(lua_State* L, [[maybe_unused]] lua_Debug* ar)
-{
-	lua_getfield(L, LUA_REGISTRYINDEX, RegistryKey);
-	auto* engine = static_cast<LuaEngine*>(lua_touserdata(L, -1));
-	lua_pop(L, 1);
-
-	if (!engine) {
-		return;
-	}
-
-	const auto* reason = engine->CheckLimits(HookInterval);
-	if (reason) {
-		luaL_error(L, "%s", reason);
-	}
-}
-
 void LuaEngine::Reset()
 {
 	DestroyState();
@@ -289,16 +409,32 @@ void LuaEngine::Reset()
 	has_loaded_script     = false;
 
 	CreateState();
-
-	if (state && instruction_limit > 0) {
-		SetInstructionLimit(instruction_limit);
-	}
+	RearmLimits();
 }
 
 void LuaEngine::ResetTimers()
 {
 	instructions_executed = 0;
 	exec_start            = Clock::now();
+	RearmLimits();
+}
+
+// Clears a tripped limit and puts the main thread's hook back on the
+// normal interval; a trip leaves it at 1 (see RaiseLimitError). Threads
+// created afterwards inherit the interval from the main thread.
+void LuaEngine::RearmLimits()
+{
+	limit_error = nullptr;
+
+	if (!state) {
+		return;
+	}
+
+	if (instruction_limit > 0) {
+		lua_sethook(state, InstructionHook, LUA_MASKCOUNT, HookInterval);
+	} else {
+		lua_sethook(state, nullptr, 0, 0);
+	}
 }
 
 // The wall clock bounds one continuous execution slice on the emulation
@@ -328,16 +464,22 @@ void LuaEngine::SeedRandom(const int64_t seed)
 
 const char* LuaEngine::CheckLimits(const int count)
 {
+	if (limit_error) {
+		return limit_error;
+	}
+
 	instructions_executed += count;
 	if (instruction_limit > 0 && instructions_executed > instruction_limit) {
-		return "instruction limit exceeded";
+		limit_error = "instruction limit exceeded";
+		return limit_error;
 	}
 
 	if (wall_clock_limit_ms > 0) {
 		const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
 		        Clock::now() - exec_start);
 		if (elapsed.count() > wall_clock_limit_ms) {
-			return "wall-clock time limit exceeded";
+			limit_error = "wall-clock time limit exceeded";
+			return limit_error;
 		}
 	}
 
@@ -353,18 +495,7 @@ void LuaEngine::SetInstructionLimit(const int64_t max_instructions)
 {
 	instruction_limit     = max_instructions;
 	instructions_executed = 0;
-
-	if (!state) {
-		return;
-	}
-
-	if (max_instructions > 0) {
-		lua_pushlightuserdata(state, this);
-		lua_setfield(state, LUA_REGISTRYINDEX, RegistryKey);
-		lua_sethook(state, InstructionHook, LUA_MASKCOUNT, HookInterval);
-	} else {
-		lua_sethook(state, nullptr, 0, 0);
-	}
+	RearmLimits();
 }
 
 ScriptResult LuaEngine::LoadScript(const std::string& source, const std::string& name)
@@ -375,6 +506,7 @@ ScriptResult LuaEngine::LoadScript(const std::string& source, const std::string&
 
 	instructions_executed = 0;
 	exec_start            = Clock::now();
+	RearmLimits();
 
 	// "t" flag: reject bytecode, accept only text source.
 	const auto status = luaL_loadbufferx(
@@ -408,6 +540,16 @@ ScriptResult LuaEngine::RunScript(const std::string& source, const std::string& 
 	instructions_executed = 0;
 
 	const auto exec_status = lua_pcall(state, 0, 0, 0);
+
+	// The error object can be replaced on the way out (a __close handler
+	// failing in turn, out of memory), so report the limit itself.
+	if (limit_error) {
+		if (exec_status != LUA_OK) {
+			lua_pop(state, 1);
+		}
+		return {false, limit_error};
+	}
+
 	if (exec_status != LUA_OK) {
 		ScriptResult result = {false, SafeErrorString(state, -1)};
 		lua_pop(state, 1);

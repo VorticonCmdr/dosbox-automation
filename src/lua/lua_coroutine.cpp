@@ -234,6 +234,14 @@ ScriptState LuaCoroutine::ResumeWith(const int nargs)
 	int nresults      = 0;
 	const auto status = lua_resume(coroutine, nullptr, nargs, &nresults);
 
+	// A tripped limit ends the script whatever the resume status says.
+	// The thread is never resumed again, so its stack is left alone.
+	if (const auto* limit_error = engine.LimitError()) {
+		state     = ScriptState::Error;
+		error_msg = limit_error;
+		return state;
+	}
+
 	if (status == LUA_YIELD) {
 		state = ScriptState::Yielded;
 		lua_pop(coroutine, nresults);

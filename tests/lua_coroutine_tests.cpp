@@ -11,6 +11,10 @@
 
 #include <gtest/gtest.h>
 
+extern "C" {
+#include <lua.h>
+}
+
 namespace {
 
 class LuaCoroutineTest : public ::testing::Test {
@@ -309,6 +313,165 @@ TEST_F(LuaCoroutineTest, WallClockStopsLongRunningResume)
 
 	EXPECT_EQ(coroutine.DispatchFrame(1), Lua::ScriptState::Error);
 	EXPECT_EQ(coroutine.ErrorMessage(), "wall-clock time limit exceeded");
+}
+
+// -- Limits cannot be caught or outlasted --
+
+// The sandbox withholds setmetatable; hand it back to cover __close.
+int LeakedSetMetatable(lua_State* L)
+{
+	lua_settop(L, 2);
+	lua_setmetatable(L, 1);
+	return 1;
+}
+
+class LuaCoroutineLimitTest : public LuaCoroutineTest {
+protected:
+	void SetUp() override
+	{
+		engine.SetInstructionLimit(20000);
+		lua_pushcfunction(engine.GetState(), LeakedSetMetatable);
+		lua_setglobal(engine.GetState(), "setmt");
+	}
+
+	void ExpectLimitError()
+	{
+		EXPECT_EQ(coroutine.State(), Lua::ScriptState::Error);
+		EXPECT_EQ(coroutine.ErrorMessage(), "instruction limit exceeded");
+	}
+
+	void ExpectNextScriptRuns()
+	{
+		const auto result = engine.LoadScript(
+		        "dosbox.wait_frames(1)\n"
+		        "local ok = pcall(error, 'x')\n"
+		        "assert(not ok)\n",
+		        "after-limit");
+		ASSERT_TRUE(result.ok) << result.error;
+		ASSERT_TRUE(coroutine.Start());
+
+		EXPECT_EQ(coroutine.DispatchFrame(1), Lua::ScriptState::Yielded);
+		EXPECT_EQ(coroutine.DispatchFrame(2), Lua::ScriptState::Completed)
+		        << coroutine.ErrorMessage();
+	}
+};
+
+// The scripts keep the loops around the endless one bounded, so a
+// regression ends in the wrong state instead of hanging the test run.
+TEST_F(LuaCoroutineLimitTest, PcallLoopEndsInLimitError)
+{
+	engine.LoadScript(
+	        "for i = 1, 100 do\n"
+	        "  pcall(function() while true do end end)\n"
+	        "end\n",
+	        "pcall-loop");
+	coroutine.Start();
+
+	coroutine.DispatchFrame(1);
+	ExpectLimitError();
+	ExpectNextScriptRuns();
+}
+
+TEST_F(LuaCoroutineLimitTest, PcallLoopAfterYieldEndsInLimitError)
+{
+	// The pcall is suspended across the yield, so the error is caught
+	// on the resume path (ldo.c precover) and not by a live lua_pcall.
+	engine.LoadScript(
+	        "for i = 1, 100 do\n"
+	        "  pcall(function()\n"
+	        "    dosbox.wait_frames(1)\n"
+	        "    while true do end\n"
+	        "  end)\n"
+	        "end\n",
+	        "pcall-yield-loop");
+	coroutine.Start();
+
+	EXPECT_EQ(coroutine.DispatchFrame(1), Lua::ScriptState::Yielded);
+	coroutine.DispatchFrame(2);
+	ExpectLimitError();
+	ExpectNextScriptRuns();
+}
+
+TEST_F(LuaCoroutineLimitTest, XpcallHandlerLoopEndsInLimitError)
+{
+	engine.LoadScript(
+	        "xpcall(function() while true do end end, function()\n"
+	        "  for i = 1, 20000000 do end\n"
+	        "end)\n"
+	        "dosbox.wait_frames(1)\n",
+	        "xpcall-handler");
+	coroutine.Start();
+
+	coroutine.DispatchFrame(1);
+	ExpectLimitError();
+	ExpectNextScriptRuns();
+}
+
+TEST_F(LuaCoroutineLimitTest, CoroutineWrapLoopEndsInLimitError)
+{
+	engine.LoadScript(
+	        "for i = 1, 100 do\n"
+	        "  pcall(coroutine.wrap(function() while true do end end))\n"
+	        "  for j = 1, 1000 do end\n"
+	        "end\n"
+	        "dosbox.wait_frames(1)\n",
+	        "wrap-loop");
+	coroutine.Start();
+
+	coroutine.DispatchFrame(1);
+	ExpectLimitError();
+	ExpectNextScriptRuns();
+}
+
+TEST_F(LuaCoroutineLimitTest, CloseHandlerLoopEndsInLimitError)
+{
+	engine.LoadScript(
+	        "local mt = {}\n"
+	        "mt.__close = function()\n"
+	        "  closes = (closes or 0) + 1\n"
+	        "  if closes > 50 then return end\n"
+	        "  local again <close> = setmt({}, mt)\n"
+	        "  while true do end\n"
+	        "end\n"
+	        "pcall(function()\n"
+	        "  local x <close> = setmt({}, mt)\n"
+	        "  while true do end\n"
+	        "end)\n"
+	        "dosbox.wait_frames(1)\n",
+	        "close-loop");
+	coroutine.Start();
+
+	coroutine.DispatchFrame(1);
+	ExpectLimitError();
+
+	auto* L = engine.GetState();
+	lua_getglobal(L, "closes");
+	EXPECT_TRUE(lua_isnil(L, -1));
+	lua_pop(L, 1);
+
+	ExpectNextScriptRuns();
+}
+
+TEST_F(LuaCoroutineLimitTest, YieldAfterLimitDoesNotReviveScript)
+{
+	// A __close handler that yields while the limit error unwinds a
+	// suspended pcall would hand the engine a plain yield.
+	engine.LoadScript(
+	        "local mt = {__close = coroutine.yield}\n"
+	        "pcall(function()\n"
+	        "  local x <close> = setmt({}, mt)\n"
+	        "  dosbox.wait_frames(1)\n"
+	        "  while true do end\n"
+	        "end)\n"
+	        "dosbox.wait_frames(1)\n",
+	        "yield-after-limit");
+	coroutine.Start();
+
+	EXPECT_EQ(coroutine.DispatchFrame(1), Lua::ScriptState::Yielded);
+	coroutine.DispatchFrame(2);
+	ExpectLimitError();
+	EXPECT_EQ(coroutine.DispatchFrame(3), Lua::ScriptState::Error);
+	ExpectNextScriptRuns();
 }
 
 TEST_F(LuaCoroutineTest, ScriptStateNames)
