@@ -103,6 +103,10 @@ public:
 // whole wait. Declared unconditionally (matching the four classes above):
 // the real long-poll lives in debug.cpp's #if C_DEBUGGER block, a 501
 // NotBuilt stub in its #else.
+//
+// Without since_stop_id the wait is for the stop the guest is in, which
+// answers at once while paused, or for the next one while it runs. A stop
+// the guest has left again is never an answer.
 struct DebugWaitHandlers {
 	static void Get(const httplib::Request&, httplib::Response& res);
 };
@@ -180,6 +184,8 @@ public:
 	// silently starve whichever one's ignore_count/condition never gets
 	// consulted.
 	bool conflict = false;
+	// DEBUG_MaxBreakpoints are set already
+	bool limit_reached = false;
 
 private:
 	DebugBreakpointType type;
@@ -209,6 +215,9 @@ public:
 	// Filled by Execute() by reading the newly-inserted watch back from
 	// the engine, same reasoning as DebugAddBreakpointCommand::result.
 	DebugWatchInfo result = {};
+	// Refused: DEBUG_MaxWatches are set, or the address has a watch
+	bool limit_reached   = false;
+	bool already_watched = false;
 
 private:
 	std::string name;

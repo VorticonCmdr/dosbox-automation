@@ -11,6 +11,10 @@ the stop the API reports is the state the machine is really in:
 - a breakpoint whose condition is false neither stops nor crashes the guest
 - a step runs the DOS handler behind an INT 21h, and a burst carries on past it
 - a step onto a breakpoint stops there and says so
+- a second pause is the same stop, and a wait without an id means the
+  current stop or the next one
+- breakpoints: armed when added to a running guest, capped, gone after
+  delete-all and after a run-to that another stop cut short
 
 Needs a binary built with the debugger (build-debugger/).
 """
@@ -190,8 +194,9 @@ def test_continue_leaves_a_breakpoint_at_the_current_instruction(spinner):
         assert ip(hit) == LOOP1
         assert reg16(hit, "ecx") == (passes + n) & 0xFFFF
 
-    # Same from a manual pause on top of the breakpoint stop
-    assert pause(client)["reason"] == "paused"
+    # A pause on top of the breakpoint stop is a no-op and changes nothing
+    # about the next continue
+    assert pause(client)["stop_id"] == hit["stop_id"]
     hit = continue_to_stop(client)
     assert ip(hit) == LOOP1 and reg16(hit, "ecx") == (passes + 4) & 0xFFFF
 
@@ -316,3 +321,140 @@ def test_continue_from_an_interrupt_breakpoint_runs_the_interrupt(spinner):
     stop = pause_inside(client, LOOP2, LOOP2_JE)
     assert stop is not None, "the program never got past its INT 21h"
     assert reg16(stop, "cs") == cs and reg16(stop, "ebx") & 0xFF >= 2
+
+
+def run_to(client, cs, offset):
+    r = client._post("/api/v1/debug/run_to", json={"segment": cs, "offset": offset})
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["status"] == "ok", body
+    return body["resumed_from_stop_id"]
+
+
+def breakpoints(client):
+    return client._get("/api/v1/debug/breakpoints").json()["breakpoints"]
+
+
+def test_pausing_twice_is_one_stop(spinner):
+    client, stop = spinner
+    for _ in range(3):
+        again = pause(client)
+        assert again["stop_id"] == stop["stop_id"]
+        assert again["reason"] == "paused"
+        assert again["registers"] == stop["registers"]
+
+
+def test_wait_without_an_id_means_the_current_or_the_next_stop(spinner):
+    client, stop = spinner
+    # Paused: the stop the guest is in
+    r = client._get("/api/v1/debug/wait", params={"timeout_ms": 500})
+    body = r.json()
+    assert body["satisfied"] and body["stop_id"] == stop["stop_id"]
+
+    # Running: the old stop is history and does not end the wait
+    resume(client)
+    r = client._get("/api/v1/debug/wait", params={"timeout_ms": 500})
+    body = r.json()
+    assert not body["satisfied"], body
+    assert body["debugging"] is False
+
+    paused = pause(client)
+    r = client._get("/api/v1/debug/wait", params={"timeout_ms": 500})
+    body = r.json()
+    assert body["satisfied"] and body["stop_id"] == paused["stop_id"]
+
+
+def test_addresses_that_wrap_are_refused(spinner):
+    client, stop = spinner
+    cs = reg16(stop, "cs")
+    # cs * 16 + offset runs past 4 GiB and would wrap into low memory
+    wrapping = {"segment": cs, "offset": 0xFFFF0010}
+
+    r = client._post("/api/v1/debug/breakpoints", json={"type": "execute", **wrapping})
+    assert r.status_code == 400, r.text
+    r = client._post("/api/v1/debug/run_to", json=wrapping)
+    assert r.status_code == 400, r.text
+    r = client._post("/api/v1/debug/watches", json={"name": "wrap", **wrapping})
+    assert r.status_code == 400, r.text
+
+    assert breakpoints(client) == []
+    status = client._get("/api/v1/debug/status").json()
+    assert status["debugging"] is True and status["stop"]["stop_id"] == stop["stop_id"]
+
+
+def test_breakpoint_added_while_running_takes_effect(spinner):
+    client, stop = spinner
+    cs = reg16(stop, "cs")
+    since = resume(client)
+
+    bp_id = add_execute_breakpoint(client, cs, LOOP1)
+    hit = wait_stop(client, since)
+    assert hit["reason"] == "breakpoint" and hit["breakpoint"]["id"] == bp_id
+    assert ip(hit) == LOOP1
+
+
+def test_delete_all_while_armed_leaves_the_code_intact(spinner):
+    client, stop = spinner
+    cs = reg16(stop, "cs")
+    # Two on one address share the patched byte. Never reached: the flag
+    # stays clear.
+    add_execute_breakpoint(client, cs, LOOP2)
+    add_execute_breakpoint(client, cs, LOOP2)
+    add_execute_breakpoint(client, cs, LOOP2_JE)
+    resume(client)
+    assert all(bp["active"] for bp in breakpoints(client))
+
+    r = client._delete("/api/v1/debug/breakpoints")
+    assert r.status_code == 200, r.text
+    assert breakpoints(client) == []
+    code = client.memory_read(cs * 16 + LOOP2, 7).content
+    assert code == PROGRAM[LOOP2 - 0x100:LOOP2 - 0x100 + 7]
+
+    # Still alive and going round the first loop
+    assert pause_inside(client, LOOP1, LOOP1_JE) is not None
+
+
+def test_run_to_target_is_gone_after_another_stop(spinner):
+    client, stop = spinner
+    cs = reg16(stop, "cs")
+    # Not reached while the flag is clear
+    since = run_to(client, cs, LOOP2)
+    assert any(bp["offset"] == LOOP2 for bp in breakpoints(client))
+
+    paused = pause(client)
+    assert paused["stop_id"] > since and paused["reason"] == "paused"
+    assert breakpoints(client) == []
+
+    # Nothing left at the address to clash with, or to stop at later
+    bp_id = add_execute_breakpoint(
+        client, cs, LOOP2, condition={"register": "si", "op": "eq", "value": 0})
+    set_flag(client, cs)
+    since = resume(client)
+    time.sleep(0.5)
+    status = client._get("/api/v1/debug/status").json()
+    assert status["debugging"] is False and status["stop"]["stop_id"] == since
+    assert breakpoint_by_id(client, bp_id)["hit_count"] > 0
+
+
+def test_breakpoints_and_watches_are_capped(spinner):
+    client, stop = spinner
+    cs = reg16(stop, "cs")
+    limit = 256
+    for n in range(limit):
+        add_breakpoint(client, {"type": "interrupt", "int": 0x60, "ah": n & 0xFF})
+    r = client._post("/api/v1/debug/breakpoints", json={"type": "interrupt", "int": 0x61})
+    assert r.status_code == 409, r.text
+    assert r.json()["error_code"] == "breakpoint_limit"
+    listing = breakpoints(client)
+    assert len(listing) == limit
+    assert [bp["index"] for bp in listing] == list(range(limit))
+
+    r = client._delete("/api/v1/debug/breakpoints")
+    assert r.status_code == 200 and breakpoints(client) == []
+
+    watch = {"name": "flag", "segment": cs, "offset": FLAG}
+    r = client._post("/api/v1/debug/watches", json=watch)
+    assert r.status_code == 200, r.text
+    r = client._post("/api/v1/debug/watches", json={**watch, "name": "again"})
+    assert r.status_code == 409, r.text
+    assert r.json()["error_code"] == "watch_exists"

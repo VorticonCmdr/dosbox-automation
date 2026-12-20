@@ -3,6 +3,7 @@
 //
 
 #include "webserver/private/debug.h"
+#include "webserver/private/disassemble.h"
 
 #include <gtest/gtest.h>
 #include <string>
@@ -11,7 +12,10 @@
 #include "json/json.h"
 
 #if C_DEBUGGER
+#include "cpu/cpu.h"
 #include "cpu/paging.h"
+#include "cpu/registers.h"
+#include "debugger/debugger_backtrace.h"
 #include "dosbox_test_fixture.h"
 #include "hardware/memory.h"
 #endif
@@ -590,27 +594,52 @@ protected:
 		PAGING_Enable(true);
 	}
 
+	// The fixture's guest is not paused, so the new breakpoint is armed
 	static uint64_t AddBreakpoint()
 	{
-		DEBUG_AddExecuteBreakpoint(Segment, Offset);
-		// New breakpoints go to the front of the list
-		return DEBUG_ListBreakpoints().front().id;
+		return DEBUG_AddExecuteBreakpoint(Segment, Offset).value().id;
 	}
 };
 
-TEST_F(DebugBreakpointArmingTest, AddingDoesNotPatchArmingDoes)
+TEST_F(DebugBreakpointArmingTest, AddingWhileRunningArmsAtOnce)
 {
-	const auto id = AddBreakpoint();
-	EXPECT_FALSE(DEBUG_ListBreakpoints().front().active);
-	EXPECT_EQ(mem_readb(Address), Nop);
-
-	DEBUG_RearmBreakpoints({id});
+	const auto added = DEBUG_AddExecuteBreakpoint(Segment, Offset);
+	ASSERT_TRUE(added.has_value());
+	EXPECT_TRUE(added->active);
+	EXPECT_EQ(added->address, Address);
 	EXPECT_TRUE(DEBUG_ListBreakpoints().front().active);
 	EXPECT_EQ(mem_readb(Address), Int3);
 
 	const auto original = DEBUG_GetOriginalBytesInRange(Address, Address + 1);
 	ASSERT_EQ(original.count(Address), 1u);
 	EXPECT_EQ(original.at(Address), Nop);
+}
+
+TEST_F(DebugBreakpointArmingTest, RearmingPatchesADisarmedBreakpoint)
+{
+	const auto id = AddBreakpoint();
+	DEBUG_DisarmBreakpoints();
+	ASSERT_EQ(mem_readb(Address), Nop);
+
+	DEBUG_RearmBreakpoints({id});
+	EXPECT_TRUE(DEBUG_ListBreakpoints().front().active);
+	EXPECT_EQ(mem_readb(Address), Int3);
+}
+
+// Deleting all used to disarm each breakpoint after freeing the ones
+// before it, and disarming looks through the list for a breakpoint that
+// shares the patch.
+TEST_F(DebugBreakpointArmingTest, DeletingAllRestoresASharedPatch)
+{
+	AddBreakpoint();
+	AddBreakpoint();
+	DEBUG_AddExecuteBreakpoint(Segment, Offset + 1);
+	ASSERT_EQ(mem_readb(Address), Int3);
+
+	DEBUG_DeleteAllBreakpoints();
+	EXPECT_TRUE(DEBUG_ListBreakpoints().empty());
+	EXPECT_EQ(mem_readb(Address), Nop);
+	EXPECT_TRUE(DEBUG_GetOriginalBytesInRange(Address, Address + 2).empty());
 }
 
 TEST_F(DebugBreakpointArmingTest, DisarmingRestoresTheOriginalByte)
@@ -648,6 +677,7 @@ TEST_F(DebugBreakpointArmingTest, TwoBreakpointsOnOneAddressShareThePatch)
 TEST_F(DebugBreakpointArmingTest, UnmappedPageStaysUnarmed)
 {
 	const auto id = AddBreakpoint();
+	DEBUG_DisarmBreakpoints();
 	UnmapEverything();
 
 	DEBUG_RearmBreakpoints({id});
@@ -676,6 +706,430 @@ TEST_F(DebugBreakpointArmingTest, PatchOnAPageThatWentAwayIsRestoredLater)
 }
 
 #endif // !C_HEAVY_DEBUGGER
+
+// -- The breakpoint and watch lists, as the automation API fills them
+
+class DebugListsTest : public DOSBoxTestFixture {
+protected:
+	// Not the live code segment, whose base comes from the CPU instead
+	static constexpr uint16_t Segment = 0x2000;
+	static constexpr uint32_t Address = Segment << 4;
+
+	void SetUp() override
+	{
+		DOSBoxTestFixture::SetUp();
+		DEBUG_DeleteAllBreakpoints();
+		DEBUG_RemoveAllWatches();
+		saved_cpu  = cpu;
+		saved_regs = cpu_regs;
+		saved_segs = Segs;
+		SegSet16(cs, 0x1000);
+	}
+
+	void TearDown() override
+	{
+		cpu      = saved_cpu;
+		cpu_regs = saved_regs;
+		Segs     = saved_segs;
+		DEBUG_DeleteAllBreakpoints();
+		DEBUG_RemoveAllWatches();
+		DOSBoxTestFixture::TearDown();
+	}
+
+	static void EnterV86Mode()
+	{
+		cpu.pmode = true;
+		reg_flags |= FLAG_VM;
+	}
+
+	static bool AddInterruptBreakpoint()
+	{
+		return DEBUG_AddIntBreakpoint(0x21, DEBUG_BPINT_ANY, DEBUG_BPINT_ANY)
+		        .has_value();
+	}
+
+private:
+	CPUBlock saved_cpu  = {};
+	CPU_Regs saved_regs = {};
+	Segments saved_segs = {};
+};
+
+TEST_F(DebugListsTest, ResolvesSegmentOffsetInRealMode)
+{
+	EXPECT_EQ(DEBUG_ResolveAddress(Segment, 0x0100), Address + 0x0100);
+	// The live code segment goes by its base
+	EXPECT_EQ(DEBUG_ResolveAddress(0x1000, 0x0010), 0x10010u);
+
+	const uint32_t mem_total = MEM_TotalPages() * MemPageSize;
+	EXPECT_TRUE(DEBUG_ResolveAddress(0, mem_total - 1).has_value());
+	EXPECT_FALSE(DEBUG_ResolveAddress(0, mem_total).has_value());
+}
+
+// In 32 bits these wrap to linear 0x10 and 0xFFFEF, in the middle of the
+// interrupt table and the BIOS.
+TEST_F(DebugListsTest, RejectsAddressesThatWrapPastFourGigabytes)
+{
+	EXPECT_FALSE(DEBUG_ResolveAddress(Segment, 0xFFFE0010).has_value());
+	EXPECT_FALSE(DEBUG_ResolveAddress(0xFFFF, 0xFFFFFFFF).has_value());
+}
+
+// V86 mode has cpu.pmode set and still resolves seg * 16 + off. The
+// check used to be skipped for everything with cpu.pmode set.
+TEST_F(DebugListsTest, RejectsWrappingAddressesInV86Mode)
+{
+	EnterV86Mode();
+	EXPECT_EQ(DEBUG_ResolveAddress(Segment, 0x0100), Address + 0x0100);
+	EXPECT_FALSE(DEBUG_ResolveAddress(Segment, 0xFFFE0010).has_value());
+
+	DebugAddBreakpointCommand add(
+	        DebugBreakpointType::Execute, Segment, 0xFFFE0010, 0, 0, 0);
+	add.Execute();
+	EXPECT_FALSE(add.error.empty());
+	EXPECT_TRUE(DEBUG_ListBreakpoints().empty());
+
+	DebugRunToCommand run_to(Segment, 0xFFFE0010);
+	run_to.Execute();
+	EXPECT_FALSE(run_to.error.empty());
+	EXPECT_FALSE(run_to.started);
+	EXPECT_TRUE(DEBUG_ListBreakpoints().empty());
+
+	DebugAddWatchCommand watch("wrapped", Segment, 0xFFFE0010);
+	watch.Execute();
+	EXPECT_FALSE(watch.error.empty());
+	EXPECT_TRUE(DEBUG_ListWatches().empty());
+}
+
+TEST_F(DebugListsTest, ConditionAddressIsCheckedLikeTheBreakpointAddress)
+{
+	DebugBreakpointCondition condition;
+	condition.kind    = DebugBreakpointCondition::Kind::Memory;
+	condition.segment = Segment;
+	condition.offset  = 0xFFFE0010;
+
+	DebugAddBreakpointCommand add(DebugBreakpointType::Interrupt,
+	                              0,
+	                              0,
+	                              0x21,
+	                              DEBUG_BPINT_ANY,
+	                              DEBUG_BPINT_ANY,
+	                              false,
+	                              0,
+	                              condition);
+	add.Execute();
+	EXPECT_FALSE(add.error.empty());
+	EXPECT_TRUE(DEBUG_ListBreakpoints().empty());
+}
+
+// 2000:0010 and 2001:0000 are one address, and a match goes by address
+TEST_F(DebugListsTest, ConflictGoesByResolvedAddress)
+{
+	DebugAddBreakpointCommand first(
+	        DebugBreakpointType::Execute, Segment, 0x0010, 0, 0, 0, false, 1);
+	first.Execute();
+	ASSERT_TRUE(first.error.empty());
+	ASSERT_FALSE(first.conflict);
+
+	DebugAddBreakpointCommand second(
+	        DebugBreakpointType::Execute, Segment + 1, 0x0000, 0, 0, 0);
+	second.Execute();
+	EXPECT_TRUE(second.conflict);
+	EXPECT_EQ(DEBUG_ListBreakpoints().size(), 1u);
+
+	DebugAddBreakpointCommand elsewhere(
+	        DebugBreakpointType::Execute, Segment + 1, 0x0001, 0, 0, 0);
+	elsewhere.Execute();
+	EXPECT_FALSE(elsewhere.conflict);
+	EXPECT_EQ(DEBUG_ListBreakpoints().size(), 2u);
+}
+
+TEST_F(DebugListsTest, BreakpointsStopAtTheLimit)
+{
+	for (int i = 0; i < DEBUG_MaxBreakpoints; ++i) {
+		ASSERT_TRUE(AddInterruptBreakpoint()) << i;
+	}
+	EXPECT_FALSE(AddInterruptBreakpoint());
+	EXPECT_FALSE(DEBUG_AddExecuteBreakpoint(Segment, 0x0100).has_value());
+	EXPECT_EQ(DEBUG_ListBreakpoints().size(),
+	          static_cast<size_t>(DEBUG_MaxBreakpoints));
+
+	DebugAddBreakpointCommand add(DebugBreakpointType::Interrupt,
+	                              0,
+	                              0,
+	                              0x10,
+	                              DEBUG_BPINT_ANY,
+	                              DEBUG_BPINT_ANY);
+	add.Execute();
+	EXPECT_TRUE(add.limit_reached);
+	EXPECT_TRUE(add.error.empty());
+
+	// Room again once one is gone
+	EXPECT_TRUE(DEBUG_DeleteBreakpointByIndex(0));
+	EXPECT_TRUE(AddInterruptBreakpoint());
+}
+
+TEST_F(DebugListsTest, IndexIsThePositionInTheList)
+{
+	const auto oldest = DEBUG_AddIntBreakpoint(0x10, 0, 0).value();
+	const auto middle = DEBUG_AddIntBreakpoint(0x13, 0, 0).value();
+	const auto newest = DEBUG_AddIntBreakpoint(0x21, 0, 0).value();
+	EXPECT_EQ(newest.index, 0u);
+
+	auto list = DEBUG_ListBreakpoints();
+	ASSERT_EQ(list.size(), 3u);
+	EXPECT_EQ(list[0].id, newest.id);
+	EXPECT_EQ(list[1].id, middle.id);
+	EXPECT_EQ(list[2].id, oldest.id);
+	for (uint32_t i = 0; i < list.size(); ++i) {
+		EXPECT_EQ(list[i].index, i);
+	}
+
+	EXPECT_TRUE(DEBUG_DeleteBreakpointByIndex(1));
+	EXPECT_FALSE(DEBUG_DeleteBreakpointByIndex(2));
+	list = DEBUG_ListBreakpoints();
+	ASSERT_EQ(list.size(), 2u);
+	EXPECT_EQ(list[0].id, newest.id);
+	EXPECT_EQ(list[1].id, oldest.id);
+}
+
+TEST_F(DebugListsTest, SecondWatchOnAnAddressIsRefused)
+{
+	EXPECT_EQ(DEBUG_AddWatch("first", Segment, 0x0010),
+	          DebugAddWatchResult::Added);
+	// Same address, spelled differently
+	EXPECT_EQ(DEBUG_AddWatch("second", Segment + 1, 0x0000),
+	          DebugAddWatchResult::AlreadyWatched);
+	EXPECT_EQ(DEBUG_ListWatches().size(), 1u);
+
+	DebugAddWatchCommand add("third", Segment, 0x0010);
+	add.Execute();
+	EXPECT_TRUE(add.already_watched);
+
+	EXPECT_TRUE(DEBUG_RemoveWatch(Address + 0x0010));
+	EXPECT_FALSE(DEBUG_RemoveWatch(Address + 0x0010));
+	EXPECT_TRUE(DEBUG_ListWatches().empty());
+}
+
+TEST_F(DebugListsTest, WatchesStopAtTheLimit)
+{
+	for (int i = 0; i < DEBUG_MaxWatches; ++i) {
+		ASSERT_EQ(DEBUG_AddWatch("w", Segment, static_cast<uint32_t>(i)),
+		          DebugAddWatchResult::Added)
+		        << i;
+	}
+	EXPECT_EQ(DEBUG_AddWatch("w", Segment, 0x8000),
+	          DebugAddWatchResult::LimitReached);
+
+	DebugAddWatchCommand add("w", Segment, 0x8001);
+	add.Execute();
+	EXPECT_TRUE(add.limit_reached);
+	EXPECT_EQ(DEBUG_ListWatches().size(), static_cast<size_t>(DEBUG_MaxWatches));
+}
+
+// -- Disassembly as the API returns it
+
+// jmp short +10h in the last two bytes of a 64K segment: IP wraps, so the
+// target is 0010 in the same segment and not 0010 in the next one.
+TEST_F(DebugListsTest, DisassemblyWrapsA16BitBranchTargetInsideItsSegment)
+{
+	cpu.code.big = false;
+	mem_writeb(Address + 0xFFFE, 0xEB);
+	mem_writeb(Address + 0xFFFF, 0x10);
+
+	Webserver::DisassembleCommand wrapped(Segment, 0xFFFE, 1);
+	wrapped.Execute();
+	ASSERT_EQ(wrapped.instructions.size(), 1u);
+	ASSERT_TRUE(wrapped.instructions[0].has_target);
+	EXPECT_EQ(wrapped.instructions[0].target, Address + 0x0010);
+
+	// The same bytes addressed as a linear offset of segment 0 have no
+	// segment to wrap in
+	Webserver::DisassembleCommand flat(0, Address + 0xFFFE, 1);
+	flat.Execute();
+	ASSERT_EQ(flat.instructions.size(), 1u);
+	EXPECT_EQ(flat.instructions[0].target, Address + 0x10010);
+}
+
+#if !C_HEAVY_DEBUGGER
+TEST_F(DebugListsTest, DisassemblyShowsTheCodeUnderAnArmedBreakpoint)
+{
+	constexpr uint8_t Nop  = 0x90;
+	constexpr uint8_t Int3 = 0xCC;
+	mem_writeb(Address + 0x0100, Nop);
+	ASSERT_TRUE(DEBUG_AddExecuteBreakpoint(Segment, 0x0100).has_value());
+	ASSERT_EQ(mem_readb(Address + 0x0100), Int3);
+
+	Webserver::DisassembleCommand cmd(Segment, 0x0100, 1);
+	cmd.Execute();
+	ASSERT_EQ(cmd.instructions.size(), 1u);
+	EXPECT_EQ(cmd.instructions[0].text, "nop");
+	// base64 of the single byte 90h
+	EXPECT_EQ(cmd.instructions[0].bytes_b64, "kA==");
+}
+#endif
+
+// -- Finding the caller, which is what step_out runs to
+//
+// Three routines in one code segment:
+//   0050  call 0100     ; outer, returns to 0053
+//   0100  call 0200     ; middle, returns to 0103
+//   0200  ...           ; inner, the routine the PC is in
+// The middle routine has a BP frame at SS:0FF0, the outer one at SS:0FFA.
+
+class DebugBacktraceTest : public DOSBoxTestFixture {
+protected:
+	static constexpr uint16_t CodeSegment  = 0x2000;
+	static constexpr uint16_t StackSegment = 0x3000;
+	static constexpr PhysPt Code           = CodeSegment << 4;
+	static constexpr PhysPt Stack          = StackSegment << 4;
+
+	static constexpr uint16_t Inner          = 0x0200;
+	static constexpr uint16_t ReturnToMiddle = 0x0103;
+	static constexpr uint16_t ReturnToOuter  = 0x0053;
+	static constexpr uint16_t MiddleFrame    = 0x0FF0;
+	static constexpr uint16_t OuterFrame     = 0x0FFA;
+	// Where the call in the middle routine left its return address
+	static constexpr uint16_t ReturnSlot = 0x0FE0;
+
+	void SetUp() override
+	{
+		DOSBoxTestFixture::SetUp();
+		saved_cpu  = cpu;
+		saved_regs = cpu_regs;
+		saved_segs = Segs;
+
+		cpu.pmode      = false;
+		cpu.code.big   = false;
+		cpu.stack.big  = false;
+		cpu.stack.mask = 0xFFFF;
+		reg_flags &= ~FLAG_VM;
+		SegSet16(cs, CodeSegment);
+		SegSet16(ss, StackSegment);
+
+		for (PhysPt i = 0; i < 0x400; ++i) {
+			mem_writeb(Code + i, 0x90);
+		}
+		for (PhysPt i = 0x0F00; i < 0x1000; ++i) {
+			mem_writeb(Stack + i, 0);
+		}
+		WriteCode(0x0050, {0xE8, 0xAD, 0x00});
+		WriteCode(0x0100, {0xE8, 0xFD, 0x00});
+
+		mem_writew(Stack + ReturnSlot, ReturnToMiddle);
+		mem_writew(Stack + MiddleFrame, OuterFrame);
+		mem_writew(Stack + MiddleFrame + 2, ReturnToOuter);
+		mem_writew(Stack + OuterFrame, 0);
+	}
+
+	void TearDown() override
+	{
+		cpu      = saved_cpu;
+		cpu_regs = saved_regs;
+		Segs     = saved_segs;
+		DOSBoxTestFixture::TearDown();
+	}
+
+	static void WriteCode(const uint16_t offset, const std::vector<uint8_t>& bytes)
+	{
+		PhysPt address = Code + offset;
+		for (const auto byte : bytes) {
+			mem_writeb(address++, byte);
+		}
+	}
+
+	static void SetPosition(const uint16_t ip, const uint16_t sp,
+	                        const uint16_t bp)
+	{
+		reg_eip = ip;
+		reg_esp = sp;
+		reg_ebp = bp;
+	}
+
+private:
+	CPUBlock saved_cpu  = {};
+	CPU_Regs saved_regs = {};
+	Segments saved_segs = {};
+};
+
+// BP is still the middle routine's here. Walking it from the first
+// instruction of the inner one used to skip the middle routine.
+TEST_F(DebugBacktraceTest, AtEntryTheCallerComesOffTheStackTop)
+{
+	WriteCode(Inner, {0x55, 0x8B, 0xEC});
+	SetPosition(Inner, ReturnSlot, MiddleFrame);
+
+	const auto backtrace = DEBUG_Backtrace(4);
+	ASSERT_GE(backtrace.frames.size(), 3u);
+	EXPECT_EQ(backtrace.frames[1].offset, ReturnToMiddle);
+	EXPECT_TRUE(backtrace.frames[1].high_confidence);
+	EXPECT_EQ(backtrace.frames[2].offset, ReturnToOuter);
+	EXPECT_TRUE(backtrace.frames[2].high_confidence);
+}
+
+TEST_F(DebugBacktraceTest, BetweenPushBpAndMovBpSpTheCallerIsAboveTheSavedBp)
+{
+	WriteCode(Inner, {0x55, 0x8B, 0xEC});
+	mem_writew(Stack + ReturnSlot - 2, MiddleFrame);
+	SetPosition(Inner + 1, ReturnSlot - 2, MiddleFrame);
+
+	const auto backtrace = DEBUG_Backtrace(4);
+	ASSERT_GE(backtrace.frames.size(), 3u);
+	EXPECT_EQ(backtrace.frames[1].offset, ReturnToMiddle);
+	EXPECT_TRUE(backtrace.frames[1].high_confidence);
+	EXPECT_EQ(backtrace.frames[2].offset, ReturnToOuter);
+}
+
+TEST_F(DebugBacktraceTest, AtTheRetTheCallerComesOffTheStackTop)
+{
+	WriteCode(Inner + 0x20, {0xC3});
+	SetPosition(Inner + 0x20, ReturnSlot, MiddleFrame);
+
+	const auto backtrace = DEBUG_Backtrace(4);
+	ASSERT_GE(backtrace.frames.size(), 3u);
+	EXPECT_EQ(backtrace.frames[1].offset, ReturnToMiddle);
+	EXPECT_TRUE(backtrace.frames[1].high_confidence);
+	EXPECT_EQ(backtrace.frames[2].offset, ReturnToOuter);
+}
+
+TEST_F(DebugBacktraceTest, InsideAFrameTheCallerComesFromBp)
+{
+	constexpr uint16_t InnerFrame = ReturnSlot - 2;
+	mem_writew(Stack + InnerFrame, MiddleFrame);
+	// Two words of locals below the frame
+	SetPosition(Inner + 5, InnerFrame - 4, InnerFrame);
+
+	const auto backtrace = DEBUG_Backtrace(4);
+	ASSERT_GE(backtrace.frames.size(), 3u);
+	EXPECT_EQ(backtrace.frames[1].offset, ReturnToMiddle);
+	EXPECT_TRUE(backtrace.frames[1].high_confidence);
+	EXPECT_EQ(backtrace.frames[2].offset, ReturnToOuter);
+	EXPECT_TRUE(backtrace.frames[2].high_confidence);
+}
+
+// The inner routine has no frame and is somewhere in its body: BP leads to
+// the outer routine, one level too far. The return address a few slots
+// above SP gives it away, and the frame must not be offered to step_out.
+TEST_F(DebugBacktraceTest, FramelessRoutineLowersTheConfidence)
+{
+	// One word pushed since entry
+	SetPosition(Inner + 1, ReturnSlot - 2, MiddleFrame);
+
+	const auto backtrace = DEBUG_Backtrace(2);
+	ASSERT_EQ(backtrace.frames.size(), 2u);
+	EXPECT_EQ(backtrace.frames[1].offset, ReturnToOuter);
+	EXPECT_FALSE(backtrace.frames[1].high_confidence);
+}
+
+// A frame whose routine starts after the PC is not the PC's frame
+TEST_F(DebugBacktraceTest, FrameOfARoutineBehindThePcLowersTheConfidence)
+{
+	// Executing at 0080, before the middle routine the frame belongs to
+	SetPosition(0x0080, MiddleFrame, MiddleFrame);
+
+	const auto backtrace = DEBUG_Backtrace(2);
+	ASSERT_EQ(backtrace.frames.size(), 2u);
+	EXPECT_EQ(backtrace.frames[1].offset, ReturnToOuter);
+	EXPECT_FALSE(backtrace.frames[1].high_confidence);
+}
 
 #endif // C_DEBUGGER
 

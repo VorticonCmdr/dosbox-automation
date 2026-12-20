@@ -32,7 +32,7 @@ struct DebugStopBreakpoint {
 	uint64_t id = 0;
 	// The breakpoint's position in DEBUG_ListBreakpoints() at the moment
 	// it fired - shifts whenever a breakpoint is added or removed.
-	uint16_t index = 0;
+	uint32_t index = 0;
 	bool once      = false;
 	// Counts every genuine match at this breakpoint's location, whether
 	// or not a condition/ignore_count went on to silently skip it - so a

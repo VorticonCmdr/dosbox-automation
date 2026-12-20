@@ -6,10 +6,13 @@
 
 #if C_DEBUGGER
 
+#include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cstring>
 #include <fstream>
+#include <functional>
 #include <iomanip>
 #include <list>
 #include <optional>
@@ -190,6 +193,33 @@ uint32_t GetAddress(uint16_t seg, uint32_t offset)
 		}
 	}
 	return (seg << 4) + offset;
+}
+
+// Same cases as GetAddress above, in 64 bits so a wrap shows.
+std::optional<uint32_t> DEBUG_ResolveAddress(const uint16_t seg, const uint32_t off)
+{
+	uint64_t base = static_cast<uint64_t>(seg) << 4;
+	if (seg == SegValue(cs)) {
+		base = SegPhys(cs);
+	} else if (cpu.pmode && !(reg_flags & FLAG_VM)) {
+		Descriptor desc;
+		if (cpu.gdt.GetDescriptor(seg, desc)) {
+			base = desc.GetBase();
+		}
+	}
+	const uint64_t address = base + off;
+	if (address > UINT32_MAX) {
+		return std::nullopt;
+	}
+	// With paging on the address is linear and may be mapped anywhere.
+	// Arming and reading go through the checked accessors, so a page
+	// that is not present does no harm.
+	const uint64_t mem_total = static_cast<uint64_t>(MEM_TotalPages()) *
+	                           MemPageSize;
+	if (!paging.enabled && address >= mem_total) {
+		return std::nullopt;
+	}
+	return static_cast<uint32_t>(address);
 }
 
 static char empty_sel[] = {' ', ' ', 0};
@@ -430,6 +460,23 @@ public:
 	{
 		once = _once;
 	}
+	// Planted by run-to, step-over and step-out. Deleted at the next
+	// stop whatever its reason, so a target that was never reached does
+	// not stay behind armed.
+	void SetTransient(bool is_transient) noexcept
+	{
+		transient = is_transient;
+	}
+	bool IsTransient() const noexcept
+	{
+		return transient;
+	}
+	// The debugger's own, behind the interrupt detour of DEBUG_Loop.
+	// Never listed, counted or reported as the reason for a stop.
+	bool IsInternal() const noexcept
+	{
+		return internal;
+	}
 	void SetType(EBreakpoint _type)
 	{
 		type = _type;
@@ -559,6 +606,8 @@ public:
 	        uint16_t seg, uint32_t off, bool once = false,
 	        int32_t ignore_count                      = 0,
 	        const DebugBreakpointCondition& condition = {});
+	static CBreakpoint* AddInternalBreakpoint(uint16_t seg, uint32_t off,
+	                                          PhysPt adr);
 	static void DeactivateBreakpoints();
 	static void ActivateBreakpoints();
 	static void ActivateBreakpointsExceptAt(PhysPt adr);
@@ -570,10 +619,15 @@ public:
 	static CBreakpoint* FindOtherActiveBreakpoint(PhysPt adr, CBreakpoint* skip);
 	static bool IsBreakpoint(uint16_t seg, uint32_t off);
 	static bool DeleteBreakpoint(uint16_t seg, uint32_t off);
-	static bool DeleteByIndex(uint16_t index);
+	static bool DeleteByIndex(uint32_t index);
 	static bool DeleteById(uint64_t id);
 	static CBreakpoint* FindById(uint64_t id);
 	static void DeleteAll(void);
+	static void DeleteIf(bool (*is_doomed)(const CBreakpoint&));
+	static int CountVisible();
+#if C_HEAVY_DEBUGGER
+	static void ActivateReadWatches();
+#endif
 	static void ShowList(void);
 
 private:
@@ -588,8 +642,10 @@ private:
 	uint16_t ahValue = 0;
 	uint16_t alValue = 0;
 	// Shared
-	bool active = 0;
-	bool once   = 0;
+	bool active    = 0;
+	bool once      = 0;
+	bool transient = false;
+	bool internal  = false;
 	// Monotonic, assigned once at construction (see next_breakpoint_id) -
 	// unlike list position (DEBUG_ListBreakpoints' index), this never
 	// changes as other breakpoints are added or removed.
@@ -682,6 +738,12 @@ void CBreakpoint::Activate(bool _active)
 	}
 #endif
 	active = _active;
+#if C_HEAVY_DEBUGGER
+	// A read noted before the disarm is not reported after the next arm
+	if (!_active) {
+		memory_was_read = false;
+	}
+#endif
 }
 
 // Statics
@@ -712,7 +774,10 @@ void DEBUG_UpdateMemoryReadBreakpoints(const PhysPt addr)
 	static_assert(std::is_integral_v<T>);
 
 	for (CBreakpoint* bp : BPoints) {
-		if (bp->GetType() == BKPNT_MEMORY_READ) {
+		// Only guest reads while armed count. Everything is disarmed
+		// around debug/call, whose reads belong to the caller's
+		// experiment and not to the program being debugged.
+		if (bp->GetType() == BKPNT_MEMORY_READ && bp->IsActive()) {
 			const PhysPt location_begin = bp->GetLocation();
 			const PhysPt location_end = location_begin + sizeof(T);
 			if ((addr >= location_begin) && (addr < location_end)) {
@@ -783,6 +848,46 @@ CBreakpoint* CBreakpoint::AddMemBreakpoint(uint16_t seg, uint32_t off,
 	return bp;
 }
 
+// Takes the linear address as well: by the time this is planted CS:EIP is
+// in the interrupt handler, and in V86 mode that is protected-mode code,
+// where GetAddress would read the old real-mode segment as a selector.
+// Goes to the front so it matches before a client's breakpoint at the same
+// address, which then neither counts a hit nor spends its ignore count.
+CBreakpoint* CBreakpoint::AddInternalBreakpoint(const uint16_t seg,
+                                                const uint32_t off, const PhysPt adr)
+{
+	auto bp = new CBreakpoint();
+	bp->SetAddress(adr);
+	bp->segment  = seg;
+	bp->offset   = off;
+	bp->once     = true;
+	bp->internal = true;
+	BPoints.push_front(bp);
+	return bp;
+}
+
+#if C_HEAVY_DEBUGGER
+void CBreakpoint::ActivateReadWatches()
+{
+	for (auto& bp : BPoints) {
+		if (bp->GetType() == BKPNT_MEMORY_READ) {
+			bp->Activate(true);
+		}
+	}
+}
+#endif
+
+int CBreakpoint::CountVisible()
+{
+	int count = 0;
+	for (const auto& bp : BPoints) {
+		if (!bp->IsInternal()) {
+			++count;
+		}
+	}
+	return count;
+}
+
 void CBreakpoint::ActivateBreakpoints()
 {
 	// activate all breakpoints
@@ -820,7 +925,7 @@ void CBreakpoint::ActivateBreakpointsExceptAt(PhysPt adr)
 // keeping the CBreakpoint* around, matters because CheckBreakpoint's
 // once-only handling deletes the matched breakpoint before returning -
 // reading bp's fields after that would be a use-after-free.
-static DebugBreakpointInfo ToDebugBreakpointInfo(CBreakpoint* bp, uint16_t index)
+static DebugBreakpointInfo ToDebugBreakpointInfo(CBreakpoint* bp, uint32_t index)
 {
 	DebugBreakpointInfo info;
 	info.id           = bp->GetId();
@@ -844,6 +949,7 @@ static DebugBreakpointInfo ToDebugBreakpointInfo(CBreakpoint* bp, uint16_t index
 		info.type    = DebugBreakpointType::Memory;
 		info.segment = bp->GetSegment();
 		info.offset  = bp->GetOffset();
+		info.address        = bp->GetLocation();
 		info.memory_trigger = (bp->GetType() == BKPNT_MEMORY_READ)
 		                            ? DebugMemoryTrigger::Read
 		                            : DebugMemoryTrigger::Write;
@@ -853,6 +959,7 @@ static DebugBreakpointInfo ToDebugBreakpointInfo(CBreakpoint* bp, uint16_t index
 		info.type    = DebugBreakpointType::Execute;
 		info.segment = bp->GetSegment();
 		info.offset  = bp->GetOffset();
+		info.address = bp->GetLocation();
 		break;
 	}
 	return info;
@@ -894,6 +1001,10 @@ static Webserver::DebugStopBreakpoint ToDebugStopBreakpoint(const DebugBreakpoin
 // reported as the reason for an unrelated stop.
 static std::optional<Webserver::DebugStopBreakpoint> pending_breakpoint_hit;
 
+// Set instead when the match was the debugger's own breakpoint at the
+// address a serviced interrupt returns to (see StartIrqDetour).
+static bool irq_return_reached = false;
+
 // Checks if breakpoint is valid and should stop execution
 bool CBreakpoint::CheckBreakpoint(Bitu seg, Bitu off)
 {
@@ -907,8 +1018,11 @@ bool CBreakpoint::CheckBreakpoint(Bitu seg, Bitu off)
 	// the memory branch below skips breakpoints it cannot evaluate, and a
 	// body-tail increment would silently desync idx from the list position
 	// every reported breakpoint index is built from.
-	uint16_t idx = 0;
-	for (auto i = BPoints.begin(); i != BPoints.end(); ++i, ++idx) {
+	// Internal breakpoints have no index: they are not in the list a
+	// client sees.
+	uint32_t idx = 0;
+	for (auto i = BPoints.begin(); i != BPoints.end();
+	     idx += (*i)->IsInternal() ? 0 : 1, ++i) {
 		auto bp = (*i);
 
 		if ((bp->GetType() == BKPNT_PHYSICAL) && bp->IsActive() &&
@@ -916,7 +1030,8 @@ bool CBreakpoint::CheckBreakpoint(Bitu seg, Bitu off)
 			// Found - snapshot before any of the once-only handling
 			// below can delete bp.
 			bp->IncrementHitCount();
-			if (WEBSERVER_IsEnabled()) {
+			irq_return_reached = bp->IsInternal();
+			if (!bp->IsInternal() && WEBSERVER_IsEnabled()) {
 				pending_breakpoint_hit = ToDebugStopBreakpoint(
 				        ToDebugBreakpointInfo(bp, idx));
 			}
@@ -1037,7 +1152,7 @@ bool CBreakpoint::CheckIntBreakpoint([[maybe_unused]] PhysPt adr, uint8_t intNr,
 	}
 
 	// Search matching breakpoint
-	uint16_t idx = 0;
+	uint32_t idx = 0;
 	for (auto i = BPoints.begin(); i != BPoints.end(); ++i) {
 		auto bp = (*i);
 		if ((bp->GetType() == BKPNT_INTERRUPT) && bp->IsActive() &&
@@ -1050,6 +1165,7 @@ bool CBreakpoint::CheckIntBreakpoint([[maybe_unused]] PhysPt adr, uint8_t intNr,
 				// Found - snapshot before the once-only
 				// handling below can delete bp.
 				bp->IncrementHitCount();
+				irq_return_reached = false;
 				if (WEBSERVER_IsEnabled()) {
 					pending_breakpoint_hit = ToDebugStopBreakpoint(
 					        ToDebugBreakpointInfo(bp, idx));
@@ -1064,35 +1180,58 @@ bool CBreakpoint::CheckIntBreakpoint([[maybe_unused]] PhysPt adr, uint8_t intNr,
 				return true;
 			}
 		}
-		++idx;
+		if (!bp->IsInternal()) {
+			++idx;
+		}
 	}
 	return false;
 }
 
-void CBreakpoint::DeleteAll()
+void CBreakpoint::DeleteIf(bool (*is_doomed)(const CBreakpoint&))
 {
-	for (auto& bp : BPoints) {
+	// Off the list before any of them is disarmed or freed: Activate
+	// looks through the list for another breakpoint sharing its patched
+	// byte, and must only find ones that stay.
+	std::vector<CBreakpoint*> doomed = {};
+	for (auto it = BPoints.begin(); it != BPoints.end();) {
+		if (is_doomed(**it)) {
+			doomed.push_back(*it);
+			it = BPoints.erase(it);
+		} else {
+			++it;
+		}
+	}
+	for (auto* bp : doomed) {
 		bp->Activate(false);
+	}
+	for (auto* bp : doomed) {
 		delete bp;
 	}
-	BPoints.clear();
 }
 
-bool CBreakpoint::DeleteByIndex(uint16_t index)
+void CBreakpoint::DeleteAll()
 {
-	// Request is past the end
-	if (index >= BPoints.size()) {
-		return false;
+	DeleteIf([](const CBreakpoint&) { return true; });
+}
+
+// index counts the breakpoints DEBUG_ListBreakpoints() shows
+bool CBreakpoint::DeleteByIndex(uint32_t index)
+{
+	for (auto it = BPoints.begin(); it != BPoints.end(); ++it) {
+		auto bp = *it;
+		if (bp->IsInternal()) {
+			continue;
+		}
+		if (index > 0) {
+			--index;
+			continue;
+		}
+		BPoints.erase(it);
+		bp->Activate(false);
+		delete bp;
+		return true;
 	}
-
-	auto it = BPoints.begin();
-	std::advance(it, index);
-	auto bp = *it;
-
-	BPoints.erase(it);
-	bp->Activate(false);
-	delete bp;
-	return true;
+	return false;
 }
 
 bool CBreakpoint::DeleteById(uint64_t id)
@@ -1258,6 +1397,7 @@ bool CBreakpoint::DeleteBreakpoint(uint16_t seg, uint32_t off)
 	CBreakpoint* bp = FindPhysBreakpoint(seg, off, false);
 	if (bp) {
 		BPoints.remove(bp);
+		bp->Activate(false);
 		delete bp;
 		return true;
 	}
@@ -1270,6 +1410,9 @@ void CBreakpoint::ShowList(void)
 	// iterate list
 	int nr = 0;
 	for (auto& bp : BPoints) {
+		if (bp->IsInternal()) {
+			continue;
+		}
 		if (bp->GetType() == BKPNT_PHYSICAL) {
 			DEBUG_ShowMsg("%02X. BP %04X:%04X\n",
 			              nr,
@@ -1362,6 +1505,16 @@ void DEBUG_RearmBreakpoints(const std::vector<uint64_t>& ids)
 	}
 }
 
+// The one-shot breakpoint behind run-to, step-over and step-out.
+static void PlantTransientBreakpoint(const uint16_t seg, const uint32_t off)
+{
+	// Don't add a temporary breakpoint if there's already one here
+	if (CBreakpoint::FindPhysBreakpoint(seg, off, true)) {
+		return;
+	}
+	CBreakpoint::AddBreakpoint(seg, off, true)->SetTransient(true);
+}
+
 static bool StepOver()
 {
 	exitLoop     = false;
@@ -1372,10 +1525,7 @@ static bool StepOver()
 
 	if (strstr(dline, "call") || strstr(dline, "int") ||
 	    strstr(dline, "loop") || strstr(dline, "rep")) {
-		// Don't add a temporary breakpoint if there's already one here
-		if (!CBreakpoint::FindPhysBreakpoint(SegValue(cs), reg_eip + size, true)) {
-			CBreakpoint::AddBreakpoint(SegValue(cs), reg_eip + size, true);
-		}
+		PlantTransientBreakpoint(SegValue(cs), reg_eip + size);
 		debugging = false;
 		return true;
 	}
@@ -1391,6 +1541,8 @@ bool DEBUG_ExitLoop(void)
 	return false;
 }
 
+// Stays true while a pending interrupt is serviced on the quiet (see
+// StartIrqDetour): for everyone outside this is one unbroken pause.
 bool DEBUG_IsDebugging()
 {
 	return debugging;
@@ -3068,14 +3220,10 @@ bool DEBUG_StepOver()
 
 bool DEBUG_RunToAddress(const uint16_t seg, const uint32_t off)
 {
-	if (!CanAcceptRunRequest()) {
+	if (!CanAcceptRunRequest() || !DEBUG_ResolveAddress(seg, off)) {
 		return false;
 	}
-	// Don't add a temporary breakpoint if there's already one here -
-	// same dedup StepOver() does for its own planted breakpoint.
-	if (!CBreakpoint::FindPhysBreakpoint(seg, off, true)) {
-		CBreakpoint::AddBreakpoint(seg, off, true);
-	}
+	PlantTransientBreakpoint(seg, off);
 	RequestResume();
 	return true;
 }
@@ -3095,28 +3243,55 @@ bool DEBUG_StepOut()
 	return DEBUG_RunToAddress(caller.segment, caller.offset);
 }
 
-// Breakpoints added here aren't armed immediately (matching the BP/BPINT
-// interactive commands): CBreakpoint::ActivateBreakpoints() only runs when
-// execution is resumed, i.e. on the next DEBUG_Resume().
-void DEBUG_AddExecuteBreakpoint(uint16_t seg, uint32_t off, bool once,
-                                int32_t ignore_count,
-                                const DebugBreakpointCondition& condition)
+static bool IsBreakpointLimitReached()
 {
-	CBreakpoint::AddBreakpoint(seg, off, once, ignore_count, condition);
+	return CBreakpoint::CountVisible() >= DEBUG_MaxBreakpoints;
 }
 
-void DEBUG_AddIntBreakpoint(uint8_t int_num, uint16_t ah, uint16_t al,
-                            bool once, int32_t ignore_count,
-                            const DebugBreakpointCondition& condition)
+// While paused nothing is armed (see PublishStop) and the resume arms the
+// new breakpoint with the rest. While the guest runs it is armed here.
+// This is called from a Bridge command, between two slices of the core, so
+// no instruction is in flight. The 0xCC goes through the page handler like
+// any guest write, which is what makes a dynamic core drop its translation
+// of the patched code, same as when a resume arms.
+static DebugBreakpointInfo FinishAddedBreakpoint(CBreakpoint* bp)
 {
-	CBreakpoint::AddIntBreakpoint(int_num, ah, al, once, ignore_count, condition);
+	if (!debugging) {
+		bp->Activate(true);
+	}
+	// New breakpoints go to the front of the list
+	return ToDebugBreakpointInfo(bp, 0);
 }
 
-void DEBUG_AddMemBreakpoint(uint16_t seg, uint32_t off, bool once,
-                            int32_t ignore_count,
-                            const DebugBreakpointCondition& condition,
-                            DebugMemoryTrigger trigger)
+std::optional<DebugBreakpointInfo> DEBUG_AddExecuteBreakpoint(
+        uint16_t seg, uint32_t off, bool once, int32_t ignore_count,
+        const DebugBreakpointCondition& condition)
 {
+	if (IsBreakpointLimitReached()) {
+		return std::nullopt;
+	}
+	return FinishAddedBreakpoint(
+	        CBreakpoint::AddBreakpoint(seg, off, once, ignore_count, condition));
+}
+
+std::optional<DebugBreakpointInfo> DEBUG_AddIntBreakpoint(
+        uint8_t int_num, uint16_t ah, uint16_t al, bool once,
+        int32_t ignore_count, const DebugBreakpointCondition& condition)
+{
+	if (IsBreakpointLimitReached()) {
+		return std::nullopt;
+	}
+	return FinishAddedBreakpoint(CBreakpoint::AddIntBreakpoint(
+	        int_num, ah, al, once, ignore_count, condition));
+}
+
+std::optional<DebugBreakpointInfo> DEBUG_AddMemBreakpoint(
+        uint16_t seg, uint32_t off, bool once, int32_t ignore_count,
+        const DebugBreakpointCondition& condition, DebugMemoryTrigger trigger)
+{
+	if (IsBreakpointLimitReached()) {
+		return std::nullopt;
+	}
 	auto* bp = CBreakpoint::AddMemBreakpoint(seg, off, once, ignore_count, condition);
 #if C_HEAVY_DEBUGGER
 	if (trigger == DebugMemoryTrigger::Read) {
@@ -3124,12 +3299,12 @@ void DEBUG_AddMemBreakpoint(uint16_t seg, uint32_t off, bool once,
 		bp->FlagMemoryAsUnread();
 	}
 #else
-	(void)bp;
 	(void)trigger;
 #endif
+	return FinishAddedBreakpoint(bp);
 }
 
-bool DEBUG_DeleteBreakpointByIndex(uint16_t index)
+bool DEBUG_DeleteBreakpointByIndex(uint32_t index)
 {
 	return CBreakpoint::DeleteByIndex(index);
 }
@@ -3141,15 +3316,18 @@ bool DEBUG_DeleteBreakpointById(uint64_t id)
 
 void DEBUG_DeleteAllBreakpoints(void)
 {
-	CBreakpoint::DeleteAll();
+	CBreakpoint::DeleteIf(
+	        [](const CBreakpoint& bp) { return !bp.IsInternal(); });
 }
 
 std::vector<DebugBreakpointInfo> DEBUG_ListBreakpoints(void)
 {
 	std::vector<DebugBreakpointInfo> result;
-	uint16_t idx = 0;
+	uint32_t idx = 0;
 	for (auto& bp : BPoints) {
-		result.push_back(ToDebugBreakpointInfo(bp, idx++));
+		if (!bp->IsInternal()) {
+			result.push_back(ToDebugBreakpointInfo(bp, idx++));
+		}
 	}
 	return result;
 }
@@ -3481,6 +3659,12 @@ static bool ShouldSkipBreakpointHit()
 static Bits RunCurrentInstruction()
 {
 	CBreakpoint::DeactivateBreakpoints();
+#if C_HEAVY_DEBUGGER
+	// A read watch has nothing to match on this instruction. It only
+	// notes reads, for the check ahead of the next one, and disarmed it
+	// would miss a read by the instruction the guest is resumed on.
+	CBreakpoint::ActivateReadWatches();
+#endif
 	skipFirstInstruction = true;
 	// A skipped breakpoint hit gets here in the middle of a time slice;
 	// the rest of it goes back to the tick instead of being dropped.
@@ -3538,9 +3722,44 @@ static Bitu ResumeGuest()
 // nested DEBUG_Loop reports the step and clears this.
 static bool step_in_handler = false;
 
+// An interrupt that is pending when the debugger stops still gets serviced:
+// a guest whose timer or keyboard handler never runs sees a stuck clock and
+// loses keys. DEBUG_Loop lets the PIC dispatch it, plants a breakpoint of
+// its own at the interrupted address and runs the handler until that is
+// reached.
+//
+// For the automation API this is still the same stop. The handler runs
+// from IrqDetourLoop, which does not pump the Bridge: no request sees the
+// machine halfway through the handler, no tick is added, and nothing is
+// published when it returns. That is the quiet phase, and an ordinary
+// handler is done well within its budget. One that is not (it waits for
+// another interrupt, or a multitasker switched tasks in it) must not keep
+// the API waiting. The guest is then let go as after a continue and reads
+// as running; reaching the breakpoint later publishes a new "paused" stop.
+struct IrqDetour {
+	bool is_active                                 = false;
+	bool is_quiet                                  = false;
+	int64_t cycles_left                            = 0;
+	std::chrono::steady_clock::time_point deadline = {};
+};
+static IrqDetour irq_detour = {};
+
+constexpr int IrqDetourSliceCycles   = 5'000;
+constexpr int64_t IrqDetourMaxCycles = 2'000'000;
+// Well below the Bridge's default deadline for a command
+constexpr auto IrqDetourMaxDuration = std::chrono::milliseconds(50);
+
 static void PublishStop(const char* reason,
                         const std::optional<Webserver::DebugStopBreakpoint>& breakpoint)
 {
+	// Whatever a run-to, step-over or step-out was aiming for, this stop
+	// ends it, and so it does an interrupt detour that has not come back.
+	CBreakpoint::DeleteIf([](const CBreakpoint& bp) {
+		return bp.IsTransient() || bp.IsInternal();
+	});
+	irq_detour         = {};
+	irq_return_reached = false;
+
 	// Guest memory holds no 0xCC while stopped, so code read, patched or
 	// disassembled by a client is the real code.
 	CBreakpoint::DeactivateBreakpoints();
@@ -3627,6 +3846,52 @@ static Bitu PerformRunRequest()
 	return 0;
 }
 
+static Bitu IrqDetourLoop()
+{
+	if (irq_detour.cycles_left <= 0 ||
+	    std::chrono::steady_clock::now() > irq_detour.deadline) {
+		irq_detour.is_quiet = false;
+		debugging           = false;
+		DOSBOX_SetNormalLoop();
+		return 0;
+	}
+
+	// What PIC_RunQueue does for the normal loop: a handler that turns
+	// interrupts back on can be interrupted itself.
+	PIC_runIRQs();
+
+	// The slice is taken on top of the tick the guest was stopped in, so
+	// the PIC's clock moves by what the handler uses and no further.
+	CPU_CycleLeft += CPU_Cycles - IrqDetourSliceCycles;
+	CPU_Cycles     = IrqDetourSliceCycles;
+	const Bits ret = (*cpudecoder)();
+	irq_detour.cycles_left -= IrqDetourSliceCycles -
+	                          std::max(0, static_cast<int>(CPU_Cycles));
+
+	const Bitu result = DispatchCoreReturn(ret);
+	if (result) {
+		LeaveOuterLoop();
+	} else {
+		// Set when a breakpoint brought the debugger back, for loops
+		// that carry on after a callback. This one returns anyway.
+		DEBUG_ExitLoop();
+	}
+	return result;
+}
+
+static void StartIrqDetour(const uint16_t seg, const uint32_t off,
+                           const PhysPt return_address)
+{
+	CBreakpoint::AddInternalBreakpoint(seg, off, return_address);
+	CBreakpoint::ActivateBreakpointsExceptAt(SegPhys(cs) + reg_eip);
+
+	irq_detour.is_active   = true;
+	irq_detour.is_quiet    = true;
+	irq_detour.cycles_left = IrqDetourMaxCycles;
+	irq_detour.deadline = std::chrono::steady_clock::now() + IrqDetourMaxDuration;
+	DOSBOX_SetLoop(&IrqDetourLoop);
+}
+
 Bitu DEBUG_Loop(void)
 {
 	if (step_in_handler) {
@@ -3664,13 +3929,11 @@ Bitu DEBUG_Loop(void)
 	// Interrupt started ? - then skip it
 	uint16_t oldCS  = SegValue(cs);
 	uint32_t oldEIP = reg_eip;
+	const PhysPt old_address = SegPhys(cs) + reg_eip;
 	PIC_runIRQs();
 	Delay(1);
 	if ((oldCS != SegValue(cs)) || (oldEIP != reg_eip)) {
-		CBreakpoint::AddBreakpoint(oldCS, oldEIP, true);
-		CBreakpoint::ActivateBreakpointsExceptAt(SegPhys(cs) + reg_eip);
-		debugging = false;
-		DOSBOX_SetNormalLoop();
+		StartIrqDetour(oldCS, oldEIP, old_address);
 		return 0;
 	}
 	return DEBUG_CheckKeys();
@@ -3733,6 +3996,13 @@ void DEBUG_Enable(bool pressed)
 	if (!pressed) {
 		return;
 	}
+	// Already stopped and nothing was asked to run: the stop the caller
+	// reads back is the current one. A new stop id for the same stop
+	// would tell every waiter the guest had moved, and entering again
+	// drops the keys queued for the guest.
+	if (debugging && run_request.kind == RunRequest::Kind::None) {
+		return;
+	}
 	const bool was_debugging = debugging;
 
 	// A manual pause is never a breakpoint hit. Anything still here is a
@@ -3750,6 +4020,26 @@ void DEBUG_Enable(bool pressed)
 		exitLoop   = true;
 		CPU_Cycles = CPU_CycleLeft = 0;
 	}
+}
+
+// The handler of an interrupt serviced while stopped is back at the
+// address the guest was stopped at.
+static void ReturnFromIrqDetour()
+{
+	const bool is_quiet = irq_detour.is_active && irq_detour.is_quiet;
+	irq_detour          = {};
+	if (!is_quiet) {
+		// The guest was let go in the meantime, so this is a stop of
+		// its own.
+		EnterDebugger(std::nullopt);
+		return;
+	}
+	// Still the stop every client knows about. Nothing to publish, and
+	// what EnterDebugger does on the way in stays undone: the keyboard
+	// buffer may hold just what this handler put there.
+	CBreakpoint::DeactivateBreakpoints();
+	DOSBOX_SetLoop(&DEBUG_Loop);
+	SetCodeWinStart();
 }
 
 void DEBUG_DrawScreen(void)
@@ -4220,6 +4510,13 @@ void DEBUG_CheckExecuteBreakpoint(uint16_t seg, uint32_t off)
 
 Bitu DEBUG_EnableDebugger()
 {
+	if (std::exchange(irq_return_reached, false)) {
+		pending_breakpoint_hit = std::nullopt;
+		exitLoop               = true;
+		ReturnFromIrqDetour();
+		CPU_Cycles = CPU_CycleLeft = 0;
+		return 0;
+	}
 	if (ShouldSkipBreakpointHit()) {
 		// A condition or ignore count says this hit is not a stop. The
 		// trapped instruction still has to execute, so this costs a
@@ -4323,23 +4620,34 @@ CDebugVar* CDebugVar::FindVar(PhysPt pt)
 	return nullptr;
 }
 
-void DEBUG_AddWatch(const std::string& name, uint16_t seg, uint32_t off)
+DebugAddWatchResult DEBUG_AddWatch(const std::string& name, uint16_t seg, uint32_t off)
 {
+	if (varList.size() >= static_cast<size_t>(DEBUG_MaxWatches)) {
+		return DebugAddWatchResult::LimitReached;
+	}
+	if (CDebugVar::FindVar(GetAddress(seg, off))) {
+		return DebugAddWatchResult::AlreadyWatched;
+	}
 	char buf[16] = {};
 	safe_strcpy(buf, name.c_str());
 	CDebugVar::InsertVariable(buf, seg, off);
+	return DebugAddWatchResult::Added;
 }
 
 bool DEBUG_RemoveWatch(uint32_t address)
 {
-	for (auto it = varList.begin(); it != varList.end(); ++it) {
-		if ((*it)->GetAdr() == address) {
-			delete *it;
-			varList.erase(it);
-			return true;
-		}
+	const auto is_at_address = [address](CDebugVar* var) {
+		return var->GetAdr() == address;
+	};
+	const auto first = std::stable_partition(varList.begin(),
+	                                         varList.end(),
+	                                         std::not_fn(is_at_address));
+	if (first == varList.end()) {
+		return false;
 	}
-	return false;
+	std::for_each(first, varList.end(), [](CDebugVar* var) { delete var; });
+	varList.erase(first, varList.end());
+	return true;
 }
 
 void DEBUG_RemoveAllWatches()

@@ -10,6 +10,7 @@
 #include "hardware/memory.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -31,6 +32,8 @@ bool DEBUG_IntBreakpoint(uint8_t intNum);
 // must see and snapshot the unpatched guest memory (DebugCall).
 std::vector<uint64_t> DEBUG_DisarmBreakpoints();
 void DEBUG_RearmBreakpoints(const std::vector<uint64_t>& ids);
+// Stops the guest (the Pause hotkey, debug/pause). Does nothing when it is
+// stopped already: the current stop stays the current stop.
 void DEBUG_Enable(bool pressed);
 void DEBUG_CheckExecuteBreakpoint(uint16_t seg, uint32_t off);
 bool DEBUG_ExitLoop(void);
@@ -70,6 +73,9 @@ bool DEBUG_StepOver();
 // Plants a one-shot breakpoint at seg:off and resumes - the run-to-cursor
 // pattern, with an explicit target instead of StepOver's disassembly-based
 // detection. Same "actual stop happens later" caveat as DEBUG_StepOver.
+//
+// The breakpoints these three plant are transient: whatever stops the guest
+// next, the target or something else, takes them out again.
 bool DEBUG_RunToAddress(uint16_t seg, uint32_t off);
 
 // Runs until the current frame returns, by backtracing (debugger_backtrace.h)
@@ -89,6 +95,21 @@ Bitu DEBUG_EnableDebugger();
 // matching any interrupt AH/AL respectively; mirrors the BPINT_ALL sentinel
 // used by the BPINT command.
 constexpr uint16_t DEBUG_BPINT_ANY = 0x100;
+
+// Caps for what the automation API may add. Every add, list and match walks
+// the whole list, and the lists are filled from untrusted requests.
+constexpr int DEBUG_MaxBreakpoints = 256;
+constexpr int DEBUG_MaxWatches     = 256;
+
+// The linear address seg:off stands for right now, resolved the way
+// breakpoints and watches resolve it: the live CS base for the current code
+// segment, the descriptor base for another valid selector in protected
+// mode, seg * 16 otherwise (real mode, V86 mode, unknown selectors).
+// Nothing when base + offset runs past 4 GiB or, without guest paging, past
+// emulated memory: 32-bit arithmetic would wrap such an address into low
+// memory, and a breakpoint there patches a byte the caller never named.
+// Depends on the CPU mode, so emulation thread only.
+std::optional<uint32_t> DEBUG_ResolveAddress(uint16_t seg, uint32_t off);
 
 enum class DebugBreakpointType { Execute, Interrupt, Memory };
 
@@ -166,10 +187,14 @@ struct DebugBreakpointInfo {
 	// this, not index, to refer to a breakpoint across calls that add or
 	// remove others.
 	uint64_t id               = 0;
-	uint16_t index            = 0;
+	uint32_t index            = 0;
 	DebugBreakpointType type  = DebugBreakpointType::Execute;
 	uint16_t segment          = 0;
 	uint32_t offset           = 0;
+	// What segment:offset resolved to when the breakpoint was created.
+	// Two breakpoints are at the same place when this matches, however
+	// their segment:offset pairs are spelled. Not set for interrupts.
+	uint32_t address          = 0;
 	uint8_t int_num           = 0;
 	uint16_t ah               = 0;
 	uint16_t al               = 0;
@@ -190,21 +215,26 @@ struct DebugBreakpointInfo {
 // condition/ignore_count could ever be consulted - combining once=true
 // with either is rejected at validation time rather than silently
 // ignored (see DebugAddBreakpointCommand::Post).
-void DEBUG_AddExecuteBreakpoint(uint16_t seg, uint32_t off, bool once = false,
-                                int32_t ignore_count                      = 0,
-                                const DebugBreakpointCondition& condition = {});
-void DEBUG_AddIntBreakpoint(uint8_t int_num, uint16_t ah, uint16_t al,
-                            bool once = false, int32_t ignore_count = 0,
-                            const DebugBreakpointCondition& condition = {});
-void DEBUG_AddMemBreakpoint(uint16_t seg, uint32_t off, bool once = false,
-                            int32_t ignore_count                      = 0,
-                            const DebugBreakpointCondition& condition = {},
-                            DebugMemoryTrigger trigger = DebugMemoryTrigger::Write);
+//
+// All three return the new breakpoint, or nothing when
+// DEBUG_MaxBreakpoints are set already. One added while the guest is
+// running is armed at once; while paused nothing is armed and the resume
+// arms it.
+std::optional<DebugBreakpointInfo> DEBUG_AddExecuteBreakpoint(
+        uint16_t seg, uint32_t off, bool once = false, int32_t ignore_count = 0,
+        const DebugBreakpointCondition& condition = {});
+std::optional<DebugBreakpointInfo> DEBUG_AddIntBreakpoint(
+        uint8_t int_num, uint16_t ah, uint16_t al, bool once = false,
+        int32_t ignore_count = 0, const DebugBreakpointCondition& condition = {});
+std::optional<DebugBreakpointInfo> DEBUG_AddMemBreakpoint(
+        uint16_t seg, uint32_t off, bool once = false, int32_t ignore_count = 0,
+        const DebugBreakpointCondition& condition = {},
+        DebugMemoryTrigger trigger                = DebugMemoryTrigger::Write);
 // Index is the breakpoint's position in DEBUG_ListBreakpoints(), which
 // shifts whenever a breakpoint is added or removed -- it is not a stable
 // identifier across calls that mutate the breakpoint list. Prefer
 // DEBUG_DeleteBreakpointById where the caller has an id.
-bool DEBUG_DeleteBreakpointByIndex(uint16_t index);
+bool DEBUG_DeleteBreakpointByIndex(uint32_t index);
 bool DEBUG_DeleteBreakpointById(uint64_t id);
 void DEBUG_DeleteAllBreakpoints(void);
 std::vector<DebugBreakpointInfo> DEBUG_ListBreakpoints(void);
@@ -230,10 +260,22 @@ struct DebugWatchInfo {
 	uint16_t value          = 0;
 };
 
+enum class DebugAddWatchResult {
+	Added,
+	// DEBUG_MaxWatches are set already
+	LimitReached,
+	// The address has a watch. A second one would only be reachable
+	// through the first: address is all a watch is known by.
+	AlreadyWatched,
+};
+
 // name is capped at 15 characters (+ NUL), matching the IV command's
 // fixed 16-byte buffer; longer names are the caller's (webserver layer's)
 // job to reject before reaching here.
-void DEBUG_AddWatch(const std::string& name, uint16_t seg, uint32_t off);
+DebugAddWatchResult DEBUG_AddWatch(const std::string& name, uint16_t seg,
+                                   uint32_t off);
+// Removes every watch at the address (the console can still create
+// several); false when there was none.
 bool DEBUG_RemoveWatch(uint32_t address);
 void DEBUG_RemoveAllWatches();
 std::vector<DebugWatchInfo> DEBUG_ListWatches();

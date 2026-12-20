@@ -9,9 +9,7 @@
 #include "dosbox.h"
 
 #if C_DEBUGGER
-#include "cpu/cpu.h"
 #include "debugger/debugger.h"
-#include "hardware/memory.h"
 #endif
 
 #include "base64/base64.h"
@@ -20,6 +18,7 @@
 #include <array>
 #include <limits>
 #include <optional>
+#include <stdexcept>
 #include <string_view>
 #include <utility>
 
@@ -243,28 +242,42 @@ uint64_t RequireU64(const json& j, const char* key)
 	return static_cast<uint64_t>(raw);
 }
 
-// 64-bit arithmetic deliberately: seg/off reach here from breakpoint-add
-// and run_to requests (untrusted HTTP input, and debug_map_to_live in the
-// bridge is another indirect source), and a uint32_t (seg<<4)+off can
-// overflow and wrap into a small, in-range-looking address instead of
-// correctly failing this check (e.g. seg=0xFFFF, off=0xFFFFFFFF wraps to a
-// valid low address in 32-bit math) - same reasoning as
-// DisassembleCommand::Execute (disassemble.cpp).
-//
-// This validates the flat real-mode formula only. debugger.cpp's
-// GetAddress() - what CBreakpoint::SetAddress/DEBUG_RunToAddress
-// actually resolve seg:off through - takes this same flat path only
-// when the CPU isn't in protected mode; a live GDT selector resolves
-// through PhysMakeProt (desc.GetBase()+offset) instead, a different
-// formula this check knows nothing about. Call sites gate on
-// !cpu.pmode for exactly that reason - see their own comments.
-bool SegOffsetWithinMemory(uint16_t seg, uint32_t off)
+// seg:off of a breakpoint, watch or run-to target is untrusted input, and
+// what it resolves to depends on the CPU mode at the moment the command
+// runs. So this is checked in Execute(), on the emulation thread, by the
+// debugger's own resolution (DEBUG_ResolveAddress) and in every mode: V86
+// mode under a memory manager has cpu.pmode set and still resolves
+// seg * 16 + off, where 1000:FFFF0010 wraps to linear 0x10 in 32 bits.
+constexpr const char* UnresolvableAddress = "segment:offset is outside emulated memory";
+
+// For commands whose Execute() reports no errors of its own: anything in
+// `error` is then an exception the Bridge caught on the emulation thread.
+// Its text may name host paths, so it becomes the generic 500.
+void ThrowIfExecuteFailed(const Command& cmd)
 {
-	const uint64_t mem_total = static_cast<uint64_t>(MEM_TotalPages()) *
-	                           MemPageSize;
-	const uint64_t addr      = (static_cast<uint64_t>(seg) << 4) +
-	                           static_cast<uint64_t>(off);
-	return addr < mem_total;
+	if (!cmd.error.empty()) {
+		throw std::runtime_error(cmd.error);
+	}
+}
+
+void SendConflict(Response& res, const std::string_view code, const std::string& message)
+{
+	res.status = httplib::StatusCode::Conflict_409;
+	json err;
+	err["error"]      = message;
+	err["error_code"] = std::string(code);
+	err["retryable"]  = false;
+	send_json(res, err);
+}
+
+// Without since_stop_id a wait means the stop the guest is in now, or the
+// next one when it is running. The id is read first: a stop published
+// between the two reads is newer than it and still ends the wait, where the
+// other order could skip that stop.
+uint64_t DefaultSinceStopId()
+{
+	const uint64_t latest_stop_id = DebugEvents::Instance().Current().stop_id;
+	return DEBUG_IsDebugging() ? 0 : latest_stop_id;
 }
 
 int32_t RequireIgnoreCount(const json& j)
@@ -396,6 +409,7 @@ void DebugStatusCommand::Get(const Request&, Response& res)
 {
 	DebugStatusCommand cmd;
 	cmd.WaitForCompletion();
+	ThrowIfExecuteFailed(cmd);
 
 	json j;
 	j["debugging"] = cmd.debugging;
@@ -414,6 +428,7 @@ void DebugPauseCommand::Post(const Request&, Response& res)
 {
 	DebugPauseCommand cmd;
 	cmd.WaitForCompletion();
+	ThrowIfExecuteFailed(cmd);
 
 	if (!cmd.debugging) {
 		res.status = httplib::StatusCode::InternalServerError_500;
@@ -446,6 +461,7 @@ void DebugContinueCommand::Post(const Request&, Response& res)
 {
 	DebugContinueCommand cmd;
 	cmd.WaitForCompletion();
+	ThrowIfExecuteFailed(cmd);
 
 	json j;
 	j["status"]               = cmd.resumed ? "ok" : "not_paused";
@@ -480,6 +496,7 @@ void DebugStepCommand::Post(const Request& req, Response& res)
 
 	DebugStepCommand cmd(count);
 	cmd.WaitForCompletion();
+	ThrowIfExecuteFailed(cmd);
 
 	json j;
 	j["resumed_from_stop_id"] = cmd.resumed_from_stop_id;
@@ -510,6 +527,7 @@ void DebugStepOverCommand::Post(const Request&, Response& res)
 {
 	DebugStepOverCommand cmd;
 	cmd.WaitForCompletion();
+	ThrowIfExecuteFailed(cmd);
 
 	json j;
 	j["stepped_over"]         = cmd.stepped_over;
@@ -528,10 +546,11 @@ void DebugStepOverCommand::Post(const Request&, Response& res)
 
 void DebugWaitHandlers::Get(const Request& req, Response& res)
 {
-	uint64_t since_stop_id = 0;
-	if (req.has_param("since_stop_id")) {
-		since_stop_id = num_param<uint64_t>(req, Source::Param, "since_stop_id");
-	}
+	const uint64_t since_stop_id = req.has_param("since_stop_id")
+	                                     ? num_param<uint64_t>(req,
+	                                                           Source::Param,
+	                                                           "since_stop_id")
+	                                     : DefaultSinceStopId();
 
 	uint32_t timeout_ms = DefaultWaitTimeoutMs;
 	if (req.has_param("timeout_ms")) {
@@ -562,14 +581,8 @@ void DebugWaitHandlers::Get(const Request& req, Response& res)
 
 void DebugRunToCommand::Execute()
 {
-	// See SegOffsetWithinMemory's own comment: only valid against the
-	// flat real-mode formula DEBUG_RunToAddress -> GetAddress actually
-	// uses when the CPU isn't in protected mode. Skipping the check in
-	// protected mode avoids wrongly rejecting a legitimate GDT-selector
-	// target - the pre-existing (unchecked) behavior for that case,
-	// left as-is rather than half-fixed.
-	if (!cpu.pmode && !SegOffsetWithinMemory(segment, offset)) {
-		error = "segment:offset is outside emulated memory";
+	if (!DEBUG_ResolveAddress(segment, offset)) {
+		error = UnresolvableAddress;
 		return;
 	}
 	resumed_from_stop_id = DebugEvents::Instance().Current().stop_id;
@@ -610,6 +623,7 @@ void DebugStepOutCommand::Post(const Request&, Response& res)
 	// far cheaper than the general backtrace route's worst case, so the
 	// Bridge's own default deadline is enough.
 	cmd.WaitForCompletion();
+	ThrowIfExecuteFailed(cmd);
 
 	json j;
 	if (!cmd.paused) {
@@ -625,29 +639,23 @@ void DebugStepOutCommand::Post(const Request&, Response& res)
 
 void DebugAddBreakpointCommand::Execute()
 {
-	// See SegOffsetWithinMemory's own comment: only valid against the
-	// flat real-mode formula CBreakpoint::SetAddress -> GetAddress
-	// actually uses when the CPU isn't in protected mode. Skipping in
-	// protected mode avoids wrongly rejecting a legitimate GDT-selector
-	// target - the pre-existing (unchecked) behavior for that case,
-	// left as-is rather than half-fixed.
-	if (!cpu.pmode) {
-		if ((type == DebugBreakpointType::Execute ||
-		     type == DebugBreakpointType::Memory) &&
-		    !SegOffsetWithinMemory(segment, offset)) {
-			error = "segment:offset is outside emulated memory";
+	std::optional<uint32_t> address = {};
+	if (type == DebugBreakpointType::Execute ||
+	    type == DebugBreakpointType::Memory) {
+		address = DEBUG_ResolveAddress(segment, offset);
+		if (!address) {
+			error = UnresolvableAddress;
 			return;
 		}
-		// The condition's own segment:offset (memory-kind condition,
-		// any breakpoint type) resolves through the identical
-		// GetAddress() call at evaluation time - CBreakpoint::
-		// EvaluateCondition, debugger.cpp - and is just as reachable
-		// from untrusted HTTP input as the breakpoint's own location.
-		if (condition.kind == DebugBreakpointCondition::Kind::Memory &&
-		    !SegOffsetWithinMemory(condition.segment, condition.offset)) {
-			error = "condition segment:offset is outside emulated memory";
-			return;
-		}
+	}
+	// The condition's own segment:offset (memory-kind condition, any
+	// breakpoint type) is resolved the same way when it is evaluated
+	// (CBreakpoint::EvaluateCondition, debugger.cpp) and is just as
+	// reachable from untrusted HTTP input as the breakpoint's location.
+	if (condition.kind == DebugBreakpointCondition::Kind::Memory &&
+	    !DEBUG_ResolveAddress(condition.segment, condition.offset)) {
+		error = "condition segment:offset is outside emulated memory";
+		return;
 	}
 
 	// CheckBreakpoint/CheckIntBreakpoint act on the first match in list
@@ -659,6 +667,9 @@ void DebugAddBreakpointCommand::Execute()
 	// matches first. Two breakpoints with neither is unaffected: every
 	// match behaves identically (stop), so which one matched never
 	// mattered before this feature and still doesn't.
+	//
+	// Same location means the same resolved address: a match compares
+	// addresses, so 1000:0010 and 1001:0000 are one place.
 	const bool new_has_logic = ignore_count > 0 ||
 	                           condition.kind !=
 	                                   DebugBreakpointCondition::Kind::None;
@@ -669,12 +680,11 @@ void DebugAddBreakpointCommand::Execute()
 		const bool same_location =
 		        (type == DebugBreakpointType::Interrupt)
 		                ? (existing.int_num == int_num &&
-		                   (existing.ah == DEBUG_BPINT_ANY ||
-		                    ah == DEBUG_BPINT_ANY || existing.ah == ah) &&
-		                   (existing.al == DEBUG_BPINT_ANY ||
-		                    al == DEBUG_BPINT_ANY || existing.al == al))
-		                : (existing.segment == segment &&
-		                   existing.offset == offset);
+				   (existing.ah == DEBUG_BPINT_ANY ||
+				    ah == DEBUG_BPINT_ANY || existing.ah == ah) &&
+				   (existing.al == DEBUG_BPINT_ANY ||
+				    al == DEBUG_BPINT_ANY || existing.al == al))
+				: (existing.address == *address);
 		if (!same_location) {
 			continue;
 		}
@@ -687,27 +697,27 @@ void DebugAddBreakpointCommand::Execute()
 		}
 	}
 
+	// index, active and once come back from the engine, which decides
+	// them.
+	std::optional<DebugBreakpointInfo> added = {};
 	switch (type) {
 	case DebugBreakpointType::Execute:
-		DEBUG_AddExecuteBreakpoint(segment, offset, once, ignore_count, condition);
+		added = DEBUG_AddExecuteBreakpoint(
+		        segment, offset, once, ignore_count, condition);
 		break;
 	case DebugBreakpointType::Interrupt:
-		DEBUG_AddIntBreakpoint(int_num, ah, al, once, ignore_count, condition);
+		added = DEBUG_AddIntBreakpoint(int_num, ah, al, once, ignore_count, condition);
 		break;
 	case DebugBreakpointType::Memory:
-		DEBUG_AddMemBreakpoint(
+		added = DEBUG_AddMemBreakpoint(
 		        segment, offset, once, ignore_count, condition, trigger);
 		break;
 	}
-
-	// New breakpoints are always pushed to the front of the list, so the
-	// one we just added is whatever is now at the front. Read it back
-	// from the engine rather than assuming index/active/once here, since
-	// those are the engine's to decide.
-	auto all = DEBUG_ListBreakpoints();
-	if (!all.empty()) {
-		result = all.front();
+	if (!added) {
+		limit_reached = true;
+		return;
 	}
+	result = *added;
 }
 
 void DebugAddBreakpointCommand::Post(const Request& req, Response& res)
@@ -794,14 +804,19 @@ void DebugAddBreakpointCommand::Post(const Request& req, Response& res)
 	}
 
 	if (cmd.conflict) {
-		res.status = httplib::StatusCode::Conflict_409;
-		json err;
-		err["error"] =
-		        "a breakpoint already exists at this location and "
-		        "either it or this one has an ignore_count or "
-		        "condition - list existing breakpoints and delete "
-		        "the conflicting one first";
-		send_json(res, err);
+		SendConflict(res,
+		             "breakpoint_conflict",
+		             "a breakpoint already exists at this location and "
+		             "either it or this one has an ignore_count or "
+		             "condition - list existing breakpoints and delete "
+		             "the conflicting one first");
+		return;
+	}
+	if (cmd.limit_reached) {
+		SendConflict(res,
+		             "breakpoint_limit",
+		             "the limit of " + std::to_string(DEBUG_MaxBreakpoints) +
+		                     " breakpoints is reached - delete one first");
 		return;
 	}
 
@@ -819,6 +834,7 @@ void DebugListBreakpointsCommand::Get(const Request&, Response& res)
 {
 	DebugListBreakpointsCommand cmd;
 	cmd.WaitForCompletion();
+	ThrowIfExecuteFailed(cmd);
 
 	json list = json::array();
 	for (const auto& bp : cmd.breakpoints) {
@@ -839,7 +855,7 @@ void DebugDeleteBreakpointCommand::Execute()
 		deleted = true;
 		break;
 	case By::Index:
-		deleted = DEBUG_DeleteBreakpointByIndex(static_cast<uint16_t>(value));
+		deleted = DEBUG_DeleteBreakpointByIndex(static_cast<uint32_t>(value));
 		break;
 	case By::Id: deleted = DEBUG_DeleteBreakpointById(value); break;
 	}
@@ -850,6 +866,7 @@ void DebugDeleteBreakpointCommand::Delete(const Request& req, Response& res)
 	if (req.body.empty()) {
 		DebugDeleteBreakpointCommand cmd(By::All, 0);
 		cmd.WaitForCompletion();
+		ThrowIfExecuteFailed(cmd);
 
 		json result;
 		result["status"] = "cleared";
@@ -869,10 +886,11 @@ void DebugDeleteBreakpointCommand::Delete(const Request& req, Response& res)
 	}
 
 	const By by = has_id ? By::Id : By::Index;
-	const uint64_t value = has_id ? RequireU64(j, "id") : RequireU16(j, "index");
+	const uint64_t value = has_id ? RequireU64(j, "id") : RequireU32(j, "index");
 
 	DebugDeleteBreakpointCommand cmd(by, value);
 	cmd.WaitForCompletion();
+	ThrowIfExecuteFailed(cmd);
 
 	if (!cmd.deleted) {
 		res.status = httplib::StatusCode::NotFound_404;
@@ -906,11 +924,17 @@ json WatchToJson(const DebugWatchInfo& w)
 
 void DebugAddWatchCommand::Execute()
 {
-	if (!cpu.pmode && !SegOffsetWithinMemory(segment, offset)) {
-		error = "segment:offset is outside emulated memory";
+	if (!DEBUG_ResolveAddress(segment, offset)) {
+		error = UnresolvableAddress;
 		return;
 	}
-	DEBUG_AddWatch(name, segment, offset);
+	switch (DEBUG_AddWatch(name, segment, offset)) {
+	case DebugAddWatchResult::LimitReached: limit_reached = true; return;
+	case DebugAddWatchResult::AlreadyWatched:
+		already_watched = true;
+		return;
+	case DebugAddWatchResult::Added: break;
+	}
 	// Just pushed to the back of the engine's list, so it's whatever is
 	// now last - read it back rather than assuming its address/value
 	// here, matching DebugAddBreakpointCommand::Execute's own reasoning.
@@ -938,6 +962,17 @@ void DebugAddWatchCommand::Post(const Request& req, Response& res)
 	if (!cmd.error.empty()) {
 		throw std::invalid_argument(cmd.error);
 	}
+	if (cmd.limit_reached) {
+		SendConflict(res,
+		             "watch_limit",
+		             "the limit of " + std::to_string(DEBUG_MaxWatches) +
+		                     " watches is reached - delete one first");
+		return;
+	}
+	if (cmd.already_watched) {
+		SendConflict(res, "watch_exists", "this address is watched already");
+		return;
+	}
 
 	json j2      = WatchToJson(cmd.result);
 	j2["status"] = "ok";
@@ -953,6 +988,7 @@ void DebugListWatchesCommand::Get(const Request&, Response& res)
 {
 	DebugListWatchesCommand cmd;
 	cmd.WaitForCompletion();
+	ThrowIfExecuteFailed(cmd);
 
 	json list = json::array();
 	for (const auto& w : cmd.watches) {
@@ -980,6 +1016,7 @@ void DebugDeleteWatchCommand::Delete(const Request& req, Response& res)
 	if (req.body.empty()) {
 		DebugDeleteWatchCommand cmd(true, 0);
 		cmd.WaitForCompletion();
+		ThrowIfExecuteFailed(cmd);
 
 		json result;
 		result["status"] = "cleared";
@@ -992,6 +1029,7 @@ void DebugDeleteWatchCommand::Delete(const Request& req, Response& res)
 
 	DebugDeleteWatchCommand cmd(false, address);
 	cmd.WaitForCompletion();
+	ThrowIfExecuteFailed(cmd);
 
 	if (!cmd.deleted) {
 		res.status = httplib::StatusCode::NotFound_404;
