@@ -90,3 +90,65 @@ def test_route_reports_graphics_mode_as_non_text(dosbox_e2e):
     assert body["is_text_mode"] is False
     assert body["bios_mode"] == 0x13
     assert body["text"] == ""
+
+
+def test_route_etag_covers_more_than_the_text(dosbox_e2e):
+    inst = dosbox_e2e()
+    client = inst.client
+    settle_to_shell(client)
+
+    r = client.screen_text()
+    assert r.status_code == 200
+    etag = r.headers["ETag"]
+    body = r.json()
+
+    # text_hash stays the hash of the text alone (a screen_change wait
+    # takes it as baseline); the ETag also covers cursor, page and mode.
+    assert etag.strip('"') != body["text_hash"]
+
+    r = client._get("/api/v1/video/text", headers={"If-None-Match": etag})
+    assert r.status_code == 304
+
+    # Two spaces: the cursor moves, the visible text does not change.
+    source = (
+        "dosbox.wait_frames(10)\n"
+        "dosbox.type('  ')\n"
+        "dosbox.wait_frames(30)\n"
+    )
+    assert client.script_load(source, name="cursor").status_code == 200
+    assert client.script_start().status_code == 200
+    assert client.wait_script_done(timeout=30)["state"] == "completed"
+
+    r = client._get("/api/v1/video/text", headers={"If-None-Match": etag})
+    assert r.status_code == 200, "cursor moved but the old ETag still matched"
+    moved = r.json()
+    assert moved["text_hash"] == body["text_hash"]
+    assert moved["cursor_col"] == body["cursor_col"] + 2
+
+
+def test_route_reports_rows_after_a_font_change(dosbox_e2e):
+    inst = dosbox_e2e(extra_sets=["machine=ega"])
+    client = inst.client
+    settle_to_shell(client)
+
+    # On EGA, MODE CON LINES=43 sets mode 3 and then loads the 8x8 font
+    # (INT 10h AX=1112h). That updates the BIOS row count; the mode
+    # table still says 25.
+    source = (
+        "dosbox.wait_frames(10)\n"
+        "dosbox.type('mode con lines=43')\n"
+        "dosbox.key('KBD_enter', true)\n"
+        "dosbox.key('KBD_enter', false)\n"
+        "dosbox.wait_frames(60)\n"
+    )
+    assert client.script_load(source, name="lines43").status_code == 200
+    assert client.script_start().status_code == 200
+    assert client.wait_script_done(timeout=30)["state"] == "completed"
+
+    body = client.screen_text().json()
+    assert body["is_text_mode"] is True
+    assert body["bios_mode"] == 0x03
+    assert body["columns"] == 80
+    assert body["rows"] == 43
+    # Needs Lua::ReadScreenText to walk the same row count.
+    assert body["text"].count("\n") == body["rows"]

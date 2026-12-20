@@ -11,6 +11,7 @@
 #include "webserver/bridge.h"
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -21,6 +22,19 @@ namespace Webserver {
 // Exposed for testing.
 std::string FormatEtag(uint64_t hash);
 bool EtagMatches(std::string_view raw_if_none_match, uint64_t hash);
+
+// A strong ETag stands for exact bytes, and one frame is served as many
+// different byte streams (jpeg at some quality, png, raw, scaled,
+// cropped, or the frame/info JSON). Folds `variant`, a string naming the
+// representation, into the hash of the content it was made from. An
+// empty variant returns content_hash unchanged. Exposed for testing.
+uint64_t RepresentationEtag(uint64_t content_hash, std::string_view variant);
+
+enum class FrameFormat { Jpeg, Png, Raw };
+
+// The video/frame 'format' parameter. nullopt for anything but the three
+// documented names, case-sensitive. Exposed for testing.
+std::optional<FrameFormat> ParseFrameFormat(std::string_view value);
 
 // Returns a read-only view of `image` cropped to the sub-rectangle
 // (x, y, w, h), given in the image's own pixel coordinates. Shares the
@@ -62,13 +76,13 @@ Rgb888Buffer prepare_rgb888(const RenderedImage& image, int divisor);
 // Exposed for testing.
 std::string EncodeRaw(const RenderedImage& image);
 
-struct VideoHandlers {
-	static void GetFrame(const httplib::Request& req, httplib::Response& res);
-	static void GetFrameInfo(const httplib::Request& req, httplib::Response& res);
-};
+// Lossless RGB888 PNG at zlib level `level`. Throws std::runtime_error
+// for an empty image, a pixel buffer shorter than width * height * 3,
+// or any libpng failure - never aborts the process. Exposed for testing.
+std::string EncodePng(const Rgb888Buffer& rgb, int level = 6);
 
-// Text-mode character buffer read (emulation thread via Bridge).
-class ScreenTextCommand : public Command {
+// What GET /api/v1/video/text reports.
+struct ScreenText {
 	bool is_text_mode    = false;
 	int columns          = 0;
 	int rows             = 0;
@@ -77,6 +91,20 @@ class ScreenTextCommand : public Command {
 	int cursor_row       = 0;
 	int cursor_col       = 0;
 	std::string text_dos = {};
+};
+
+// The video/text ETag: every field of `screen`, not just the text.
+// Exposed for testing.
+uint64_t HashScreenText(const ScreenText& screen);
+
+struct VideoHandlers {
+	static void GetFrame(const httplib::Request& req, httplib::Response& res);
+	static void GetFrameInfo(const httplib::Request& req, httplib::Response& res);
+};
+
+// Text-mode character buffer read (emulation thread via Bridge).
+class ScreenTextCommand : public Command {
+	ScreenText screen = {};
 
 public:
 	void Execute() override;

@@ -5,6 +5,8 @@
 
 #include "dosbox.h"
 
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <cmath>
 #include <cstdlib>
@@ -47,20 +49,67 @@ static RenderedImage shared_frame = {};
 static std::atomic<bool> shared_frame_available{false};
 static std::atomic<uint64_t> shared_frame_hash{0};
 
+uint64_t RENDER_HashImage(const RenderedImage& image)
+{
+	const auto width  = std::max(image.params.width, 0);
+	const auto height = std::max(image.params.height, 0);
+
+	const auto hash_int = [](const uint64_t seed, const int value) {
+		const auto bits = static_cast<uint32_t>(value);
+		const std::array<uint8_t, 4> bytes = {
+		        static_cast<uint8_t>(bits & 0xff),
+		        static_cast<uint8_t>((bits >> 8) & 0xff),
+		        static_cast<uint8_t>((bits >> 16) & 0xff),
+		        static_cast<uint8_t>((bits >> 24) & 0xff),
+		};
+		return Fnv1aHash(bytes.data(), bytes.size(), seed);
+	};
+
+	// Two frames with the same bytes but another shape or pixel format
+	// are different pictures.
+	auto hash = FnvOffsetBasis64;
+	hash      = hash_int(hash, width);
+	hash      = hash_int(hash, height);
+	hash      = hash_int(hash, static_cast<int>(image.params.pixel_format));
+	hash      = hash_int(hash, image.is_flipped_vertically ? 1 : 0);
+
+	// Indexed pixels are only half the picture: a palette fade or colour
+	// cycle redraws the screen without touching a single one of them.
+	if (image.is_paletted()) {
+		for (const auto& color : image.palette) {
+			const std::array<uint8_t, 3> rgb = {color.red,
+			                                    color.green,
+			                                    color.blue};
+			hash = Fnv1aHash(rgb.data(), rgb.size(), hash);
+		}
+	}
+
+	if (!image.image_data) {
+		return hash;
+	}
+
+	// Row by row over the visible pixels only: the pitch can be wider
+	// than a row (a cropped view, row padding), and those extra bytes
+	// are not part of the picture.
+	const auto row_bytes = static_cast<size_t>(width) *
+	                       ((get_bits_per_pixel(image.params.pixel_format) + 7u) /
+	                        8u);
+
+	for (auto y = 0; y < height; ++y) {
+		const auto* row = image.image_data +
+		                  static_cast<ptrdiff_t>(y) * image.pitch;
+		hash            = Fnv1aHash(row, row_bytes, hash);
+	}
+	return hash;
+}
+
 void RENDER_UpdateSharedFrame(const RenderedImage& image)
 {
 	std::lock_guard<std::mutex> lock(shared_frame_mutex);
 	shared_frame.free();
 	shared_frame = image.deep_copy();
 
-	// abs(): a flipped image (is_flipped_vertically) is walked via a
-	// negative pitch from a pointer to its last row; the allocation
-	// itself (and the buffer we're hashing here) is always
-	// height * abs(pitch) bytes, matching how video.cpp's encode_raw
-	// computes the same size for the same buffer.
-	const auto data_size = static_cast<size_t>(std::abs(image.pitch)) *
-	                       static_cast<size_t>(image.params.height);
-	shared_frame_hash.store(Fnv1aHash(image.image_data, data_size));
+	shared_frame_hash.store(RENDER_HashImage(image));
 
 	shared_frame_available.store(true);
 }

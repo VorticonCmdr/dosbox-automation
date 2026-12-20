@@ -24,6 +24,7 @@
 #include <jpeglib.h>
 #include <png.h>
 
+#include <algorithm>
 #include <csetjmp>
 #include <cstring>
 #include <optional>
@@ -266,31 +267,56 @@ static std::string encode_jpeg(Rgb888Buffer rgb, int quality = 98)
 	return result;
 }
 
+namespace {
+struct PngErrorState {
+	std::jmp_buf setjmp_buffer = {};
+};
+} // namespace
+
+// libpng's default error handler prints a message and calls abort() when
+// no setjmp target was registered, so one failed encode would take the
+// emulator down with it. Jump back into write_png instead, same idea as
+// jpeg_error_exit above.
+static void png_error_exit(png_structp png_ptr, png_const_charp)
+{
+	auto* state = static_cast<PngErrorState*>(png_get_error_ptr(png_ptr));
+	std::longjmp(state->setjmp_buffer, 1);
+}
+
+static void png_ignore_warning(png_structp, png_const_charp) {}
+
 static void write_png_to_buffer(png_structp png_ptr, png_bytep data, png_size_t length)
 {
 	auto* out = static_cast<std::string*>(png_get_io_ptr(png_ptr));
-	out->append(reinterpret_cast<char*>(data), length);
+
+	// A bad_alloc must not unwind through libpng's C frames. Report it
+	// the way libpng expects instead, once the handler has been left.
+	bool failed = false;
+	try {
+		out->append(reinterpret_cast<char*>(data), length);
+	} catch (...) {
+		failed = true;
+	}
+	if (failed) {
+		png_error(png_ptr, "out of memory");
+	}
 }
 
-static std::string encode_png(Rgb888Buffer rgb, int level = 6)
+// All of the libpng calls that can fail, in a function of their own so
+// the longjmp never crosses a local with a destructor. False on any
+// libpng error; the caller owns and destroys the structs either way.
+static bool write_png(png_structp png_ptr, png_infop info_ptr,
+                      PngErrorState& error_state, const uint8_t* pixels,
+                      const int w, const int h, const int level)
 {
-	const auto w = rgb.width;
-	const auto h = rgb.height;
-
-	std::string result;
-
-	auto* png_ptr  = png_create_write_struct(PNG_LIBPNG_VER_STRING,
-	                                         nullptr,
-	                                         nullptr,
-	                                         nullptr);
-	auto* info_ptr = png_create_info_struct(png_ptr);
-
-	png_set_write_fn(png_ptr, &result, write_png_to_buffer, nullptr);
+	if (setjmp(error_state.setjmp_buffer)) {
+		return false;
+	}
 
 	png_set_IHDR(png_ptr,
 	             info_ptr,
-	             w,
-	             h,
+	             static_cast<png_uint_32>(w),
+	             static_cast<png_uint_32>(h),
 	             8,
 	             PNG_COLOR_TYPE_RGB,
 	             PNG_INTERLACE_NONE,
@@ -300,14 +326,51 @@ static std::string encode_png(Rgb888Buffer rgb, int level = 6)
 	png_set_compression_level(png_ptr, level);
 	png_write_info(png_ptr, info_ptr);
 
-	for (int y = 0; y < h; y++) {
-		auto* row = rgb.pixels.data() + y * w * 3;
-		png_write_row(png_ptr, row);
+	const auto row_bytes = static_cast<size_t>(w) * 3;
+	for (int y = 0; y < h; ++y) {
+		png_write_row(png_ptr, pixels + static_cast<size_t>(y) * row_bytes);
 	}
 
 	png_write_end(png_ptr, nullptr);
+	return true;
+}
+
+std::string EncodePng(const Rgb888Buffer& rgb, const int level)
+{
+	const auto w = rgb.width;
+	const auto h = rgb.height;
+
+	if (w < 1 || h < 1 ||
+	    rgb.pixels.size() < static_cast<size_t>(w) * static_cast<size_t>(h) * 3) {
+		throw std::runtime_error("PNG encoding failed: empty or short image");
+	}
+
+	std::string result;
+	PngErrorState error_state;
+
+	auto* png_ptr = png_create_write_struct(PNG_LIBPNG_VER_STRING,
+	                                        &error_state,
+	                                        png_error_exit,
+	                                        png_ignore_warning);
+	if (!png_ptr) {
+		throw std::runtime_error("PNG encoding failed");
+	}
+	auto* info_ptr = png_create_info_struct(png_ptr);
+	if (!info_ptr) {
+		png_destroy_write_struct(&png_ptr, nullptr);
+		throw std::runtime_error("PNG encoding failed");
+	}
+
+	png_set_write_fn(png_ptr, &result, write_png_to_buffer, nullptr);
+
+	const bool ok = write_png(
+	        png_ptr, info_ptr, error_state, rgb.pixels.data(), w, h, level);
+
 	png_destroy_write_struct(&png_ptr, &info_ptr);
 
+	if (!ok) {
+		throw std::runtime_error("PNG encoding failed");
+	}
 	return result;
 }
 
@@ -406,6 +469,52 @@ bool EtagMatches(std::string_view raw_if_none_match, const uint64_t hash)
 	return raw_if_none_match == FormatEtag(hash);
 }
 
+uint64_t RepresentationEtag(const uint64_t content_hash, const std::string_view variant)
+{
+	return Fnv1aHash(reinterpret_cast<const uint8_t*>(variant.data()),
+	                 variant.size(),
+	                 content_hash);
+}
+
+std::optional<FrameFormat> ParseFrameFormat(const std::string_view value)
+{
+	if (value == "jpeg") {
+		return FrameFormat::Jpeg;
+	}
+	if (value == "png") {
+		return FrameFormat::Png;
+	}
+	if (value == "raw") {
+		return FrameFormat::Raw;
+	}
+	return std::nullopt;
+}
+
+static uint64_t hash_int(const uint64_t seed, const int value)
+{
+	const auto bits        = static_cast<uint32_t>(value);
+	const uint8_t bytes[4] = {
+	        static_cast<uint8_t>(bits & 0xff),
+	        static_cast<uint8_t>((bits >> 8) & 0xff),
+	        static_cast<uint8_t>((bits >> 16) & 0xff),
+	        static_cast<uint8_t>((bits >> 24) & 0xff),
+	};
+	return Fnv1aHash(bytes, sizeof(bytes), seed);
+}
+
+uint64_t HashScreenText(const ScreenText& screen)
+{
+	auto hash = Fnv1aHash(screen.text_dos);
+	hash      = hash_int(hash, screen.is_text_mode ? 1 : 0);
+	hash      = hash_int(hash, screen.bios_mode);
+	hash      = hash_int(hash, screen.columns);
+	hash      = hash_int(hash, screen.rows);
+	hash      = hash_int(hash, screen.page);
+	hash      = hash_int(hash, screen.cursor_row);
+	hash      = hash_int(hash, screen.cursor_col);
+	return hash;
+}
+
 static std::string quote_etag(const uint64_t hash)
 {
 	return "\"" + FormatEtag(hash) + "\"";
@@ -421,26 +530,41 @@ static std::string get_if_none_match(const httplib::Request& req)
 
 struct AcquiredFrame {
 	RenderedImage image = {};
-	uint64_t hash       = 0;
+	// RENDER_HashImage of `image`: what frame_hash reports and what a
+	// wait on screen_change compares against.
+	uint64_t frame_hash = 0;
+	// frame_hash narrowed to the representation being served.
+	uint64_t etag = 0;
 };
+
+static void send_not_modified(httplib::Response& res, const uint64_t etag)
+{
+	res.status = httplib::StatusCode::NotModified_304;
+	res.set_header("ETag", quote_etag(etag));
+}
 
 // Acquires the frame matching req's 'mode', or returns nullopt having
 // already written the full response itself: a 503 when no frame is
-// available, or a 304 when If-None-Match already matches.
+// available, or a 304 when If-None-Match already matches. `variant`
+// names the representation the caller is about to build from the frame
+// (see RepresentationEtag).
 //
-// For the default (raw/shared) source the hash is a pre-computed atomic
-// (RENDER_GetSharedFrameHash(), set by RENDER_UpdateSharedFrame on the
-// emulation thread) checked *before* RENDER_GetSharedFrame()'s deep
-// copy, so a match skips that copy entirely rather than paying for it
-// only to discard the result. mode=rendered has no such precomputed
-// hash - the frame has to be captured and hashed before it's known
-// whether anything changed, so a 304 there still pays the up-to-2s
-// forced-present wait; it only saves the encode and transfer.
+// The ETag is always computed from the very copy that gets served. For
+// the default (raw/shared) source the precomputed hash of the live
+// frame (RENDER_GetSharedFrameHash) is only a shortcut: a match skips
+// the deep copy, but a tag sent with a body never comes from it, since
+// the frame can be replaced between reading that hash and taking the
+// copy. mode=rendered has no precomputed hash - a 304 there still pays
+// the up-to-2s forced-present wait; it only saves the encode and
+// transfer.
 static std::optional<AcquiredFrame> AcquireFrame(const httplib::Request& req,
-                                                 httplib::Response& res)
+                                                 httplib::Response& res,
+                                                 const std::string_view variant)
 {
 	const auto source = ParseFrameSource(req.get_param_value("mode"));
 	const auto if_none_match = get_if_none_match(req);
+
+	AcquiredFrame result;
 
 	if (source == FrameSource::Rendered) {
 		// Long enough for the forced present to come around even at
@@ -456,42 +580,38 @@ static std::optional<AcquiredFrame> AcquireFrame(const httplib::Request& req,
 			send_json(res, err);
 			return std::nullopt;
 		}
-
-		AcquiredFrame result;
 		result.image = *rendered;
-		const auto data_size = static_cast<size_t>(
-		                               std::abs(result.image.pitch)) *
-		                       static_cast<size_t>(result.image.params.height);
-		result.hash = Fnv1aHash(result.image.image_data, data_size);
-
-		if (EtagMatches(if_none_match, result.hash)) {
-			result.image.free();
-			res.status = httplib::StatusCode::NotModified_304;
-			res.set_header("ETag", quote_etag(result.hash));
+	} else {
+		if (!RENDER_HasSharedFrame()) {
+			res.status = 503;
+			json err;
+			err["error"] = "No frame available yet";
+			send_json(res, err);
 			return std::nullopt;
 		}
-		return result;
+
+		const auto live_etag = RepresentationEtag(RENDER_GetSharedFrameHash(),
+		                                          variant);
+		if (EtagMatches(if_none_match, live_etag)) {
+			send_not_modified(res, live_etag);
+			return std::nullopt;
+		}
+		result.image = RENDER_GetSharedFrame();
 	}
 
-	if (!RENDER_HasSharedFrame()) {
-		res.status = 503;
-		json err;
-		err["error"] = "No frame available yet";
-		send_json(res, err);
+	FrameGuard guard{result.image};
+	result.frame_hash = RENDER_HashImage(result.image);
+	result.etag       = RepresentationEtag(result.frame_hash, variant);
+
+	if (EtagMatches(if_none_match, result.etag)) {
+		send_not_modified(res, result.etag);
 		return std::nullopt;
 	}
 
-	const auto hash = RENDER_GetSharedFrameHash();
-	if (EtagMatches(if_none_match, hash)) {
-		res.status = httplib::StatusCode::NotModified_304;
-		res.set_header("ETag", quote_etag(hash));
-		return std::nullopt;
-	}
-
-	AcquiredFrame result;
-	result.hash  = hash;
-	result.image = RENDER_GetSharedFrame();
-	return result;
+	// Ownership moves to the caller: disarm the guard's free().
+	AcquiredFrame handed_over = result;
+	result.image.image_data   = nullptr;
+	return handed_over;
 }
 
 void VideoHandlers::GetFrame(const httplib::Request& req, httplib::Response& res)
@@ -505,20 +625,35 @@ void VideoHandlers::GetFrame(const httplib::Request& req, httplib::Response& res
 	// route is polled). Validated regardless of whether the request
 	// ends up a 304: a malformed parameter is the caller's mistake
 	// either way.
-	auto format = req.get_param_value("format");
+	//
+	// An unknown format used to fall through to JPEG, so a typo (or
+	// 'gif') came back as a 200 with a body the caller did not ask for.
+	const auto format_param = req.get_param_value("format");
+	auto format             = FrameFormat::Jpeg;
 
-	if (format.empty()) {
+	if (!format_param.empty()) {
+		const auto parsed = ParseFrameFormat(format_param);
+		if (!parsed) {
+			throw std::invalid_argument(
+			        "format must be 'jpeg', 'png' or 'raw'");
+		}
+		format = *parsed;
+	} else {
 		const auto accept = req.get_header_value("Accept");
 		if (accept.find("image/png") != std::string::npos) {
-			format = "png";
+			format = FrameFormat::Png;
 		} else if (accept.find("application/octet-stream") !=
 		           std::string::npos) {
-			format = "raw";
+			format = FrameFormat::Raw;
 		}
 	}
 
+	// The Accept header picks the representation when 'format' is not
+	// given, so a cache has to key on it.
+	res.set_header("Vary", "Accept");
+
 	int quality = 98;
-	if (format != "png" && format != "raw" && req.has_param("quality")) {
+	if (format == FrameFormat::Jpeg && req.has_param("quality")) {
 		quality = num_param<int>(req, Source::Param, "quality", 1, 100);
 	}
 
@@ -526,7 +661,7 @@ void VideoHandlers::GetFrame(const httplib::Request& req, httplib::Response& res
 	// level, this only trades encode time for size, so conflating it
 	// with jpeg's visual-fidelity 'quality' would be misleading.
 	int png_level = 6;
-	if (format == "png" && req.has_param("png_level")) {
+	if (format == FrameFormat::Png && req.has_param("png_level")) {
 		png_level = num_param<int>(req, Source::Param, "png_level", 0, 9);
 	}
 
@@ -539,7 +674,7 @@ void VideoHandlers::GetFrame(const httplib::Request& req, httplib::Response& res
 		// scale=1 is a no-op regardless of format (prepare_rgb888 never
 		// runs for format=raw either way) - only a real scale request
 		// is incompatible with raw's native, unconverted pixel data.
-		if (scale != 1 && format == "raw") {
+		if (scale != 1 && format == FrameFormat::Raw) {
 			throw std::invalid_argument(
 			        "scale is not supported for format=raw");
 		}
@@ -568,13 +703,32 @@ void VideoHandlers::GetFrame(const httplib::Request& req, httplib::Response& res
 		crop_h = num_param<int>(req, Source::Param, "crop_h", 1, 65535);
 	}
 
-	auto acquired = AcquireFrame(req, res);
+	// A strong ETag promises identical bytes, and the same frame comes
+	// out as different bytes for every combination of these.
+	std::string variant;
+	switch (format) {
+	case FrameFormat::Jpeg:
+		variant = "jpeg;quality=" + std::to_string(quality);
+		break;
+	case FrameFormat::Png:
+		variant = "png;level=" + std::to_string(png_level);
+		break;
+	case FrameFormat::Raw: variant = "raw"; break;
+	}
+	variant += ";scale=" + std::to_string(scale);
+	if (has_crop) {
+		variant += ";crop=" + std::to_string(crop_x) + "," +
+		           std::to_string(crop_y) + "," +
+		           std::to_string(crop_w) + "," + std::to_string(crop_h);
+	}
+
+	auto acquired = AcquireFrame(req, res, variant);
 	if (!acquired) {
 		return;
 	}
 
 	FrameGuard guard{acquired->image}; // owns and frees the real allocation
-	res.set_header("ETag", quote_etag(acquired->hash));
+	res.set_header("ETag", quote_etag(acquired->etag));
 
 	// `view` may alias `acquired->image` directly (no crop) or share
 	// its allocation through a narrower window (CropView, crop given) -
@@ -584,27 +738,34 @@ void VideoHandlers::GetFrame(const httplib::Request& req, httplib::Response& res
 	        has_crop ? CropView(acquired->image, crop_x, crop_y, crop_w, crop_h)
 	                 : acquired->image;
 
-	if (format == "png") {
-		auto data = encode_png(prepare_rgb888(view, scale), png_level);
+	switch (format) {
+	case FrameFormat::Png: {
+		auto data = EncodePng(prepare_rgb888(view, scale), png_level);
 		res.set_content(std::move(data), "image/png");
-	} else if (format == "raw") {
+		break;
+	}
+	case FrameFormat::Raw: {
 		auto data = EncodeRaw(view);
 		res.set_content(std::move(data), "application/octet-stream");
-	} else {
+		break;
+	}
+	case FrameFormat::Jpeg: {
 		auto data = encode_jpeg(prepare_rgb888(view, scale), quality);
 		res.set_content(std::move(data), "image/jpeg");
+		break;
+	}
 	}
 }
 
 void VideoHandlers::GetFrameInfo(const httplib::Request& req, httplib::Response& res)
 {
-	auto acquired = AcquireFrame(req, res);
+	auto acquired = AcquireFrame(req, res, "info");
 	if (!acquired) {
 		return;
 	}
 
 	FrameGuard guard{acquired->image};
-	res.set_header("ETag", quote_etag(acquired->hash));
+	res.set_header("ETag", quote_etag(acquired->etag));
 	const auto& frame = acquired->image;
 
 	const auto& vm = frame.params.video_mode;
@@ -615,7 +776,7 @@ void VideoHandlers::GetFrameInfo(const httplib::Request& req, httplib::Response&
 	j["pixel_format"] = pixel_format_name(frame.params.pixel_format);
 	j["pitch"]        = frame.pitch;
 	j["is_paletted"]  = frame.is_paletted();
-	j["frame_hash"]   = FormatEtag(acquired->hash);
+	j["frame_hash"]   = FormatEtag(acquired->frame_hash);
 
 	j["video_mode"]["width"]             = vm.width;
 	j["video_mode"]["height"]            = vm.height;
@@ -634,8 +795,8 @@ void VideoHandlers::GetFrameInfo(const httplib::Request& req, httplib::Response&
 
 void ScreenTextCommand::Execute()
 {
-	bios_mode    = CurMode->mode;
-	is_text_mode = INT10_IsTextMode(*CurMode);
+	screen.bios_mode    = CurMode->mode;
+	screen.is_text_mode = INT10_IsTextMode(*CurMode);
 
 	// Cursor position is a BIOS-level concept independent of the current
 	// video mode, and moves independently of the character grid - read
@@ -650,54 +811,68 @@ void ScreenTextCommand::Execute()
 		return static_cast<int>(
 		        GuestMemory::ReadByte(bios_data + bios_offset).value_or(0));
 	};
-	page = read_bios_byte(BIOSMEM_CURRENT_PAGE);
+	screen.page = read_bios_byte(BIOSMEM_CURRENT_PAGE);
 	// Column then row, one pair per page, as CURSOR_POS_COL/ROW read it.
 	const uint32_t cursor_slot = BIOSMEM_CURSOR_POS +
-	                             static_cast<uint32_t>(page) * 2;
-	cursor_col                 = read_bios_byte(cursor_slot);
-	cursor_row                 = read_bios_byte(cursor_slot + 1);
+	                             static_cast<uint32_t>(screen.page) * 2;
+	screen.cursor_col          = read_bios_byte(cursor_slot);
+	screen.cursor_row          = read_bios_byte(cursor_slot + 1);
 
-	if (!is_text_mode) {
+	if (!screen.is_text_mode) {
 		return;
 	}
 
-	// Same live BIOS-data-area reads ReadScreenText uses, so the
-	// reported geometry matches the buffer it actually walked.
-	columns = GuestMemory::ReadWord(bios_data + BIOSMEM_NB_COLS).value_or(0);
-	rows     = CurMode->theight;
-	text_dos = Lua::ReadScreenText();
+	// The geometry the text was actually read at, not a second read of
+	// the BIOS data area: the guest can write the column and row counts
+	// there, and only the reader knows what it clamped them to. The row
+	// count is the live one (BIOSMEM_NB_ROWS, as INT10_GetTextRows has
+	// it), so 43 and 50 line screens report 43 and 50; CurMode->theight
+	// stays at the mode's default when only the font was changed
+	// (INT 10h AX=1112h).
+	auto text_screen = Lua::ReadTextScreen();
+	screen.columns   = text_screen.geometry.columns;
+	screen.rows      = text_screen.geometry.rows;
+	screen.text_dos  = std::move(text_screen.text);
 }
 
 void ScreenTextCommand::Get(const httplib::Request& req, httplib::Response& res)
 {
 	ScreenTextCommand cmd;
 	cmd.WaitForCompletion();
+	const auto& screen = cmd.screen;
 
 	// Hashed on the web thread over the raw CP437 bytes, before UTF-8
 	// conversion: cheap (a screen's worth of text), and keeps the hash
 	// stable regardless of how the conversion step evolves.
-	const auto hash = Fnv1aHash(cmd.text_dos);
-	res.set_header("ETag", quote_etag(hash));
+	//
+	// The ETag covers every field of the body. The text alone is not
+	// enough: the cursor moves without the text changing, and in a
+	// graphics mode the text is always empty.
+	const auto etag = HashScreenText(screen);
+	res.set_header("ETag", quote_etag(etag));
 
-	if (EtagMatches(get_if_none_match(req), hash)) {
+	if (EtagMatches(get_if_none_match(req), etag)) {
 		res.status = httplib::StatusCode::NotModified_304;
 		return;
 	}
 
 	json j;
-	j["is_text_mode"] = cmd.is_text_mode;
-	j["bios_mode"]    = cmd.bios_mode;
-	j["columns"]      = cmd.columns;
-	j["rows"]         = cmd.rows;
-	j["page"]         = cmd.page;
-	j["cursor_row"]   = cmd.cursor_row;
-	j["cursor_col"]   = cmd.cursor_col;
-	j["text_hash"]    = FormatEtag(hash);
+	j["is_text_mode"] = screen.is_text_mode;
+	j["bios_mode"]    = screen.bios_mode;
+	j["columns"]      = screen.columns;
+	j["rows"]         = screen.rows;
+	j["page"]         = screen.page;
+	j["cursor_row"]   = screen.cursor_row;
+	j["cursor_col"]   = screen.cursor_col;
+	// Text only, unlike the ETag: this is the value a screen_change
+	// wait takes as its baseline_hash.
+	j["text_hash"] = FormatEtag(Fnv1aHash(screen.text_dos));
 
 	// CP437 screen codes to UTF-8 so box-drawing and shade glyphs survive
 	// the JSON round-trip instead of being dropped as invalid bytes.
 	// WithControlCodes keeps the row-separating newlines as line breaks.
-	j["text"] = dos_to_utf8(cmd.text_dos, DosStringConvertMode::WithControlCodes);
+	j["text"] = dos_to_utf8(screen.text_dos,
+	                        DosStringConvertMode::WithControlCodes);
 
 	send_json(res, j);
 }
