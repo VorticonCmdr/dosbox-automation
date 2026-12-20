@@ -409,3 +409,80 @@ TEST(RecordingStoreHandlersTest, GetListIncludesASeededEntry)
 }
 
 } // namespace
+
+namespace {
+
+// -- Event field validation that used to let bad values through --
+
+int PostSequenceStatus(const std::string& body)
+{
+	httplib::Request req;
+	req.body = body;
+	httplib::Response res;
+	InputSequenceCommand::Post(req, res);
+	return res.status;
+}
+
+TEST(InputSequencePost, RejectsKeyEventWithoutAKey)
+{
+	// Used to be scheduled as KBD_NONE: a 200 that typed nothing.
+	EXPECT_EQ(PostSequenceStatus(R"({"events": [{"type": "key"}]})"), 400);
+	EXPECT_EQ(PostSequenceStatus(R"({"events": [{"pressed": true}]})"), 400);
+}
+
+TEST(InputSequencePost, RejectsANonStringKey)
+{
+	EXPECT_EQ(PostSequenceStatus(R"({"events": [{"type": "key", "key": 30}]})"),
+	          400);
+	EXPECT_EQ(PostSequenceStatus(R"({"events": [{"type": "key", "key": null}]})"),
+	          400);
+	EXPECT_EQ(PostSequenceStatus(R"({"events": [{"type": "key", "key": ["KBD_a"]}]})"),
+	          400);
+}
+
+TEST(InputSequencePost, RejectsRelativeMoveOutsideFloatRange)
+{
+	// 1e300 is a valid double and far outside float: narrowing it is
+	// undefined behaviour, and 1e39 is just past FLT_MAX.
+	EXPECT_EQ(PostSequenceStatus(
+	                  R"({"events": [{"type": "mouse_move", "x_rel": 1e300}]})"),
+	          400);
+	EXPECT_EQ(PostSequenceStatus(
+	                  R"({"events": [{"type": "mouse_move", "y_rel": -1e39}]})"),
+	          400);
+}
+
+TEST(InputSequencePost, RejectsRelativeMoveJustPastTheBound)
+{
+	EXPECT_EQ(PostSequenceStatus(
+	                  R"({"events": [{"type": "mouse_move", "x_rel": 32768}]})"),
+	          400);
+	EXPECT_EQ(PostSequenceStatus(
+	                  R"({"events": [{"type": "mouse_move", "y_rel": -32768}]})"),
+	          400);
+}
+
+TEST(InputSequencePost, RejectsNonNumericRelativeMove)
+{
+	EXPECT_EQ(PostSequenceStatus(
+	                  R"({"events": [{"type": "mouse_move", "x_rel": "5"}]})"),
+	          400);
+	EXPECT_EQ(PostSequenceStatus(
+	                  R"({"events": [{"type": "mouse_move", "y_rel": true}]})"),
+	          400);
+	EXPECT_EQ(PostSequenceStatus(
+	                  R"({"events": [{"type": "mouse_move", "x_rel": null}]})"),
+	          400);
+}
+
+TEST(InputSequencePost, RejectsOutOfRangeOrNonNumericWheelDelta)
+{
+	EXPECT_EQ(PostSequenceStatus(
+	                  R"({"events": [{"type": "mouse_wheel", "delta": 1e300}]})"),
+	          400);
+	EXPECT_EQ(PostSequenceStatus(
+	                  R"({"events": [{"type": "mouse_wheel", "delta": "1"}]})"),
+	          400);
+}
+
+} // namespace

@@ -1300,6 +1300,9 @@ def test_event_array_at_limit(dosbox):
     events = [{"type": "key", "key": "KBD_a", "pressed": True}] * 32000
     r = dosbox.input_sequence(events)
     assert r.status_code == 200
+    # 32000 key events take a while to play out; do not leave them running
+    # under the tests that follow.
+    assert dosbox.replay_cancel().status_code == 200
 
 
 def test_drive_swap_no_path_leak(dosbox):
@@ -1464,3 +1467,176 @@ def test_batch_capability_reports_the_documented_limits(dosbox):
     assert limits["max_read_bytes"] == 1024 * 1024
     assert limits["max_write_bytes"] == 256 * 1024
     assert info["features"]["batch"] is True
+
+
+# ---------------------------------------------------------------------------
+# Input: validation, typed counts, releases on cancel
+# ---------------------------------------------------------------------------
+
+def test_input_key_event_without_a_key_is_rejected(dosbox):
+    # Used to be scheduled as KBD_NONE and reported as one event typed.
+    r = dosbox.input_sequence([{"type": "key", "pressed": True}])
+    assert r.status_code == 400
+    assert "key" in r.json()["error"]
+
+    r = dosbox.input_sequence([{"type": "key", "key": 30}])
+    assert r.status_code == 400
+
+
+@pytest.mark.parametrize("event", [
+    {"type": "mouse_move", "x_rel": 1e300},
+    {"type": "mouse_move", "y_rel": -1e39},
+    {"type": "mouse_move", "x_rel": 32768},
+    {"type": "mouse_move", "x_rel": "5"},
+    {"type": "mouse_wheel", "delta": 1e300},
+    {"type": "mouse_wheel", "delta": None},
+])
+def test_input_mouse_delta_out_of_range_is_rejected(dosbox, event):
+    r = dosbox.input_sequence([event])
+    assert r.status_code == 400
+    assert dosbox.replay_status().json()["active"] is False
+
+
+def test_input_type_reports_what_was_typed_and_what_was_skipped(dosbox):
+    # \x01 and the two bytes of the UTF-8 e-acute have no key on the US
+    # layout; 'chars' keeps counting the bytes received.
+    r = dosbox._post("/api/v1/input/type", json={"text": "a\x01b\u00e9", "cps": 200})
+    assert r.status_code == 200
+    data = r.json()
+    assert data["chars"] == 5
+    assert data["typed"] == 2
+    assert data["skipped"] == 3
+    wait_replay_finished(dosbox)
+
+    # Backspace over the two letters so the prompt is clean again.
+    r = dosbox.input_sequence([
+        {"type": "key", "key": "KBD_backspace", "pressed": True},
+        {"type": "key", "key": "KBD_backspace", "pressed": False, "delay_ms": 30},
+        {"type": "key", "key": "KBD_backspace", "pressed": True, "delay_ms": 30},
+        {"type": "key", "key": "KBD_backspace", "pressed": False, "delay_ms": 30},
+    ])
+    assert r.status_code == 200
+    wait_replay_finished(dosbox)
+
+
+def test_replay_cancel_releases_a_held_mouse_button(dosbox):
+    if not dosbox.mouse_position().json()["driver_started"]:
+        pytest.skip("INT 33h driver not started, button state is not readable")
+
+    def wait_left_button(expected, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if dosbox.mouse_position().json()["buttons"]["left"] is expected:
+                return True
+            time.sleep(0.05)
+        return False
+
+    r = dosbox.input_sequence([
+        {"type": "mouse_button", "button": "left", "pressed": True, "delay_ms": 0},
+        {"type": "mouse_button", "button": "left", "pressed": False,
+         "delay_ms": 60000},
+    ])
+    assert r.status_code == 200
+    try:
+        assert wait_left_button(True), "press never reached the driver"
+    finally:
+        r = dosbox.replay_cancel()
+    assert r.json()["cancelled"] is True
+
+    # The release was still a minute away in the queue; the cancel has to
+    # send it, or the guest keeps seeing the button down.
+    assert wait_left_button(False), "button still held after cancel"
+
+
+def test_sequence_that_ends_with_a_key_down_leaves_it_down(dosbox):
+    # A lone press is how a client holds a key across requests; only a
+    # cancelled or aborted chain releases on its own.
+    if not dosbox.mouse_position().json()["driver_started"]:
+        pytest.skip("INT 33h driver not started, button state is not readable")
+
+    r = dosbox.input_sequence(
+        [{"type": "mouse_button", "button": "right", "pressed": True}])
+    assert r.status_code == 200
+    wait_replay_finished(dosbox)
+    try:
+        deadline = time.monotonic() + 5
+        held = False
+        while time.monotonic() < deadline and not held:
+            held = dosbox.mouse_position().json()["buttons"]["right"]
+            time.sleep(0.05)
+        assert held
+
+        # Nothing is active, so there is nothing for a cancel to release.
+        assert dosbox.replay_cancel().json()["cancelled"] is False
+        assert dosbox.mouse_position().json()["buttons"]["right"] is True
+    finally:
+        dosbox.input_sequence(
+            [{"type": "mouse_button", "button": "right", "pressed": False}])
+        wait_replay_finished(dosbox)
+
+
+# ---------------------------------------------------------------------------
+# Video: format validation and representation-specific ETags
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("fmt", ["gif", "PNG", "jpg", "png,raw"])
+def test_frame_rejects_unknown_format(dosbox, fmt):
+    # Used to come back as a JPEG with a 200.
+    r = dosbox._get("/api/v1/video/frame", params={"format": fmt})
+    assert r.status_code == 400
+    assert "format" in r.json()["error"]
+
+
+def test_frame_etag_differs_per_representation(dosbox):
+    etags = set()
+    variants = [
+        {"format": "jpeg"},
+        {"format": "jpeg", "quality": "50"},
+        {"format": "png"},
+        {"format": "raw"},
+        {"format": "png", "scale": "2"},
+        {"format": "png", "crop_x": "0", "crop_y": "0",
+         "crop_w": "8", "crop_h": "8"},
+    ]
+    for params in variants:
+        r = dosbox._get("/api/v1/video/frame", params=params)
+        assert r.status_code == 200
+        assert r.headers.get("Vary") == "Accept"
+        etags.add(r.headers["ETag"])
+    # The screen is idle at the prompt (bar the cursor), so the frame is
+    # the same one throughout; a blink in between only adds distinct tags.
+    assert len(etags) == len(variants)
+
+
+def test_frame_etag_of_one_representation_does_not_validate_another(dosbox):
+    for _ in range(5):
+        jpeg = dosbox._get("/api/v1/video/frame", params={"format": "jpeg"})
+        assert jpeg.status_code == 200
+        etag = jpeg.headers["ETag"]
+
+        png = dosbox._get("/api/v1/video/frame", params={"format": "png"},
+                          headers={"If-None-Match": etag})
+        # A 304 here would tell the client its cached JPEG bytes are the
+        # current PNG.
+        assert png.status_code == 200
+        assert png.content[:4] == b"\x89PNG"
+
+        same = dosbox._get("/api/v1/video/frame", params={"format": "jpeg"},
+                           headers={"If-None-Match": etag})
+        if same.status_code == 304:
+            assert same.headers["ETag"] == etag
+            assert same.headers.get("Vary") == "Accept"
+            return
+        # The cursor blinked between the two requests; try again.
+    pytest.fail("frame never held still for two consecutive requests")
+
+
+def test_frame_info_hash_is_the_content_hash_not_the_etag(dosbox):
+    r = dosbox.frame_info()
+    assert r.status_code == 200
+    frame_hash = r.json()["frame_hash"]
+    assert len(frame_hash) == 16
+    # frame_hash is what a screen_change wait takes as baseline, so it
+    # stays the plain frame hash; the ETag is specific to this JSON
+    # representation.
+    assert r.headers["ETag"].strip('"') != frame_hash

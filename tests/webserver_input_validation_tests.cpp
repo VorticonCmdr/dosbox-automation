@@ -440,3 +440,224 @@ TEST_F(RecordingStoreTest, HasRoomFalseForANewNameAtCapacity)
 }
 
 } // namespace
+
+namespace {
+
+using Webserver::HeldInputs;
+using Webserver::IsValidMouseDelta;
+using Webserver::MaxMouseDelta;
+using Webserver::MaxStoredRecordings;
+using Webserver::ReplayRelativeFrame;
+
+TEST(MouseDeltaValidation, AcceptsZeroAndOrdinaryValues)
+{
+	EXPECT_TRUE(IsValidMouseDelta(0.0));
+	EXPECT_TRUE(IsValidMouseDelta(12.5));
+	EXPECT_TRUE(IsValidMouseDelta(-300.0));
+}
+
+TEST(MouseDeltaValidation, AcceptsBothBoundaries)
+{
+	EXPECT_TRUE(IsValidMouseDelta(MaxMouseDelta));
+	EXPECT_TRUE(IsValidMouseDelta(-MaxMouseDelta));
+}
+
+TEST(MouseDeltaValidation, RejectsJustPastEitherBoundary)
+{
+	EXPECT_FALSE(IsValidMouseDelta(MaxMouseDelta + 1));
+	EXPECT_FALSE(IsValidMouseDelta(-MaxMouseDelta - 1));
+}
+
+TEST(MouseDeltaValidation, RejectsValuesFloatCannotHold)
+{
+	EXPECT_FALSE(IsValidMouseDelta(1e39));
+	EXPECT_FALSE(IsValidMouseDelta(-1e300));
+	EXPECT_FALSE(IsValidMouseDelta(std::numeric_limits<double>::max()));
+}
+
+TEST(MouseDeltaValidation, RejectsNonFinite)
+{
+	EXPECT_FALSE(IsValidMouseDelta(std::numeric_limits<double>::quiet_NaN()));
+	EXPECT_FALSE(IsValidMouseDelta(std::numeric_limits<double>::infinity()));
+	EXPECT_FALSE(IsValidMouseDelta(-std::numeric_limits<double>::infinity()));
+}
+
+// -- ReplayRelativeFrame: the frame engine's timeline --
+
+TEST(ReplayRelativeFrameTest, NothingIsDueBeforeTheFirstFrameEnds)
+{
+	EXPECT_FALSE(ReplayRelativeFrame(100, 100).has_value());
+	EXPECT_FALSE(ReplayRelativeFrame(100, 99).has_value());
+	EXPECT_FALSE(ReplayRelativeFrame(100, 0).has_value());
+}
+
+TEST(ReplayRelativeFrameTest, FirstDispatchOpportunityIsFrameZero)
+{
+	// GFX_EndUpdate increments the counter before dispatching, so the
+	// first call after arming at 100 sees 101. Treating that as frame 1
+	// fired the events of frames 0 and 1 together.
+	EXPECT_EQ(ReplayRelativeFrame(100, 101), 0u);
+}
+
+TEST(ReplayRelativeFrameTest, EachLaterFrameAdvancesByOne)
+{
+	EXPECT_EQ(ReplayRelativeFrame(100, 102), 1u);
+	EXPECT_EQ(ReplayRelativeFrame(100, 103), 2u);
+	EXPECT_EQ(ReplayRelativeFrame(0, 1), 0u);
+	EXPECT_EQ(ReplayRelativeFrame(0, 1'000'000'001), 1'000'000'000u);
+}
+
+// -- HeldInputs: what a cancelled chain has to let go of --
+
+InputEvent MakeKey(const int key, const bool pressed)
+{
+	InputEvent ev;
+	ev.type    = InputEvent::Type::Key;
+	ev.key     = key;
+	ev.pressed = pressed;
+	return ev;
+}
+
+InputEvent MakeButton(const std::string& button, const bool pressed)
+{
+	InputEvent ev;
+	ev.type    = InputEvent::Type::MouseButton;
+	ev.button  = button;
+	ev.pressed = pressed;
+	return ev;
+}
+
+TEST(HeldInputsTest, EmptyUntilSomethingIsPressed)
+{
+	HeldInputs held;
+	EXPECT_TRUE(held.Empty());
+	EXPECT_TRUE(held.TakeReleaseEvents().empty());
+}
+
+TEST(HeldInputsTest, APressedKeyGetsAReleaseEvent)
+{
+	HeldInputs held;
+	held.Track(MakeKey(KBD_a, true));
+	EXPECT_FALSE(held.Empty());
+
+	const auto releases = held.TakeReleaseEvents();
+	ASSERT_EQ(releases.size(), 1u);
+	EXPECT_EQ(releases[0].type, InputEvent::Type::Key);
+	EXPECT_EQ(releases[0].key, static_cast<int>(KBD_a));
+	EXPECT_FALSE(releases[0].pressed);
+}
+
+TEST(HeldInputsTest, AKeyTheChainReleasedItselfIsNotReleasedAgain)
+{
+	HeldInputs held;
+	held.Track(MakeKey(KBD_a, true));
+	held.Track(MakeKey(KBD_a, false));
+	EXPECT_TRUE(held.Empty());
+	EXPECT_TRUE(held.TakeReleaseEvents().empty());
+}
+
+TEST(HeldInputsTest, AReleaseOfAKeyTheChainNeverPressedIsIgnored)
+{
+	// The client (or the user) may be holding that key from before the
+	// chain started. Tracking it would not hurt, releasing it would.
+	HeldInputs held;
+	held.Track(MakeKey(KBD_leftshift, false));
+	EXPECT_TRUE(held.Empty());
+}
+
+TEST(HeldInputsTest, ARepeatedPressIsReleasedOnce)
+{
+	HeldInputs held;
+	held.Track(MakeKey(KBD_a, true));
+	held.Track(MakeKey(KBD_a, true));
+	EXPECT_EQ(held.TakeReleaseEvents().size(), 1u);
+}
+
+TEST(HeldInputsTest, ReleasesInReverseOrderOfPressing)
+{
+	// Shift went down first, so it comes up last: releasing it first
+	// would turn the still-held letter into its unshifted self.
+	HeldInputs held;
+	held.Track(MakeKey(KBD_leftshift, true));
+	held.Track(MakeKey(KBD_a, true));
+	held.Track(MakeKey(KBD_b, true));
+	held.Track(MakeKey(KBD_a, false));
+
+	const auto releases = held.TakeReleaseEvents();
+	ASSERT_EQ(releases.size(), 2u);
+	EXPECT_EQ(releases[0].key, static_cast<int>(KBD_b));
+	EXPECT_EQ(releases[1].key, static_cast<int>(KBD_leftshift));
+}
+
+TEST(HeldInputsTest, TracksMouseButtonsByName)
+{
+	HeldInputs held;
+	held.Track(MakeButton("left", true));
+	held.Track(MakeButton("right", true));
+	held.Track(MakeButton("left", false));
+
+	const auto releases = held.TakeReleaseEvents();
+	ASSERT_EQ(releases.size(), 1u);
+	EXPECT_EQ(releases[0].type, InputEvent::Type::MouseButton);
+	EXPECT_EQ(releases[0].button, "right");
+	EXPECT_FALSE(releases[0].pressed);
+}
+
+TEST(HeldInputsTest, MovesAndWheelEventsAreNotTracked)
+{
+	HeldInputs held;
+	InputEvent move;
+	move.type    = InputEvent::Type::MouseMove;
+	move.pressed = true;
+	held.Track(move);
+
+	InputEvent wheel;
+	wheel.type    = InputEvent::Type::MouseWheel;
+	wheel.pressed = true;
+	held.Track(wheel);
+
+	EXPECT_TRUE(held.Empty());
+}
+
+TEST(HeldInputsTest, TakingTheReleasesEmptiesTheSet)
+{
+	HeldInputs held;
+	held.Track(MakeKey(KBD_a, true));
+	held.Track(MakeButton("left", true));
+	EXPECT_EQ(held.TakeReleaseEvents().size(), 2u);
+	EXPECT_TRUE(held.Empty());
+	EXPECT_TRUE(held.TakeReleaseEvents().empty());
+}
+
+TEST(HeldInputsTest, ClearForgetsWithoutReleasing)
+{
+	HeldInputs held;
+	held.Track(MakeKey(KBD_a, true));
+	held.Clear();
+	EXPECT_TRUE(held.TakeReleaseEvents().empty());
+}
+
+// -- RecordingStore::Save enforces the cap itself --
+
+TEST_F(RecordingStoreTest, SaveRefusesANewNameAtCapacity)
+{
+	for (size_t i = 0; i < MaxStoredRecordings; ++i) {
+		EXPECT_TRUE(RecordingStore::Save("slot" + std::to_string(i), {}, false, 0));
+	}
+	// HasRoom() answered for some earlier moment; Save() is what must
+	// hold the line.
+	EXPECT_FALSE(RecordingStore::Save("one-too-many", {}, false, 0));
+	EXPECT_FALSE(RecordingStore::Get("one-too-many").has_value());
+	EXPECT_EQ(RecordingStore::List().size(), MaxStoredRecordings);
+}
+
+TEST_F(RecordingStoreTest, SaveStillOverwritesAnExistingNameAtCapacity)
+{
+	for (size_t i = 0; i < MaxStoredRecordings; ++i) {
+		RecordingStore::Save("slot" + std::to_string(i), {}, false, 0);
+	}
+	EXPECT_TRUE(RecordingStore::Save("slot3", {MakeKeyEvent(0, 0)}, false, 1));
+	EXPECT_EQ(RecordingStore::Get("slot3")->size(), 1u);
+}
+
+} // namespace

@@ -52,6 +52,28 @@ struct InputEvent {
 	float wheel_delta = 0;
 };
 
+// The keys and mouse buttons a replay chain has pressed and not yet
+// released. A chain that is cancelled or aborted loses its queued
+// releases, so this is what tells it which ones to send itself - and
+// only those: anything the chain did not press is not in here.
+// Exposed for testing.
+class HeldInputs {
+public:
+	// Call for every event the chain dispatches, in order.
+	void Track(const InputEvent& ev);
+
+	// A release event for everything still held, most recent press
+	// first, keys before buttons. Leaves the set empty.
+	std::vector<InputEvent> TakeReleaseEvents();
+
+	bool Empty() const;
+	void Clear();
+
+private:
+	std::vector<int> keys            = {};
+	std::vector<std::string> buttons = {};
+};
+
 // Serializes one event the same way RecordingHandlers::PostStop's
 // include_events=true response does - a recorded MouseMove's absolute
 // position comes out as 'host_x_abs'/'host_y_abs' (host window pixels
@@ -111,11 +133,35 @@ inline constexpr size_t MaxStoredRecordings    = 20;
 // input) would otherwise wedge the chain forever and leave every later
 // POST /input/sequence refused with 409. Once the *same* front event has
 // been stuck this long, the chain self-aborts rather than waiting
-// indefinitely. Deliberately not tied to "time since the last dispatch"
-// in general: a legitimate sequence can have long, intentional gaps
-// between events (e.g. a 10s wait for a menu to load), and those must
-// never be mistaken for a stall.
+// indefinitely. Counted in emulated time: a pause or a debugger stop
+// while the event waits is not the guest failing to read. Deliberately not tied
+// to "time since the last dispatch" in general: a legitimate sequence can have
+// long, intentional gaps between events (e.g. a 10s wait for a menu to load),
+// and those must never be mistaken for a stall.
 inline constexpr double ReplayStallThresholdMs = 5000.0;
+
+// How far past its due time (emulated ms) the PIC-timed chain's handler
+// may be before the chain is taken for dead. The handler normally runs
+// within the tick it was scheduled for; it only goes missing when
+// PIC_AddEvent dropped it because the PIC event queue was full.
+inline constexpr double PicLostEventGraceMs = 250.0;
+
+// Position of `current_frame` on a frame-timed chain's own timeline, or
+// nullopt before the chain's first dispatch opportunity. GFX_EndUpdate
+// bumps the frame counter before it calls ReplayDispatchFrame, so the
+// first call after arming already sees armed_at_frame + 1: that call is
+// frame 0, not frame 1. Recording counts the same way (an event stamped
+// frame n saw n frames end since the recording started), so an event
+// recorded n frames after the first replays n frames after the first.
+// Exposed for testing.
+std::optional<uint64_t> ReplayRelativeFrame(uint64_t armed_at_frame,
+                                            uint64_t current_frame);
+
+// Bound for a mouse_move's x_rel/y_rel and a mouse_wheel's delta. The
+// INT 33h mickey counters are 16 bit, nothing useful lies beyond.
+// Rejects NaN and infinities too. Exposed for testing.
+inline constexpr double MaxMouseDelta = 32767.0;
+bool IsValidMouseDelta(double delta);
 
 // Bounds for an event's position on the replay timeline and a
 // frame-relative event's target frame. PIC_AddEvent (hardware/pic.h)
@@ -188,6 +234,9 @@ private:
 class StartRecordingCommand : public Command {
 public:
 	void Execute() override;
+
+	// False if a recording was already running; it is left untouched.
+	bool started = false;
 };
 
 // InputRecording::Pause/Stop must run on the emulation thread: Stop
@@ -213,7 +262,8 @@ public:
 };
 
 namespace InputRecording {
-void StartOnEmulationThread();
+// False, and nothing changes, if a recording is already running.
+bool StartOnEmulationThread();
 void Pause();
 bool Stop(std::vector<InputEvent>& out_events, bool& out_truncated);
 bool IsRecording();
@@ -255,8 +305,9 @@ bool IsValidName(const std::string& name);
 // request up front rather than after the recording has already ended.
 bool HasRoom(const std::string& name);
 
-// Saves (or overwrites) a named recording.
-void Save(const std::string& name, std::vector<InputEvent> events,
+// Saves (or overwrites) a named recording. False, and nothing is stored,
+// if `name` is new and the store is at MaxStoredRecordings.
+bool Save(const std::string& name, std::vector<InputEvent> events,
           bool truncated, double duration_ms);
 
 struct Entry {
@@ -318,7 +369,8 @@ bool IsActive();
 ReplayStatus GetStatus();
 } // namespace InputReplay
 
-// DELETE /api/v1/input/replay: drain both chains, cancel any pending PIC
+// DELETE /api/v1/input/replay: drain both chains, release the keys and
+// mouse buttons they still hold down, cancel any pending PIC
 // event for the PIC-timed one (PIC_RemoveEvents must run on the
 // emulation thread - pic_input_handler already takes pending_mutex
 // there, so this is not a new lock-ordering risk), and clear the

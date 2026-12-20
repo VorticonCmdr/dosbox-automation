@@ -95,6 +95,32 @@ static bool parse_mouse_coordinate(const json& value, const std::string& field_n
 	return true;
 }
 
+// A relative mouse or wheel delta. nlohmann's get<float>() narrows
+// whatever the body holds, and a double outside float's range is
+// undefined behaviour to convert, so the value is checked as a double
+// first. On failure writes the 400 response itself and returns false.
+static bool parse_mouse_delta(const json& event, const std::string& field_name,
+                              httplib::Response& res, float& out)
+{
+	if (!event.contains(field_name)) {
+		out = 0.0f;
+		return true;
+	}
+	const auto& value = event[field_name];
+	if (!value.is_number() || !IsValidMouseDelta(value.get<double>())) {
+		res.status = 400;
+		json err;
+		err["error"] = "'" + field_name + "' must be a number between -" +
+		               std::to_string(static_cast<int>(MaxMouseDelta)) +
+		               " and " +
+		               std::to_string(static_cast<int>(MaxMouseDelta));
+		send_json(res, err);
+		return false;
+	}
+	out = static_cast<float>(value.get<double>());
+	return true;
+}
+
 static const std::unordered_map<std::string, KBD_KEYS> key_name_map = {
         {        "KBD_NONE",         KBD_NONE},
         {           "KBD_1",            KBD_1},
@@ -214,7 +240,74 @@ static std::mutex pending_mutex;
 static std::queue<InputEvent> pending_events;
 static bool in_replay_dispatch = false;
 
-static void dispatch_input_event(const InputEvent& ev)
+void HeldInputs::Track(const InputEvent& ev)
+{
+	const auto update = [&ev](auto& held, const auto& id) {
+		const auto it = std::find(held.begin(), held.end(), id);
+		if (ev.pressed && it == held.end()) {
+			held.push_back(id);
+		} else if (!ev.pressed && it != held.end()) {
+			held.erase(it);
+		}
+	};
+
+	if (ev.type == InputEvent::Type::Key) {
+		update(keys, ev.key);
+	} else if (ev.type == InputEvent::Type::MouseButton) {
+		update(buttons, ev.button);
+	}
+}
+
+std::vector<InputEvent> HeldInputs::TakeReleaseEvents()
+{
+	std::vector<InputEvent> releases;
+	releases.reserve(keys.size() + buttons.size());
+
+	for (auto it = keys.rbegin(); it != keys.rend(); ++it) {
+		InputEvent ev;
+		ev.type    = InputEvent::Type::Key;
+		ev.key     = *it;
+		ev.pressed = false;
+		releases.push_back(std::move(ev));
+	}
+	for (auto it = buttons.rbegin(); it != buttons.rend(); ++it) {
+		InputEvent ev;
+		ev.type    = InputEvent::Type::MouseButton;
+		ev.button  = *it;
+		ev.pressed = false;
+		releases.push_back(std::move(ev));
+	}
+
+	Clear();
+	return releases;
+}
+
+bool HeldInputs::Empty() const
+{
+	return keys.empty() && buttons.empty();
+}
+
+void HeldInputs::Clear()
+{
+	keys.clear();
+	buttons.clear();
+}
+
+std::optional<uint64_t> ReplayRelativeFrame(const uint64_t armed_at_frame,
+                                            const uint64_t current_frame)
+{
+	if (current_frame <= armed_at_frame) {
+		return std::nullopt;
+	}
+	return current_frame - armed_at_frame - 1;
+}
+
+bool IsValidMouseDelta(const double delta)
+{
+	return std::isfinite(delta) && std::abs(delta) <= MaxMouseDelta;
+}
+
+static void inject_input_event(const InputEvent& ev)
 {
 	in_replay_dispatch = true;
 
@@ -253,6 +346,24 @@ static void dispatch_input_event(const InputEvent& ev)
 	in_replay_dispatch = false;
 }
 
+static void dispatch_input_event(const InputEvent& ev, HeldInputs& held)
+{
+	inject_input_event(ev);
+	held.Track(ev);
+}
+
+// Lets go of what a chain that is being cut short still holds down. Its
+// queued releases are gone, and a key left down keeps auto-repeating in
+// the guest. The key-up bypasses the buffer-space check on purpose: with
+// a full buffer the break code is lost, but KEYBOARD_AddKey still stops
+// the typematic repeat. Emulation thread only.
+static void release_held(HeldInputs& held)
+{
+	for (const auto& ev : held.TakeReleaseEvents()) {
+		inject_input_event(ev);
+	}
+}
+
 static size_t pending_total       = 0;
 static size_t pending_dispatched  = 0;
 static double replay_start_pic_ms = 0;
@@ -267,15 +378,23 @@ static std::chrono::steady_clock::time_point replay_start_wall;
 static double pending_elapsed_ms = 0;
 static double pending_drift_ms   = 0;
 
-// Set the first time the front event hits keyboard backpressure, reset
-// the moment it (or a different front event) doesn't. See
-// ReplayStallThresholdMs.
-static std::optional<std::chrono::steady_clock::time_point> pending_backpressure_since;
+// Emulated time (PIC_FullIndex) at which the front event first hit
+// keyboard backpressure, reset the moment it (or a different front
+// event) doesn't. See ReplayStallThresholdMs.
+static std::optional<double> pending_backpressure_since_ms;
+
+// Emulated time the scheduled pic_input_handler call is due. PIC_AddEvent
+// drops the event without telling anyone when its queue is full, so this
+// is what check_pic_chain_alive() goes by.
+static double pending_next_due_ms = 0;
+
+// Guarded by pending_mutex.
+static HeldInputs pending_held;
 
 static std::mutex frame_replay_mutex;
 static std::queue<InputEvent> frame_pending_events;
 static bool frame_replay_active        = false;
-static uint64_t frame_replay_start     = 0;
+static uint64_t frame_replay_armed_at  = 0;
 static size_t frame_pending_total      = 0;
 static size_t frame_pending_dispatched = 0;
 static std::chrono::steady_clock::time_point frame_replay_start_wall;
@@ -283,7 +402,10 @@ static double frame_replay_first_t_ms = 0;
 
 static double frame_elapsed_ms = 0;
 static double frame_drift_ms   = 0;
-static std::optional<std::chrono::steady_clock::time_point> frame_backpressure_since;
+static std::optional<double> frame_backpressure_since_ms;
+
+// Guarded by frame_replay_mutex.
+static HeldInputs frame_held;
 
 // Which engine most recently had *any* state-changing event - armed a
 // chain, dispatched, finished, stalled-out, or was cancelled - read
@@ -308,6 +430,52 @@ static void mark_last_engine(const char* engine)
 
 static constexpr double backpressure_retry_ms = 1.0;
 
+static void pic_input_handler(uint32_t);
+
+static void schedule_pic_handler(const double delay_ms)
+{
+	PIC_AddEvent(pic_input_handler, delay_ms);
+	pending_next_due_ms = PIC_FullIndex() + delay_ms;
+}
+
+// Caller holds pending_mutex. Emulation thread only.
+static void abort_pic_chain(const char* reason)
+{
+	const auto dropped = pending_events.size();
+	std::queue<InputEvent>().swap(pending_events);
+	pending_backpressure_since_ms.reset();
+	pending_elapsed_ms = std::chrono::duration<double, std::milli>(
+	                             std::chrono::steady_clock::now() - replay_start_wall)
+	                             .count();
+	release_held(pending_held);
+	mark_last_engine("pic");
+	TITLEBAR_NotifyApiReplayStatus(false);
+	LOG_WARNING(
+	        "REPLAY (PIC): chain aborted, %s - %zu event(s) never "
+	        "dispatched (%zu/%zu total)",
+	        reason,
+	        dropped,
+	        pending_dispatched,
+	        pending_total);
+}
+
+// A chain whose handler is overdue in emulated time lost its PIC event
+// to a full queue: nothing would ever call the handler again, and every
+// later POST /input/sequence would get 409. Emulated time does not
+// advance while paused or in the debugger, so neither trips this.
+static void check_pic_chain_alive()
+{
+	std::lock_guard<std::mutex> lock(pending_mutex);
+	if (pending_events.empty()) {
+		return;
+	}
+	if (PIC_FullIndex() - pending_next_due_ms < PicLostEventGraceMs) {
+		return;
+	}
+	PIC_RemoveEvents(pic_input_handler);
+	abort_pic_chain("its timer event was lost (PIC event queue full)");
+}
+
 static void pic_input_handler(uint32_t)
 {
 	std::lock_guard<std::mutex> lock(pending_mutex);
@@ -321,34 +489,20 @@ static void pic_input_handler(uint32_t)
 	// slots. If there's no room, retry after a short delay instead
 	// of dispatching into the overflow latch.
 	if (ev.type == InputEvent::Type::Key && KEYBOARD_GetBufferFreeSlots() < 2) {
-		const auto now = std::chrono::steady_clock::now();
-		if (!pending_backpressure_since) {
-			pending_backpressure_since = now;
-		} else if (std::chrono::duration<double, std::milli>(
-		                   now - *pending_backpressure_since)
-		                   .count() >= ReplayStallThresholdMs) {
-			const auto dropped = pending_events.size();
-			std::queue<InputEvent>().swap(pending_events);
-			pending_backpressure_since.reset();
-			pending_elapsed_ms = std::chrono::duration<double, std::milli>(
-			                             now - replay_start_wall)
-			                             .count();
-			mark_last_engine("pic");
-			TITLEBAR_NotifyApiReplayStatus(false);
-			LOG_WARNING(
-			        "REPLAY (PIC): chain aborted, stuck %.0fms waiting "
-			        "for keyboard buffer space - %zu event(s) never "
-			        "dispatched (%zu/%zu total)",
-			        ReplayStallThresholdMs,
-			        dropped,
-			        pending_dispatched,
-			        pending_total);
+		// Emulated time, so a pause or a debugger stop while the
+		// event waits does not count towards the stall.
+		const auto now_ms = PIC_FullIndex();
+		if (!pending_backpressure_since_ms) {
+			pending_backpressure_since_ms = now_ms;
+		} else if (now_ms - *pending_backpressure_since_ms >=
+		           ReplayStallThresholdMs) {
+			abort_pic_chain("stuck waiting for keyboard buffer space");
 			return;
 		}
-		PIC_AddEvent(pic_input_handler, backpressure_retry_ms);
+		schedule_pic_handler(backpressure_retry_ms);
 		return;
 	}
-	pending_backpressure_since.reset();
+	pending_backpressure_since_ms.reset();
 
 	auto dispatched_ev = ev;
 	pending_events.pop();
@@ -375,13 +529,17 @@ static void pic_input_handler(uint32_t)
 		        pic_ms - wall_ms);
 	}
 
-	dispatch_input_event(dispatched_ev);
+	dispatch_input_event(dispatched_ev, pending_held);
 
 	if (!pending_events.empty()) {
 		const auto& next = pending_events.front();
 		const auto delay = std::max(next.t_ms - dispatched_ev.t_ms, 0.0);
-		PIC_AddEvent(pic_input_handler, delay);
+		schedule_pic_handler(delay);
 	} else {
+		// Whatever is still down was left down by the sequence itself
+		// (a lone press is how a client holds a key), so it is the
+		// client's to release from here on.
+		pending_held.Clear();
 		mark_last_engine("pic");
 		TITLEBAR_NotifyApiReplayStatus(false);
 		LOG_MSG("REPLAY chain complete: %zu/%zu events dispatched, pic=%+.2fms wall=%+.2fms",
@@ -425,13 +583,14 @@ void InputSequenceCommand::ExecutePicBased()
 	// first dispatch would report a leftover drift figure from
 	// whatever chain last dispatched, misattributed to this new one.
 	pending_drift_ms = 0;
-	pending_backpressure_since.reset();
+	pending_backpressure_since_ms.reset();
+	pending_held.Clear();
 	LOG_DEBUG("REPLAY (PIC) starting chain: %zu timed events", pending_total);
 	if (!pending_events.empty()) {
 		replay_start_pic_ms = PIC_FullIndex();
 		replay_start_wall   = std::chrono::steady_clock::now();
 		TITLEBAR_NotifyApiReplayStatus(true);
-		PIC_AddEvent(pic_input_handler, pending_events.front().t_ms);
+		schedule_pic_handler(pending_events.front().t_ms);
 		mark_last_engine("pic");
 	}
 }
@@ -477,10 +636,11 @@ void InputSequenceCommand::ExecuteFrameBased()
 	frame_pending_total      = frame_pending_events.size();
 	frame_pending_dispatched = 0;
 	frame_drift_ms           = 0;
-	frame_backpressure_since.reset();
+	frame_backpressure_since_ms.reset();
+	frame_held.Clear();
 
 	if (!frame_pending_events.empty()) {
-		frame_replay_start      = GFX_GetRenderedFrameCount();
+		frame_replay_armed_at   = GFX_GetRenderedFrameCount();
 		frame_replay_start_wall = std::chrono::steady_clock::now();
 		frame_replay_first_t_ms = 0;
 		frame_replay_active     = true;
@@ -701,8 +861,18 @@ void InputSequenceCommand::Post(const httplib::Request& req, httplib::Response& 
 		}
 
 		if (type_str == "key") {
-			ev.type             = InputEvent::Type::Key;
-			const auto key_name = jev.value("key", "KBD_NONE");
+			ev.type = InputEvent::Type::Key;
+			// A key event that names no key used to go through as
+			// KBD_NONE: accepted, counted as scheduled, and typed
+			// nothing.
+			if (!jev.contains("key") || !jev["key"].is_string()) {
+				res.status = 400;
+				json err;
+				err["error"] = "Missing or invalid 'key' for key event";
+				send_json(res, err);
+				return;
+			}
+			const auto key_name = jev["key"].get<std::string>();
 			auto it             = key_name_map.find(key_name);
 			if (it == key_name_map.end()) {
 				res.status = 400;
@@ -714,9 +884,11 @@ void InputSequenceCommand::Post(const httplib::Request& req, httplib::Response& 
 			ev.key     = static_cast<int>(it->second);
 			ev.pressed = jev.value("pressed", true);
 		} else if (type_str == "mouse_move") {
-			ev.type  = InputEvent::Type::MouseMove;
-			ev.x_rel = jev.value("x_rel", 0.0f);
-			ev.y_rel = jev.value("y_rel", 0.0f);
+			ev.type = InputEvent::Type::MouseMove;
+			if (!parse_mouse_delta(jev, "x_rel", res, ev.x_rel) ||
+			    !parse_mouse_delta(jev, "y_rel", res, ev.y_rel)) {
+				return;
+			}
 
 			const bool has_x_abs = jev.contains("x_abs");
 			const bool has_y_abs = jev.contains("y_abs");
@@ -754,8 +926,10 @@ void InputSequenceCommand::Post(const httplib::Request& req, httplib::Response& 
 				return;
 			}
 		} else if (type_str == "mouse_wheel") {
-			ev.type        = InputEvent::Type::MouseWheel;
-			ev.wheel_delta = jev.value("delta", 0.0f);
+			ev.type = InputEvent::Type::MouseWheel;
+			if (!parse_mouse_delta(jev, "delta", res, ev.wheel_delta)) {
+				return;
+			}
 		} else {
 			res.status = 400;
 			json err;
@@ -842,9 +1016,12 @@ static double rec_elapsed_ms_approx()
 	return PIC_AtomicIndex() - rec_start_pic_ms;
 }
 
-void InputRecording::StartOnEmulationThread()
+bool InputRecording::StartOnEmulationThread()
 {
 	std::lock_guard<std::mutex> lock(rec_mutex);
+	if (rec_active) {
+		return false;
+	}
 	rec_buffer.clear();
 	rec_active       = true;
 	rec_paused       = false;
@@ -853,11 +1030,12 @@ void InputRecording::StartOnEmulationThread()
 	rec_start_frame  = GFX_GetRenderedFrameCount();
 	TITLEBAR_NotifyApiRecordingStatus(true);
 	OSD::OsdManager::Instance().SetIcon(OSD::IconId::RecordingActive, true);
+	return true;
 }
 
 void StartRecordingCommand::Execute()
 {
-	InputRecording::StartOnEmulationThread();
+	started = InputRecording::StartOnEmulationThread();
 }
 
 void PauseRecordingCommand::Execute()
@@ -1109,15 +1287,18 @@ json EventToJson(const InputEvent& ev)
 
 void RecordingHandlers::PostStart(const httplib::Request&, httplib::Response& res)
 {
-	if (InputRecording::IsRecording()) {
+	// Decided on the emulation thread: two requests that both passed a
+	// check made here would both start, and the second would wipe what
+	// the first had recorded so far.
+	StartRecordingCommand cmd;
+	cmd.WaitForCompletion(1000);
+	if (!cmd.started) {
 		res.status = 409;
 		json err;
 		err["error"] = "Already recording";
 		send_json(res, err);
 		return;
 	}
-	StartRecordingCommand cmd;
-	cmd.WaitForCompletion(1000);
 	json j;
 	j["status"] = "recording";
 	send_json(res, j);
@@ -1145,6 +1326,14 @@ void RecordingHandlers::PostStop(const httplib::Request& req, httplib::Response&
 	// name or a full store should refuse the request up front and
 	// leave the recording running, not stop it and then discover the
 	// name can't be honored with no way to un-stop.
+	//
+	// PostStop is the only writer of the store, so holding this from the
+	// room check to the save keeps a second named stop from taking the
+	// last slot in between. A delete in between only frees room.
+	static std::mutex named_stop_mutex;
+	std::unique_lock<std::mutex> named_stop_lock(named_stop_mutex,
+	                                             std::defer_lock);
+
 	std::string name;
 	if (req.has_param("name")) {
 		name = req.get_param_value("name");
@@ -1157,6 +1346,7 @@ void RecordingHandlers::PostStop(const httplib::Request& req, httplib::Response&
 			send_json(res, err);
 			return;
 		}
+		named_stop_lock.lock();
 		if (!RecordingStore::HasRoom(name)) {
 			res.status = 503;
 			json err;
@@ -1198,15 +1388,17 @@ void RecordingHandlers::PostStop(const httplib::Request& req, httplib::Response&
 		}
 	}
 
-	if (!name.empty()) {
-		RecordingStore::Save(name, std::move(cmd.events), cmd.truncated, duration);
-	}
+	const bool saved = !name.empty() &&
+	                   RecordingStore::Save(name,
+	                                        std::move(cmd.events),
+	                                        cmd.truncated,
+	                                        duration);
 
 	json j;
 	j["event_count"] = event_count;
 	j["truncated"]   = cmd.truncated;
 	j["duration_ms"] = duration;
-	if (!name.empty()) {
+	if (saved) {
 		j["name"] = name;
 	}
 	if (include_events) {
@@ -1260,15 +1452,20 @@ bool RecordingStore::HasRoom(const std::string& name)
 	       stored_recordings.size() < MaxStoredRecordings;
 }
 
-void RecordingStore::Save(const std::string& name, std::vector<InputEvent> events,
+bool RecordingStore::Save(const std::string& name, std::vector<InputEvent> events,
                           bool truncated, double duration_ms)
 {
 	std::lock_guard<std::mutex> lock(recordings_mutex);
+	if (!stored_recordings.contains(name) &&
+	    stored_recordings.size() >= MaxStoredRecordings) {
+		return false;
+	}
 	StoredRecording stored;
 	stored.events           = std::move(events);
 	stored.truncated        = truncated;
 	stored.duration_ms      = duration_ms;
 	stored_recordings[name] = std::move(stored);
+	return true;
 }
 
 std::vector<std::pair<std::string, RecordingStore::Entry>> RecordingStore::List()
@@ -1367,9 +1564,10 @@ void ReplayCancelCommand::Execute()
 			                             std::chrono::steady_clock::now() -
 			                             replay_start_wall)
 			                             .count();
+			release_held(pending_held);
 			mark_last_engine("pic");
 		}
-		pending_backpressure_since.reset();
+		pending_backpressure_since_ms.reset();
 	}
 	// Cancels any still-scheduled pic_input_handler invocation (the
 	// delayed dispatch of the next event, or a pending backpressure
@@ -1388,9 +1586,10 @@ void ReplayCancelCommand::Execute()
 			                           std::chrono::steady_clock::now() -
 			                           frame_replay_start_wall)
 			                           .count();
+			release_held(frame_held);
 			mark_last_engine("frame");
 		}
-		frame_backpressure_since.reset();
+		frame_backpressure_since_ms.reset();
 	}
 
 	if (cancelled_pic || cancelled_frame) {
@@ -1527,13 +1726,20 @@ ReplayStatus InputReplay::GetStatus()
 
 void ReplayDispatchFrame(uint64_t current_frame)
 {
+	check_pic_chain_alive();
+
 	if (!frame_replay_active) {
 		return;
 	}
 
 	std::lock_guard<std::mutex> lock(frame_replay_mutex);
 
-	const auto relative_frame   = current_frame - frame_replay_start;
+	const auto maybe_relative_frame = ReplayRelativeFrame(frame_replay_armed_at,
+	                                                      current_frame);
+	if (!maybe_relative_frame) {
+		return;
+	}
+	const auto relative_frame   = *maybe_relative_frame;
 	int dispatched_this_frame   = 0;
 	double last_dispatched_t_ms = 0;
 	bool stuck_on_backpressure  = false;
@@ -1556,7 +1762,7 @@ void ReplayDispatchFrame(uint64_t current_frame)
 		++dispatched_this_frame;
 		last_dispatched_t_ms = dispatched_ev.t_ms;
 
-		dispatch_input_event(dispatched_ev);
+		dispatch_input_event(dispatched_ev, frame_held);
 
 		// OSD feedback for visible replay events
 		if (dispatched_ev.type == InputEvent::Type::Key &&
@@ -1610,23 +1816,27 @@ void ReplayDispatchFrame(uint64_t current_frame)
 	// next due one blocks) and self-abort after ReplayStallThresholdMs
 	// despite never actually being wedged.
 	if (dispatched_this_frame > 0) {
-		frame_backpressure_since.reset();
+		frame_backpressure_since_ms.reset();
 	}
 
 	if (stuck_on_backpressure) {
-		const auto now = std::chrono::steady_clock::now();
-		if (!frame_backpressure_since) {
-			frame_backpressure_since = now;
-		} else if (std::chrono::duration<double, std::milli>(
-		                   now - *frame_backpressure_since)
-		                   .count() >= ReplayStallThresholdMs) {
+		// Emulated time, same as the PIC engine: no frames are
+		// rendered while paused or stopped in the debugger, but the
+		// wall clock would still have run across that gap.
+		const auto now_ms = PIC_FullIndex();
+		if (!frame_backpressure_since_ms) {
+			frame_backpressure_since_ms = now_ms;
+		} else if (now_ms - *frame_backpressure_since_ms >=
+		           ReplayStallThresholdMs) {
 			const auto dropped = frame_pending_events.size();
 			std::queue<InputEvent>().swap(frame_pending_events);
 			frame_replay_active = false;
-			frame_backpressure_since.reset();
+			frame_backpressure_since_ms.reset();
 			frame_elapsed_ms = std::chrono::duration<double, std::milli>(
-			                           now - frame_replay_start_wall)
+			                           std::chrono::steady_clock::now() -
+			                           frame_replay_start_wall)
 			                           .count();
+			release_held(frame_held);
 			mark_last_engine("frame");
 			TITLEBAR_NotifyApiReplayStatus(false);
 			OSD::OsdManager::Instance().SetIcon(OSD::IconId::ReplayActive,
@@ -1650,6 +1860,9 @@ void ReplayDispatchFrame(uint64_t current_frame)
 
 	if (frame_pending_events.empty()) {
 		frame_replay_active = false;
+		// Same hand-over as the PIC engine: keys the sequence left
+		// down on purpose stay down.
+		frame_held.Clear();
 		TITLEBAR_NotifyApiReplayStatus(false);
 		OSD::OsdManager::Instance().SetIcon(OSD::IconId::ReplayActive, false);
 		const double wall_ms = std::chrono::duration<double, std::milli>(
@@ -1843,6 +2056,10 @@ void InputTypeCommand::Post(const httplib::Request& req, httplib::Response& res)
 		return;
 	}
 
+	// Characters with no key on the US layout are dropped by the
+	// expansion, so 'chars' alone overstates what gets typed.
+	const auto typed = Lua::TextToStrokes(text).size();
+
 	InputTypeCommand cmd(ExpandTextToEvents(text, cps));
 	cmd.WaitForCompletion(5000);
 
@@ -1855,8 +2072,10 @@ void InputTypeCommand::Post(const httplib::Request& req, httplib::Response& res)
 	}
 
 	json result;
-	result["status"] = "ok";
-	result["chars"]  = text.size();
+	result["status"]  = "ok";
+	result["chars"]   = text.size();
+	result["typed"]   = typed;
+	result["skipped"] = text.size() - typed;
 	send_json(res, result);
 }
 
