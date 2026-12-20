@@ -354,11 +354,19 @@ function renderDisasm(dis, linearEip) {
     for (const ins of dis.instructions) {
         const row = document.createElement('div');
         row.className = 'row' + (ins.offset === linearEip ? ' eip' : '');
-        row.innerHTML =
-            '<span class="addr">' + hex(ins.offset, 8) + '</span>' +
-            '<span class="bytes">' + atob(ins.bytes || '').split('').map(
-                c => c.charCodeAt(0).toString(16).padStart(2, '0')).join(' ') + '</span>' +
-            '<span>' + ins.text + '</span>';
+        // Response data is text, not markup: keep it out of innerHTML.
+        const addr = document.createElement('span');
+        addr.className = 'addr';
+        addr.textContent = hex(ins.offset, 8);
+        const bytes = document.createElement('span');
+        bytes.className = 'bytes';
+        bytes.textContent = atob(ins.bytes || '').split('').map(
+            c => c.charCodeAt(0).toString(16).padStart(2, '0')).join(' ');
+        const text = document.createElement('span');
+        text.textContent = ins.text;
+        row.appendChild(addr);
+        row.appendChild(bytes);
+        row.appendChild(text);
         row.addEventListener('click', () => {
             document.getElementById('run-to').value =
                 hex(dis.segment, 4) + ':' + hex(ins.offset - base, 8);

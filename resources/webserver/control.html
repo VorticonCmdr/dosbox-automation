@@ -653,14 +653,24 @@ function renderDriveTable(drives) {
     const el = document.getElementById('drives');
     el.innerHTML = '<tr><th>Letter</th><th>Status</th><th>Path</th></tr>';
     for (const drv of (drives || [])) {
+        // drv.info is a host path and may hold markup characters, so
+        // nothing from the response goes through innerHTML.
         const tr = document.createElement('tr');
-        const badge = drv.mounted
-            ? '<span class="badge mounted">' + drv.type + (drv.read_only ? ' · ro' : '') + '</span>'
-            : '<span class="badge empty">empty</span>';
-        tr.innerHTML =
-            '<td class="letter">' + drv.letter + ':</td>' +
-            '<td>' + badge + '</td>' +
-            '<td>' + (drv.mounted ? (drv.info || '') : '') + '</td>';
+        const letter = document.createElement('td');
+        letter.className = 'letter';
+        letter.textContent = drv.letter + ':';
+        const badge = document.createElement('span');
+        badge.className = drv.mounted ? 'badge mounted' : 'badge empty';
+        badge.textContent = drv.mounted
+            ? drv.type + (drv.read_only ? ' · ro' : '')
+            : 'empty';
+        const status = document.createElement('td');
+        status.appendChild(badge);
+        const info = document.createElement('td');
+        info.textContent = drv.mounted ? (drv.info || '') : '';
+        tr.appendChild(letter);
+        tr.appendChild(status);
+        tr.appendChild(info);
         el.appendChild(tr);
     }
 }
@@ -696,7 +706,13 @@ async function loadDirBrowser(path) {
     } else {
         for (const entry of data.entries) {
             const li = document.createElement('li');
-            li.innerHTML = '<span>' + entry.name + '</span><span class="chevron">›</span>';
+            const name = document.createElement('span');
+            name.textContent = entry.name;
+            const chevron = document.createElement('span');
+            chevron.className = 'chevron';
+            chevron.textContent = '›';
+            li.appendChild(name);
+            li.appendChild(chevron);
             li.addEventListener('click', () => loadDirBrowser(entry.path));
             el.appendChild(li);
         }
