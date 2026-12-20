@@ -400,7 +400,7 @@ uint32_t CAPTURE_GetVideoFrameCount()
 	return capture_video_get_frame_count();
 }
 
-uint32_t CAPTURE_GetVideoBytesWritten()
+uint64_t CAPTURE_GetVideoBytesWritten()
 {
 	return capture_video_get_bytes_written();
 }

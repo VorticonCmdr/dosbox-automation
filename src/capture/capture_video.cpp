@@ -29,6 +29,48 @@ static constexpr auto AviHeaderSize = 500;
 // per frame; a keyframe at rendered resolutions is single-digit MB
 static constexpr uint32_t SpaceCheckIntervalBytes = 1024 * 1024;
 
+// One index entry per chunk, and the 'idx1' tag and size ahead of them
+static constexpr uint32_t AviIndexEntrySize  = 16;
+static constexpr uint32_t AviIndexHeaderSize = 8;
+static constexpr uint32_t AviChunkHeaderSize = 8;
+
+// The RIFF size field, the 'movi' list size and the index offsets are
+// all 32 bit (AVI 1.0, no OpenDML extension), so this is as large as
+// the finished file can get.
+static constexpr uint64_t MaxAviFileBytes = UINT32_MAX;
+
+// Chunk payloads are padded to an even length
+static constexpr uint64_t avi_chunk_bytes(const uint64_t payload_bytes)
+{
+	return AviChunkHeaderSize + ((payload_bytes + 1) & ~uint64_t{1});
+}
+
+// Size of the finished file if a frame chunk and an audio chunk (when
+// there is audio pending) with these payloads were added now.
+static constexpr uint64_t avi_file_bytes_after(const uint64_t movi_bytes,
+                                               const uint64_t index_bytes,
+                                               const uint64_t frame_bytes,
+                                               const uint64_t audio_bytes)
+{
+	auto total = AviHeaderSize + movi_bytes + index_bytes +
+	             avi_chunk_bytes(frame_bytes) + AviIndexEntrySize;
+	if (audio_bytes > 0) {
+		total += avi_chunk_bytes(audio_bytes) + AviIndexEntrySize;
+	}
+	return total;
+}
+
+static_assert(avi_chunk_bytes(0) == 8);
+static_assert(avi_chunk_bytes(3) == 12);
+static_assert(avi_chunk_bytes(4) == 12);
+static_assert(avi_file_bytes_after(0, AviIndexHeaderSize, 100, 0) ==
+              AviHeaderSize + AviIndexHeaderSize + 108 + AviIndexEntrySize);
+// No wrapping right at the limit: these must compare above it
+static_assert(avi_file_bytes_after(UINT32_MAX - 600, AviIndexHeaderSize, 100, 0) >
+              MaxAviFileBytes);
+static_assert(avi_file_bytes_after(UINT32_MAX, UINT32_MAX, UINT32_MAX,
+                                   UINT32_MAX) > MaxAviFileBytes);
+
 static struct {
 	FILE* handle = nullptr;
 
@@ -39,7 +81,9 @@ static struct {
 	PixelFormat pixel_format = {};
 	float frames_per_second  = 0.0f;
 
-	uint32_t written           = 0;
+	// Bytes in the 'movi' list so far. 64 bit for the size arithmetic;
+	// add_frame keeps the file within MaxAviFileBytes
+	uint64_t written           = 0;
 	uint32_t buf_size          = 0;
 	std::vector<uint8_t> buf   = {};
 	std::vector<uint8_t> index = {};
@@ -58,7 +102,7 @@ static struct {
 	// dead file isn't hammered and the first errno is preserved
 	bool write_error          = false;
 	int write_errno           = 0;
-	uint32_t next_space_check = 0;
+	uint64_t next_space_check = 0;
 
 	struct {
 		int16_t buf[NumSampleFramesInBuffer][NumAudioChannels] = {};
@@ -207,20 +251,20 @@ static void add_avi_chunk(const char* tag, const uint32_t size,
 		return;
 	}
 
-	auto writesize = (size + 1) & ~1;
+	const auto writesize = avi_chunk_bytes(size) - AviChunkHeaderSize;
 	if (!write_bytes(data, writesize)) {
 		return;
 	}
 
-	auto pos = video.written + 4;
-	video.written += writesize + 8;
+	const auto pos = check_cast<uint32_t>(video.written + 4);
+	video.written += writesize + AviChunkHeaderSize;
 
-	if (video.index_used + 16 >= video.index.size()) {
-		video.index.resize(video.index.size() + 16 * 4096);
+	if (video.index_used + AviIndexEntrySize >= video.index.size()) {
+		video.index.resize(video.index.size() + AviIndexEntrySize * 4096);
 	}
 
 	auto index = video.index.data() + video.index_used;
-	video.index_used += 16;
+	video.index_used += AviIndexEntrySize;
 
 	index[0] = tag[0];
 	index[1] = tag[1];
@@ -258,7 +302,8 @@ void capture_video_finalise()
 
 	// Try and write an avi header
 	AVIOUT4("RIFF"); // Riff header
-	AVIOUTd(AviHeaderSize + video.written - 8 + video.index_used);
+	AVIOUTd(check_cast<uint32_t>(AviHeaderSize + video.written - 8 +
+	                             video.index_used));
 	AVIOUT4("AVI ");
 	AVIOUT4("LIST");
 
@@ -383,7 +428,7 @@ void capture_video_finalise()
 	AVIOUT4("LIST");
 
 	// Length of list in bytes
-	AVIOUTd(video.written + 4);
+	AVIOUTd(check_cast<uint32_t>(video.written + 4));
 	AVIOUT4("movi");
 
 	// First add the index table to the end
@@ -441,7 +486,7 @@ uint32_t capture_video_get_frame_count()
 	return video.frames;
 }
 
-uint32_t capture_video_get_bytes_written()
+uint64_t capture_video_get_bytes_written()
 {
 	return video.written;
 }
@@ -502,14 +547,26 @@ static void create_avi_file(const uint16_t width, const uint16_t height,
 	const auto level = is_rendered ? compression_levels.rendered
 	                               : compression_levels.raw;
 	if (!video.codec->SetupCompress(width, height, level)) {
+		// Left open, the next frame would write into a file that
+		// never got its header, with a codec that is not set up
+		fclose(video.handle);
+		video.handle = nullptr;
+		delete video.codec;
+		video.codec = nullptr;
+
+		end_reason = VideoCaptureEndReason::WriteError;
+		notify_capture_ended_abnormally(
+		        "Could not start video recording, the encoder "
+		        "failed to initialise",
+		        "REC FAILED: ENCODER ERROR");
 		return;
 	}
 
 	video.buf_size = video.codec->NeededSize(width, height, format);
 	video.buf.resize(video.buf_size);
 
-	video.index.resize(16 * 4096);
-	video.index_used = 8;
+	video.index.resize(AviIndexEntrySize * 4096);
+	video.index_used = AviIndexHeaderSize;
 
 	video.width             = width;
 	video.height            = height;
@@ -751,16 +808,29 @@ void capture_video_add_frame(const RenderedImage& image, const float frames_per_
 		return;
 	}
 
+	const auto audio_bytes = video.audio.buf_frames_used * SampleFrameSize;
+	if (avi_file_bytes_after(video.written,
+	                         video.index_used,
+	                         static_cast<uint64_t>(written),
+	                         audio_bytes) > MaxAviFileBytes) {
+		// This frame is dropped; what is on disk so far gets its
+		// header and index and stays playable
+		end_reason = VideoCaptureEndReason::SizeLimit;
+		notify_capture_ended_abnormally(
+		        "Video recording stopped, the AVI file reached the 4 GB "
+		        "limit of the format",
+		        "REC STOPPED: 4 GB FILE SIZE LIMIT");
+		CAPTURE_StopVideoCapture();
+		return;
+	}
+
 	add_avi_chunk("00dc", written, video.buf.data(), codec_flags & 1 ? 0x10 : 0x0);
 	video.frames++;
 
 	//		LOG_MSG("CAPTURE: Frame %d video %d audio
 	//%d",video.frames, written, video.audio_buf_frames_used *4 );
 	if (video.audio.buf_frames_used) {
-		add_avi_chunk("01wb",
-		              video.audio.buf_frames_used * SampleFrameSize,
-		              video.audio.buf,
-		              0);
+		add_avi_chunk("01wb", audio_bytes, video.audio.buf, 0);
 
 		video.audio.bytes_written   = video.audio.buf_frames_used *
 		                              SampleFrameSize;

@@ -89,12 +89,14 @@ void CAPTURE_AddRenderedVideoFrame(const RenderedImage& image,
 // Why the most recent video capture ended. NotEnded means no capture has
 // ended yet (never captured, or one is still running). WriteError covers
 // failed writes and a failed final flush; DiskSpaceLow means the capture
-// was stopped cleanly before free space ran out.
+// was stopped cleanly before free space ran out; SizeLimit means it was
+// stopped cleanly because the AVI file cannot grow past 4 GB.
 enum class VideoCaptureEndReason : uint8_t {
 	NotEnded,
 	CleanStop,
 	WriteError,
 	DiskSpaceLow,
+	SizeLimit,
 };
 VideoCaptureEndReason CAPTURE_GetVideoCaptureEndReason();
 
@@ -107,7 +109,7 @@ VideoCaptureEndReason CAPTURE_GetVideoCaptureEndReason();
 // this session.
 std_fs::path CAPTURE_GetVideoPath();
 uint32_t CAPTURE_GetVideoFrameCount();
-uint32_t CAPTURE_GetVideoBytesWritten();
+uint64_t CAPTURE_GetVideoBytesWritten();
 
 // Milliseconds since the current recording's file was created (not since
 // CAPTURE_StartVideoCapture was called - the state starts Pending and no

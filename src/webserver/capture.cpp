@@ -145,6 +145,7 @@ static const char* to_string(const VideoCaptureEndReason reason)
 	case VideoCaptureEndReason::CleanStop: return "clean";
 	case VideoCaptureEndReason::WriteError: return "write_error";
 	case VideoCaptureEndReason::DiskSpaceLow: return "disk_space_low";
+	case VideoCaptureEndReason::SizeLimit: return "size_limit";
 	}
 	return "none";
 }

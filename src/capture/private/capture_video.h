@@ -31,7 +31,7 @@ void capture_video_finalise();
 // doc comments in capture.h for the retained-past-stop semantics.
 std_fs::path capture_video_get_path();
 uint32_t capture_video_get_frame_count();
-uint32_t capture_video_get_bytes_written();
+uint64_t capture_video_get_bytes_written();
 int64_t capture_video_get_elapsed_ms();
 
 #endif

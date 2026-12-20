@@ -59,7 +59,7 @@ public:
 	std_fs::path path      = {};
 	uint32_t frames        = 0;
 	int64_t elapsed_ms     = 0;
-	uint32_t bytes_written = 0;
+	uint64_t bytes_written = 0;
 
 	// The zlib level configured for `mode` at query time. Accurate for a
 	// running capture (the level is latched at start and PUT
