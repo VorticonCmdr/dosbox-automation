@@ -24,13 +24,43 @@ struct RegisterRef {
 
 RegisterRef RegisterKind(std::string_view name);
 
+enum class RegisterWriteResult {
+	Ok,
+	// Protected mode: the selector failed the checks a MOV to that
+	// segment register makes (outside its descriptor table, wrong type or
+	// privilege, segment not present). The guest would get #GP, #SS or
+	// #NP for it.
+	SelectorRejected,
+	// Protected mode: CS cannot be loaded like a data segment. It takes
+	// a far transfer, which also changes CPL and the code size.
+	CodeSegmentRefused,
+	// Protected mode with paging: the selector's descriptor is on a page
+	// the guest has not mapped, so it cannot be checked.
+	DescriptorNotPresent,
+};
+
+struct RegisterWriteFailure {
+	httplib::StatusCode status  = httplib::StatusCode::Conflict_409;
+	std::string_view error_code = {};
+	std::string_view message    = {};
+};
+
+// How a result other than Ok is reported to API callers.
+RegisterWriteFailure DescribeRegisterWriteFailure(RegisterWriteResult result);
+
 // Writes value through an already-resolved RegisterRef (RegisterKind's
-// result) - ref.reg_class must not be RegClass::Unknown, the caller's
-// responsibility to have already rejected. Exposed so BatchCommand
-// (batch.cpp) writes a register through the exact same index mapping
-// WriteRegisterCommand::Execute() uses, rather than a second copy that
-// could silently drift.
-void WriteRegisterValue(RegisterRef ref, uint32_t value);
+// result). ref.reg_class must not be RegClass::Unknown, which the caller
+// has rejected already. Shared with BatchCommand (batch.cpp) so both
+// write through the same index mapping.
+//
+// A segment register in protected mode is loaded the way the guest's own
+// MOV would load it, checks included. On any result other than Ok the
+// register and the CPU's pending-exception bookkeeping are unchanged.
+// In real and virtual 8086 mode every segment register, CS included,
+// takes any value.
+//
+// Emulation thread only.
+RegisterWriteResult WriteRegisterValue(RegisterRef ref, uint32_t value);
 
 struct Registers {
 	uint32_t eax   = 0;
@@ -77,8 +107,9 @@ public:
 	static void Put(const httplib::Request& req, httplib::Response& res);
 
 private:
-	std::string name = {};
-	uint32_t value   = 0;
+	std::string name           = {};
+	uint32_t value             = 0;
+	RegisterWriteResult result = RegisterWriteResult::Ok;
 };
 
 } // namespace Webserver
