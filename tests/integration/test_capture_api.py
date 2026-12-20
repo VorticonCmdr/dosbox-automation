@@ -94,17 +94,25 @@ def test_capture_start_with_compression_rejected_while_recording(dosbox):
 
 
 def test_capture_double_start(dosbox):
-    dosbox.capture_start()
     r = dosbox.capture_start()
-    # Should not fail, just keep recording.
     assert r.status_code == 200
 
-    dosbox.capture_stop()
+    # The running capture keeps its own mode; a second start must not
+    # answer 200 with a mode that was never applied.
+    r = dosbox.capture_start(mode="rendered")
+    assert r.status_code == 409
+    assert dosbox.capture_status().json()["capturing"] is True
+    assert dosbox.capture_status().json()["mode"] == "raw"
+
+    r = dosbox.capture_stop()
+    assert r.status_code == 200
+    assert r.json()["status"] == "stopped"
 
 
 def test_capture_stop_when_not_recording(dosbox):
     r = dosbox.capture_stop()
     assert r.status_code == 200
+    assert r.json()["status"] == "not_capturing"
 
 
 def test_capture_from_lua(dosbox):

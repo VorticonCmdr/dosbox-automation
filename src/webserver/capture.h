@@ -25,11 +25,11 @@ public:
 	// /capture/video/compression race against this POST.
 	int compression_level = -1;
 
-	// Set by Execute() instead of erroring when compression_level was
-	// requested but a capture is already running (Post() maps this to
-	// 409, same as CaptureCompressionSetCommand does for the standalone
-	// route) - silently dropping an explicit request would be worse
-	// than refusing it.
+	// Set by Execute() instead of erroring when a capture is already
+	// running (Post() maps this to 409, same as
+	// CaptureCompressionSetCommand does for the standalone route). The
+	// running capture keeps its own mode and compression level, so a
+	// 200 echoing the requested ones would be wrong.
 	bool rejected_recording_active = false;
 };
 
@@ -37,6 +37,9 @@ class CaptureStopCommand : public Command {
 public:
 	void Execute() override;
 	static void Post(const httplib::Request& req, httplib::Response& res);
+
+	// False if there was nothing to stop.
+	bool was_capturing = false;
 };
 
 class CaptureStatusCommand : public Command {

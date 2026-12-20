@@ -18,11 +18,11 @@ namespace Webserver {
 
 void CaptureStartCommand::Execute()
 {
-	// The level is latched at deflateInit2 when the recording actually
-	// starts; changing it while one is already running would silently
-	// not apply, so refuse rather than accept and ignore it - same rule
-	// CaptureCompressionSetCommand enforces for the standalone route.
-	if (compression_level >= 0 && CAPTURE_IsCapturingVideo()) {
+	// CAPTURE_StartVideoCapture only logs "already capturing" and carries
+	// on with the running recording: neither the requested mode nor the
+	// compression level (latched at deflateInit2 when a recording
+	// starts) would apply. Refuse instead of answering as if they had.
+	if (CAPTURE_IsCapturingVideo()) {
 		rejected_recording_active = true;
 		return;
 	}
@@ -79,7 +79,7 @@ void CaptureStartCommand::Post(const httplib::Request& req, httplib::Response& r
 	if (cmd.rejected_recording_active) {
 		res.status = 409;
 		json err;
-		err["error"] = "cannot change compression level while a video capture is already running";
+		err["error"] = "a video capture is already running";
 		send_json(res, err);
 		return;
 	}
@@ -97,7 +97,10 @@ void CaptureStartCommand::Post(const httplib::Request& req, httplib::Response& r
 
 void CaptureStopCommand::Execute()
 {
-	CAPTURE_StopVideoCapture();
+	was_capturing = CAPTURE_IsCapturingVideo();
+	if (was_capturing) {
+		CAPTURE_StopVideoCapture();
+	}
 }
 
 void CaptureStopCommand::Post(const httplib::Request&, httplib::Response& res)
@@ -113,8 +116,10 @@ void CaptureStopCommand::Post(const httplib::Request&, httplib::Response& res)
 		return;
 	}
 
+	// Stopping with nothing running stays a 200 so the call is safe to
+	// repeat, but it does not claim to have stopped anything.
 	json result;
-	result["status"] = "stopped";
+	result["status"] = cmd.was_capturing ? "stopped" : "not_capturing";
 	send_json(res, result);
 }
 
