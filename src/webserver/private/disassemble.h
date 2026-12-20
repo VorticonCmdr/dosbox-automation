@@ -16,13 +16,9 @@
 namespace Webserver {
 
 // count is capped at this; each instruction can take up to
-// debugger_disasm.cpp's own MaxInstructionBytes, so the worst case per
+// DasmMaxInstructionBytes (debugger_disasm.h), so the worst case per
 // request is bounded and cheap regardless.
 constexpr uint32_t MaxDisassembleCount = 256;
-
-// The most guest bytes one DasmI386 call can read: debugger_disasm.cpp's
-// MaxInstructionBytes, which is file-local there. Keep the two in step.
-constexpr uint32_t DecodeWindowBytes = 32;
 
 struct DisassembledInstruction {
 	uint32_t offset = 0; // physical offset from the request's segment:offset

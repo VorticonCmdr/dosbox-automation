@@ -63,12 +63,15 @@ Any comments/updates/bug reports to:
 
 */
 #include "debugger_disasm.h"
+#include "debugger.h"
 #include "dosbox.h"
 #include "hardware/memory.h"
+#include "webserver/guest_memory.h"
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <unordered_map>
 
 typedef uint8_t  UINT8;
 typedef uint16_t UINT16;
@@ -477,20 +480,39 @@ static char *addr_to_hex(UINT32 addr, int splitup) {
 static PhysPt getbyte_mac;
 static PhysPt startPtr;
 
+// Set when a byte of the instruction could not be read
+static bool hit_unreadable_byte = false;
+
+// Original code bytes under armed breakpoints in the decode window
+static std::unordered_map<PhysPt, uint8_t> patched_bytes = {};
+
 // Real x86 caps an instruction at 15 bytes; this table-driven decoder has
 // no hard limit of its own. Now reachable from untrusted HTTP input (2.5),
 // not just the interactive debugger's own trusted use, a crafted or
 // malformed byte sequence could otherwise chain enough prefix/two-byte-
-// opcode dispatches to keep pulling bytes indefinitely. Generous headroom
-// over the real limit, then stop reading rather than run unbounded.
-constexpr PhysPt MaxInstructionBytes = 32;
-
+// opcode dispatches to keep pulling bytes indefinitely.
+// DasmMaxInstructionBytes is generous headroom over the real limit, then
+// stop reading rather than run unbounded.
+//
+// Never faults: the bytes come from untrusted addresses, and the plain
+// accessors would raise a guest page fault for a page that is not present.
+// Shows the program's own code: an armed breakpoint's 0xCC is replaced by
+// the byte it stands on.
 static UINT8 getbyte()
 {
-	if (getbyte_mac - startPtr >= MaxInstructionBytes) {
+	if (getbyte_mac - startPtr >= DasmMaxInstructionBytes) {
 		return 0;
 	}
-	return mem_readb<MemOpMode::SkipBreakpoints>(getbyte_mac++);
+	const PhysPt address = getbyte_mac++;
+	if (const auto it = patched_bytes.find(address); it != patched_bytes.end()) {
+		return it->second;
+	}
+	const auto byte = Webserver::GuestMemory::ReadByte(address);
+	if (!byte) {
+		hit_unreadable_byte = true;
+		return 0;
+	}
+	return *byte;
 }
 
 /*
@@ -1126,6 +1148,8 @@ Bitu DasmI386(char* buffer, size_t buffer_size, PhysPt pc, Bitu cur_ip, bool bit
 	/* input buffer */
 	startPtr	= pc;
 	getbyte_mac = pc;
+	hit_unreadable_byte = false;
+	patched_bytes = DEBUG_GetOriginalBytesInRange(pc, pc + DasmMaxInstructionBytes);
 
 	/* output buffer */
 	ubufs = buffer;
@@ -1162,6 +1186,11 @@ Bitu DasmI386(char* buffer, size_t buffer_size, PhysPt pc, Bitu cur_ip, bool bit
 int DasmLastOperandSize()
 {
 	return opsize;
+}
+
+bool DasmHitUnreadableByte()
+{
+	return hit_unreadable_byte;
 }
 
 bool DasmHasRelativeTarget()

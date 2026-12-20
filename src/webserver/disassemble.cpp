@@ -7,6 +7,7 @@
 #include "private/memory.h"
 #include "webserver.h"
 
+#include "debugger/debugger.h"
 #include "debugger/debugger_disasm.h"
 
 #include "cpu/cpu.h"
@@ -19,6 +20,41 @@ using json = nlohmann::json;
 using httplib::Request, httplib::Response;
 
 namespace Webserver {
+
+namespace {
+
+// The decoder computes a relative branch's target as plain 32-bit
+// arithmetic on the instruction's address. With a 16-bit operand size the
+// CPU loads IP instead, so the target wraps inside the 64K of the segment.
+// Only applied to an instruction that lies in those 64K itself: a caller
+// that passes a linear address as the offset of segment 0 has no real
+// CS:IP to wrap around.
+uint32_t BranchTarget(const uint32_t linear_target, const uint32_t segment_base,
+                      const uint64_t instruction_offset)
+{
+	constexpr uint32_t IpMask = 0xFFFF;
+	if (DasmLastOperandSize() != 16 || instruction_offset > IpMask) {
+		return linear_target;
+	}
+	return segment_base + ((linear_target - segment_base) & IpMask);
+}
+
+// The instruction's own bytes. Where a breakpoint is armed that is the
+// byte it replaced, not its 0xCC.
+bool ReadCodeBytes(const uint32_t address, std::string& out)
+{
+	if (!GuestMemory::Read(address, out)) {
+		return false;
+	}
+	const auto end = static_cast<PhysPt>(address + out.size());
+	for (const auto& [patched, original] :
+	     DEBUG_GetOriginalBytesInRange(address, end)) {
+		out[patched - address] = static_cast<char>(original);
+	}
+	return true;
+}
+
+} // namespace
 
 void DisassembleCommand::Execute()
 {
@@ -55,25 +91,7 @@ void DisassembleCommand::Execute()
 			break;
 		}
 
-		// DasmI386's byte fetcher uses the plain accessors and reads
-		// as far as the opcode tables take it, so the whole window it
-		// may touch has to be mapped before it runs, not just the
-		// bytes the instruction turns out to need. The price is that
-		// an instruction within DecodeWindowBytes of an unmapped page
-		// is not decoded even when it would have fit.
-		const auto window_start = static_cast<uint32_t>(physical);
-		if (!GuestMemory::IsMapped(window_start, DecodeWindowBytes)) {
-			if (instructions.empty()) {
-				page_not_present = true;
-				error = GuestMemory::PageNotPresentMessage(
-				        window_start, DecodeWindowBytes);
-			} else {
-				truncated = true;
-			}
-			break;
-		}
-		const GuestMemory::AccessScope access(window_start,
-		                                      DecodeWindowBytes);
+		const auto address = static_cast<uint32_t>(physical);
 
 		char text[256];
 		// bit32 comes from the live CS's current operand-size default,
@@ -86,12 +104,26 @@ void DisassembleCommand::Execute()
 		                             static_cast<PhysPt>(physical),
 		                             cpu.code.big);
 
+		// The decoder reads only the bytes the instruction needs, so
+		// this stops exactly at the first one the guest has not
+		// mapped.
+		if (DasmHitUnreadableByte()) {
+			if (instructions.empty()) {
+				page_not_present = true;
+				error = GuestMemory::PageNotPresentMessage(address,
+				                                           length);
+			} else {
+				truncated = true;
+			}
+			break;
+		}
+
 		// DasmI386's own byte fetcher has no notion of mem_total - only
-		// a fixed per-instruction cap (debugger_disasm.cpp's
-		// MaxInstructionBytes) - so an instruction starting just inside
-		// bounds but longer than the remaining room decodes some of
-		// itself from IllegalPageHandler's fabricated fill bytes rather
-		// than real guest memory. Drop it instead of reporting a
+		// a fixed per-instruction cap (debugger_disasm.h's
+		// DasmMaxInstructionBytes) - so an instruction starting just
+		// inside bounds but longer than the remaining room decodes some
+		// of itself from IllegalPageHandler's fabricated fill bytes
+		// rather than real guest memory. Drop it instead of reporting a
 		// fabricated instruction as real; this is what the "stops early
 		// rather than walk past the end of emulated memory" contract
 		// (disassemble.h) actually means for a boundary-straddling
@@ -107,14 +139,17 @@ void DisassembleCommand::Execute()
 		inst.text       = text;
 		inst.has_target = DasmHasRelativeTarget();
 		inst.target = inst.has_target
-		                    ? static_cast<uint32_t>(DasmLastRelativeTarget())
+		                    ? BranchTarget(static_cast<uint32_t>(
+		                                           DasmLastRelativeTarget()),
+		                                   static_cast<uint32_t>(segment) << 4,
+		                                   offset + (physical - start))
 		                    : 0;
 
 		// Every byte of this instruction is now guaranteed < mem_total
 		// (checked above), so no separate per-byte bound is needed here.
 		std::string raw_bytes;
 		raw_bytes.resize(length);
-		if (!GuestMemory::Read(window_start, raw_bytes)) {
+		if (!ReadCodeBytes(address, raw_bytes)) {
 			truncated = true;
 			break;
 		}

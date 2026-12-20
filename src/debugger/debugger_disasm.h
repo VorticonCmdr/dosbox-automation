@@ -7,6 +7,7 @@
 #include "hardware/memory.h"
 
 #include <cstddef>
+#include <cstdint>
 
 // x86 disassembler, available unconditionally (not gated behind C_DEBUGGER -
 // the interactive debugger UI is a separate concern from decoding
@@ -20,7 +21,18 @@
 // relative-branch target addresses; bit32 selects 16- vs 32-bit operand/
 // address size. Returns the number of bytes the instruction occupies (at
 // least 1, even for an unrecognized opcode, which decodes as `db xx`).
+//
+// Reading the instruction never faults the guest, and an armed breakpoint's
+// 0xCC decodes as the byte it replaced.
 Bitu DasmI386(char* buffer, size_t buffer_size, PhysPt pc, Bitu cur_ip, bool bit32);
+
+// The most guest bytes one DasmI386 call reads, starting at pc.
+constexpr uint32_t DasmMaxInstructionBytes = 32;
+
+// True when DasmI386's most recent call needed a byte it could not read (a
+// page the guest has not mapped). It decoded zeros from there on, so the
+// text and length it returned describe no real instruction.
+bool DasmHitUnreadableByte();
 
 // The operand size (16 or 32) DasmI386 used for its most recent call.
 int DasmLastOperandSize();
