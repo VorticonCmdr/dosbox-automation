@@ -10,6 +10,8 @@
 #include "dosbox.h"
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
 #include <vector>
 
 #include "config/config.h"
@@ -21,6 +23,7 @@
 #include "ints/int10.h"
 #include "misc/cross.h"
 #include "misc/notifications.h"
+#include "misc/support.h"
 #include "more_output.h"
 #include "shell/shell.h"
 #include "utils/fs_utils.h"
@@ -212,6 +215,55 @@ void MOUNT::WriteMountStatus(const std::string& image_type,
 	}
 }
 
+std::optional<HddGeometry> DetectHddGeometry(const int64_t num_sectors,
+                                             const std::span<const uint8_t> first_sector)
+{
+	constexpr auto BytesPerSector  = 512;
+	constexpr auto SectorsPerTrack = 63;
+	constexpr auto Heads           = 16;
+
+	if (num_sectors <= 0 || first_sector.size() < BytesPerSector) {
+		return {};
+	}
+	if (first_sector[510] != 0x55 || first_sector[511] != 0xaa) {
+		return {};
+	}
+	constexpr int64_t SectorsPerCylinder = Heads * SectorsPerTrack;
+	if (num_sectors % SectorsPerCylinder != 0) {
+		return {};
+	}
+	return HddGeometry{BytesPerSector,
+	                   SectorsPerTrack,
+	                   Heads,
+	                   num_sectors / SectorsPerCylinder};
+}
+
+HddGeometryProbe ProbeHddImageGeometry(const std::string& image_path, bool& is_readonly)
+{
+	const FILE_unique_ptr diskfile(
+	        fopen_wrap_ro_fallback(image_path, is_readonly));
+	if (!diskfile) {
+		return {};
+	}
+	const auto num_sectors = stdio_num_sectors(diskfile.get());
+	if (num_sectors < 0) {
+		return {};
+	}
+	std::array<uint8_t, 512> first_sector = {};
+	if (cross_fseeko(diskfile.get(), 0L, SEEK_SET) != 0 ||
+	    fread(first_sector.data(),
+	          sizeof(uint8_t),
+	          first_sector.size(),
+	          diskfile.get()) < first_sector.size()) {
+		return {};
+	}
+	const auto geometry = DetectHddGeometry(num_sectors, first_sector);
+	if (!geometry) {
+		return {HddGeometryStatus::UnknownGeometry, {}};
+	}
+	return {HddGeometryStatus::Detected, *geometry};
+}
+
 bool MOUNT::MountImageFat(MountParameters& params)
 {
 	// Autosize detection
@@ -220,50 +272,26 @@ bool MOUNT::MountImageFat(MountParameters& params)
 	                      params.sizes[2] == 0 && params.sizes[3] == 0);
 
 	if (imgsizedetect) {
-		FILE* diskfile = fopen_wrap_ro_fallback(params.paths[0],
-		                                        params.roflag);
-		if (!diskfile) {
+		const auto probe = ProbeHddImageGeometry(params.paths[0],
+		                                         params.roflag);
+		switch (probe.status) {
+		case HddGeometryStatus::Detected: break;
+		case HddGeometryStatus::UnreadableImage:
 			NOTIFY_DisplayWarning(Notification::Source::Console,
 			                      "MOUNT",
 			                      "PROGRAM_IMGMOUNT_INVALID_IMAGE");
 			return false;
-		}
-		const auto sz = stdio_num_sectors(diskfile);
-		if (sz < 0) {
-			fclose(diskfile);
-			NOTIFY_DisplayWarning(Notification::Source::Console,
-			                      "MOUNT",
-			                      "PROGRAM_IMGMOUNT_INVALID_IMAGE");
-			return false;
-		}
-		uint32_t fcsize = check_cast<uint32_t>(sz);
-		uint8_t buf[512];
-		if (cross_fseeko(diskfile, 0L, SEEK_SET) != 0 ||
-		    fread(buf, sizeof(uint8_t), 512, diskfile) < 512) {
-			fclose(diskfile);
-			NOTIFY_DisplayWarning(Notification::Source::Console,
-			                      "MOUNT",
-			                      "PROGRAM_IMGMOUNT_INVALID_IMAGE");
-			return false;
-		}
-		fclose(diskfile);
-		if ((buf[510] != 0x55) || (buf[511] != 0xaa)) {
+		case HddGeometryStatus::UnknownGeometry:
 			NOTIFY_DisplayWarning(Notification::Source::Console,
 			                      "MOUNT",
 			                      "PROGRAM_IMGMOUNT_INVALID_GEOMETRY");
 			return false;
 		}
-		Bitu sectors = (Bitu)(fcsize / (16 * 63));
-		if (sectors * 16 * 63 != fcsize) {
-			NOTIFY_DisplayWarning(Notification::Source::Console,
-			                      "MOUNT",
-			                      "PROGRAM_IMGMOUNT_INVALID_GEOMETRY");
-			return false;
-		}
-		params.sizes[0] = 512;
-		params.sizes[1] = 63;
-		params.sizes[2] = 16;
-		params.sizes[3] = static_cast<uint16_t>(sectors);
+		params.sizes[0] = static_cast<uint16_t>(probe.geometry.bytes_per_sector);
+		params.sizes[1] = static_cast<uint16_t>(
+		        probe.geometry.sectors_per_track);
+		params.sizes[2] = static_cast<uint16_t>(probe.geometry.heads);
+		params.sizes[3] = static_cast<uint16_t>(probe.geometry.cylinders);
 
 		LOG_MSG("autosized image file: %d:%d:%d:%d",
 		        params.sizes[0],

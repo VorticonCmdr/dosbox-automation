@@ -8,8 +8,44 @@
 #include "dos/dos.h"
 #include "dos/programs.h"
 #include <array>
+#include <cstdint>
+#include <optional>
+#include <span>
 #include <string>
 #include <vector>
+
+struct HddGeometry {
+	int bytes_per_sector  = 0;
+	int sectors_per_track = 0;
+	int heads             = 0;
+	int64_t cylinders     = 0;
+};
+
+// Works out the CHS geometry of a hard disk image from its size in 512-byte
+// sectors and its first sector. Only images with a boot signature and a
+// whole number of 16-head, 63-sector cylinders have one; anything else
+// needs the geometry spelled out by the user.
+std::optional<HddGeometry> DetectHddGeometry(int64_t num_sectors,
+                                             std::span<const uint8_t> first_sector);
+
+enum class HddGeometryStatus {
+	Detected,
+	// The image could not be opened or its first sector not read.
+	UnreadableImage,
+	// The image was read but DetectHddGeometry() found no geometry.
+	UnknownGeometry,
+};
+
+struct HddGeometryProbe {
+	HddGeometryStatus status = HddGeometryStatus::UnreadableImage;
+	HddGeometry geometry     = {};
+};
+
+// Reads what DetectHddGeometry() needs from an image file. The image is
+// opened like a mount would open it, so is_readonly flips to true when the
+// host only grants read access.
+HddGeometryProbe ProbeHddImageGeometry(const std::string& image_path,
+                                       bool& is_readonly);
 
 // Struct to hold all parameters required for a mount operation
 struct MountParameters {

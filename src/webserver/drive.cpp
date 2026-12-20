@@ -9,15 +9,22 @@
 #include "config/setup.h"
 #include "dos/dos.h"
 #include "dos/drives.h"
+#include "dos/programs/mount.h"
 #include "dos/programs/mount_policy.h"
 #include "ints/bios_disk.h"
 #include "misc/cross.h"
+#include "misc/support.h"
 
 #include "libs/json/json.h"
 
+#include <algorithm>
+#include <array>
 #include <cassert>
 #include <cctype>
+#include <cstdio>
 #include <filesystem>
+#include <limits>
+#include <span>
 #include <sys/stat.h>
 #include <system_error>
 
@@ -65,6 +72,10 @@ InstallFailure DescribeInstallFailure(const DriveInstallResult result)
 		return {httplib::StatusCode::InternalServerError_500,
 		        "mount_failed",
 		        "Failed to mount image"};
+	case DriveInstallResult::UnknownGeometry:
+		return {httplib::StatusCode::BadRequest_400,
+		        "unknown_geometry",
+		        "Cannot determine the disk geometry of this hard disk image"};
 	}
 	return {httplib::StatusCode::InternalServerError_500, "unknown", "Unknown error"};
 }
@@ -77,7 +88,109 @@ bool IsVirtualDrive(const int drive_index)
 	return drive && drive->GetType() == DosDriveType::Virtual;
 }
 
+// Reads `buffer.size()` bytes at `offset`; false on a short file or any
+// I/O error.
+bool ReadAt(FILE* file, const int64_t offset, const std::span<uint8_t> buffer)
+{
+	return cross_fseeko(file, offset, SEEK_SET) == 0 &&
+	       fread(buffer.data(), sizeof(uint8_t), buffer.size(), file) ==
+	               buffer.size();
+}
+
+bool HasIso9660Descriptor(FILE* file)
+{
+	// ECMA-119 section 8.1: the volume descriptors start at sector 16 and
+	// carry the standard identifier "CD001" after a one-byte type.
+	constexpr int64_t IdentifierOffset          = 16 * 2048 + 1;
+	constexpr std::array<uint8_t, 5> Identifier = {'C', 'D', '0', '0', '1'};
+
+	std::array<uint8_t, 5> buffer = {};
+	return ReadAt(file, IdentifierOffset, buffer) && buffer == Identifier;
+}
+
+bool HasFatBootSignature(FILE* file)
+{
+	constexpr int64_t SignatureOffset = 510;
+
+	std::array<uint8_t, 2> buffer = {};
+	return ReadAt(file, SignatureOffset, buffer) && buffer[0] == 0x55 &&
+	       buffer[1] == 0xaa;
+}
+
+struct FatGeometry {
+	DriveInstallResult result  = DriveInstallResult::Ok;
+	uint32_t sectors_per_track = 0;
+	uint32_t heads             = 0;
+	uint32_t cylinders         = 0;
+};
+
+// Zero geometry for floppies, which fatDrive sizes itself from the image
+// size. Hard disk images get what IMGMOUNT would detect; the result is
+// ImageRejected or UnknownGeometry when that fails.
+FatGeometry FindFatGeometry(const std::string& image_path)
+{
+	// The size above which fatDrive takes an image for a hard disk and
+	// uses the geometry it is given.
+	constexpr auto LargestFloppyKb = 2880;
+
+	std::error_code ec    = {};
+	const auto size_bytes = std::filesystem::file_size(image_path, ec);
+	if (ec) {
+		return {DriveInstallResult::ImageRejected, 0, 0, 0};
+	}
+	if (size_bytes / 1024 <= LargestFloppyKb) {
+		return {};
+	}
+
+	auto is_readonly = true;
+	const auto probe = ProbeHddImageGeometry(image_path, is_readonly);
+	switch (probe.status) {
+	case HddGeometryStatus::Detected: break;
+	case HddGeometryStatus::UnreadableImage:
+		return {DriveInstallResult::ImageRejected, 0, 0, 0};
+	case HddGeometryStatus::UnknownGeometry:
+		return {DriveInstallResult::UnknownGeometry, 0, 0, 0};
+	}
+	if (probe.geometry.cylinders > std::numeric_limits<uint32_t>::max()) {
+		return {DriveInstallResult::UnknownGeometry, 0, 0, 0};
+	}
+	return {DriveInstallResult::Ok,
+	        static_cast<uint32_t>(probe.geometry.sectors_per_track),
+	        static_cast<uint32_t>(probe.geometry.heads),
+	        static_cast<uint32_t>(probe.geometry.cylinders)};
+}
+
 } // namespace
+
+bool IsCdRomImage(const std::filesystem::path& image_path)
+{
+	auto extension = image_path.extension().string();
+	std::ranges::transform(extension, extension.begin(), [](const unsigned char c) {
+		return static_cast<char>(std::tolower(c));
+	});
+	constexpr std::array<std::string_view, 4> CdRomExtensions = {".iso",
+	                                                             ".cue",
+	                                                             ".mds",
+	                                                             ".ccd"};
+	if (std::ranges::find(CdRomExtensions, extension) != CdRomExtensions.end()) {
+		return true;
+	}
+
+	// Raw CD dumps and plain FAT images both go by .bin. A raw dump keeps
+	// its volume descriptor at an offset that depends on the sector
+	// format, so for .bin the lack of a FAT boot signature decides.
+	const auto is_bin = (extension == ".bin");
+
+	const auto file = make_fopen(image_path.string().c_str(), "rb");
+	if (!file) {
+		return is_bin;
+	}
+	// Hybrid images carry both; those still mount as FAT.
+	if (HasFatBootSignature(file.get())) {
+		return false;
+	}
+	return is_bin || HasIso9660Descriptor(file.get());
+}
 
 DriveInstallResult InstallDrive(const int drive_index,
                                 const std::shared_ptr<DOS_Drive>& new_drive)
@@ -126,17 +239,19 @@ DriveInstallResult InstallFatImage(const int drive_index,
 		return DriveInstallResult::VirtualDrive;
 	}
 
-	// Geometry is left at zero. For floppies the constructor derives it
-	// from the image size; hard disk images get no CHS geometry here,
-	// unlike IMGMOUNT, which works it out from the image size.
-	const auto new_drive = std::make_shared<fatDrive>(image_path.c_str(),
-	                                                  512,
-	                                                  0,
-	                                                  0,
-	                                                  0,
-	                                                  is_floppy ? MediaId::Floppy1_44MB
-	                                                            : MediaId::HardDisk,
-	                                                  true);
+	const auto geometry = FindFatGeometry(image_path);
+	if (geometry.result != DriveInstallResult::Ok) {
+		return geometry.result;
+	}
+
+	const auto new_drive = std::make_shared<fatDrive>(
+	        image_path.c_str(),
+	        512,
+	        geometry.sectors_per_track,
+	        geometry.heads,
+	        geometry.cylinders,
+	        is_floppy ? MediaId::Floppy1_44MB : MediaId::HardDisk,
+	        true);
 
 	if (!new_drive->created_successfully) {
 		return DriveInstallResult::ImageRejected;
@@ -203,6 +318,13 @@ void DriveSwapCommand::Execute()
 	if (stat(resolved.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
 		file_not_found = true;
 		error          = "File not found";
+		return;
+	}
+
+	if (IsCdRomImage(verdict.resolved)) {
+		unsupported_image = true;
+		error = "CD-ROM images cannot be swapped in, only FAT floppy and hard disk images";
+		LOG_WARNING("DRIVE-SWAP: Blocked - CD-ROM image");
 		return;
 	}
 
@@ -288,6 +410,9 @@ void DriveSwapCommand::Post(const Request& req, Response& res)
 		} else if (cmd.file_not_found) {
 			res.status        = httplib::StatusCode::NotFound_404;
 			err["error_code"] = "file_not_found";
+		} else if (cmd.unsupported_image) {
+			res.status        = httplib::StatusCode::BadRequest_400;
+			err["error_code"] = "unsupported_image_type";
 		} else if (cmd.invalid_drive) {
 			res.status        = httplib::StatusCode::BadRequest_400;
 			err["error_code"] = "invalid_drive_letter";

@@ -5,15 +5,23 @@
 #include "webserver/drive.h"
 
 #include <algorithm>
+#include <array>
+#include <cstdint>
 #include <cstdio>
 #include <fstream>
 #include <memory>
 #include <random>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 #include <gtest/gtest.h>
 
 #include "dos/dos.h"
 #include "dos/drives.h"
+#include "dos/programs/mount.h"
 #include "dosbox_test_fixture.h"
 #include "hardware/memory.h"
 #include "ints/bios_disk.h"
@@ -421,6 +429,126 @@ TEST(MountHandlersGetDirectories, RejectsPathThatIsARegularFileNotADirectory)
 	EXPECT_EQ(j.at("error_code").get<std::string>(), "not_a_directory");
 }
 
+constexpr int64_t SectorSize = 512;
+using Sector                 = std::array<uint8_t, SectorSize>;
+
+// Six cylinders of 16 heads and 63 sectors: past the 2880 KB above which
+// fatDrive takes an image for a hard disk.
+constexpr int64_t SmallHddSectors = 6 * 16 * 63;
+
+void PutLe16(Sector& sector, const size_t offset, const uint16_t value)
+{
+	sector.at(offset)     = static_cast<uint8_t>(value & 0xff);
+	sector.at(offset + 1) = static_cast<uint8_t>(value >> 8);
+}
+
+void PutLe32(Sector& sector, const size_t offset, const uint32_t value)
+{
+	PutLe16(sector, offset, static_cast<uint16_t>(value & 0xffff));
+	PutLe16(sector, offset + 2, static_cast<uint16_t>(value >> 16));
+}
+
+Sector SignedSector()
+{
+	Sector sector  = {};
+	sector.at(510) = 0x55;
+	sector.at(511) = 0xaa;
+	return sector;
+}
+
+constexpr uint32_t PartitionStart = 63;
+
+// Master boot record with one FAT12 partition right after the first track.
+Sector MakeMbr(const int64_t num_sectors)
+{
+	constexpr size_t FirstEntry = 446;
+	auto mbr                    = SignedSector();
+	mbr.at(FirstEntry + 4)      = 0x01;
+	PutLe32(mbr, FirstEntry + 8, PartitionStart);
+	PutLe32(mbr, FirstEntry + 12, static_cast<uint32_t>(num_sectors) - PartitionStart);
+	return mbr;
+}
+
+// FAT12 boot sector with a BIOS parameter block for 16 heads and 63 sectors
+// per track.
+Sector MakeFatBootSector(const int64_t num_sectors)
+{
+	auto boot  = SignedSector();
+	boot.at(0) = 0xeb;
+	boot.at(1) = 0x3c;
+	boot.at(2) = 0x90;
+	PutLe16(boot, 11, 512);
+	boot.at(13) = 4;
+	PutLe16(boot, 14, 1);
+	boot.at(16) = 2;
+	PutLe16(boot, 17, 512);
+	PutLe16(boot, 19, static_cast<uint16_t>(num_sectors - PartitionStart));
+	boot.at(21) = 0xf8;
+	PutLe16(boot, 22, 6);
+	PutLe16(boot, 24, 63);
+	PutLe16(boot, 26, 16);
+	PutLe32(boot, 28, PartitionStart);
+	return boot;
+}
+
+// -- DetectHddGeometry --
+
+TEST(DetectHddGeometryTest, WholeCylindersWithBootSignatureGiveGeometry)
+{
+	const auto geometry = DetectHddGeometry(SmallHddSectors, SignedSector());
+
+	ASSERT_TRUE(geometry.has_value());
+	EXPECT_EQ(geometry->bytes_per_sector, 512);
+	EXPECT_EQ(geometry->sectors_per_track, 63);
+	EXPECT_EQ(geometry->heads, 16);
+	EXPECT_EQ(geometry->cylinders, 6);
+}
+
+TEST(DetectHddGeometryTest, MissingBootSignatureGivesNone)
+{
+	EXPECT_FALSE(DetectHddGeometry(SmallHddSectors, Sector{}).has_value());
+
+	auto half_signed    = SignedSector();
+	half_signed.at(511) = 0;
+	EXPECT_FALSE(DetectHddGeometry(SmallHddSectors, half_signed).has_value());
+}
+
+TEST(DetectHddGeometryTest, PartialCylinderGivesNone)
+{
+	EXPECT_FALSE(
+	        DetectHddGeometry(SmallHddSectors + 1, SignedSector()).has_value());
+	EXPECT_FALSE(
+	        DetectHddGeometry(SmallHddSectors - 1, SignedSector()).has_value());
+}
+
+TEST(DetectHddGeometryTest, EmptyOrNegativeSizeGivesNone)
+{
+	EXPECT_FALSE(DetectHddGeometry(0, SignedSector()).has_value());
+	EXPECT_FALSE(DetectHddGeometry(-1008, SignedSector()).has_value());
+	EXPECT_FALSE(DetectHddGeometry(INT64_MIN, SignedSector()).has_value());
+}
+
+// The signature offsets must not be read from a buffer that does not
+// reach them.
+TEST(DetectHddGeometryTest, ShortFirstSectorGivesNone)
+{
+	const auto sector = SignedSector();
+	const auto span   = std::span<const uint8_t>(sector);
+
+	EXPECT_FALSE(DetectHddGeometry(SmallHddSectors, span.first(511)).has_value());
+	EXPECT_FALSE(DetectHddGeometry(SmallHddSectors, span.first(0)).has_value());
+}
+
+TEST(DetectHddGeometryTest, HugeImageDoesNotOverflow)
+{
+	constexpr int64_t Cylinders = int64_t{1} << 40;
+
+	const auto geometry = DetectHddGeometry(Cylinders * 16 * 63, SignedSector());
+
+	ASSERT_TRUE(geometry.has_value());
+	EXPECT_EQ(geometry->cylinders, Cylinders);
+}
+
 // -- DriveMountCommand::Post: HTTP-level request handling --
 //
 // Only the branches that respond before DriveMountCommand is constructed
@@ -508,6 +636,7 @@ class DriveInstallTest : public DOSBoxTestFixture {
 protected:
 	std::string host_dir                    = {};
 	std::shared_ptr<RefusingDrive> refusing = {};
+	std::vector<fs::path> image_files       = {};
 
 	void SetUp() override
 	{
@@ -529,7 +658,32 @@ protected:
 			}
 		}
 		imageDiskList.at(BiosHddDriveIndex) = nullptr;
+		// Only now: an open image cannot be deleted on Windows.
+		for (const auto& image_file : image_files) {
+			std::error_code ec = {};
+			fs::remove(image_file, ec);
+		}
 		DOSBoxTestFixture::TearDown();
+	}
+
+	// Writes an image of num_sectors sectors holding the given sectors
+	// and zeros elsewhere. Empty path when the file cannot be written.
+	std::string WriteImage(const std::string& name, const int64_t num_sectors,
+	                       const std::vector<std::pair<int64_t, Sector>>& sectors)
+	{
+		const auto path = fs::path(host_dir) / name;
+		image_files.push_back(path);
+
+		std::ofstream file(path, std::ios::binary | std::ios::trunc);
+		for (const auto& [index, sector] : sectors) {
+			file.seekp(index * SectorSize);
+			file.write(reinterpret_cast<const char*>(sector.data()),
+			           SectorSize);
+		}
+		file.seekp(num_sectors * SectorSize - 1);
+		file.put('\0');
+		file.close();
+		return file.good() ? path.string() : std::string();
 	}
 
 	std::shared_ptr<localDrive> MakeLocalDrive() const
@@ -687,6 +841,174 @@ TEST_F(DriveInstallTest, RejectedImageLeavesTheOldDriveInPlace)
 	ASSERT_EQ(images.size(), 1u);
 	EXPECT_EQ(images.front(), old_drive);
 	EXPECT_EQ(MediaByteInTable(TestDriveIndex), MediaId::HardDisk);
+}
+
+TEST_F(DriveInstallTest, ProbeReportsAMissingImageAsUnreadable)
+{
+	auto is_readonly = true;
+	const auto probe = ProbeHddImageGeometry(host_dir + "drive_install_test_missing.img",
+	                                         is_readonly);
+
+	EXPECT_EQ(probe.status, HddGeometryStatus::UnreadableImage);
+}
+
+TEST_F(DriveInstallTest, ProbeReportsATruncatedFirstSectorAsUnreadable)
+{
+	const auto path = fs::path(host_dir) / "drive_install_test_tiny.img";
+	image_files.push_back(path);
+	std::ofstream(path, std::ios::binary) << "tiny";
+
+	auto is_readonly = true;
+	const auto probe = ProbeHddImageGeometry(path.string(), is_readonly);
+
+	EXPECT_EQ(probe.status, HddGeometryStatus::UnreadableImage);
+}
+
+TEST_F(DriveInstallTest, ProbeDetectsGeometryFromTheImageFile)
+{
+	const auto image = WriteImage("drive_install_test_probe.img",
+	                              SmallHddSectors,
+	                              {
+	                                      {0, MakeMbr(SmallHddSectors)}
+        });
+	if (image.empty()) {
+		GTEST_SKIP() << "temporary file creation not permitted in this environment";
+	}
+
+	auto is_readonly = true;
+	const auto probe = ProbeHddImageGeometry(image, is_readonly);
+
+	ASSERT_EQ(probe.status, HddGeometryStatus::Detected);
+	EXPECT_EQ(probe.geometry.cylinders, 6);
+	EXPECT_EQ(probe.geometry.heads, 16);
+	EXPECT_EQ(probe.geometry.sectors_per_track, 63);
+}
+
+// Without geometry the BIOS disk would answer INT 13h with zero heads and
+// sectors, so the image is refused and the letter left alone.
+TEST_F(DriveInstallTest, HardDiskImageWithoutGeometryLeavesTheOldDriveInPlace)
+{
+	const auto old_drive = MakeLocalDrive();
+	ASSERT_EQ(InstallDrive(BiosHddDriveIndex, old_drive), DriveInstallResult::Ok);
+
+	const auto partial_cylinder = WriteImage("drive_install_test_partial.img",
+	                                         SmallHddSectors + 1,
+	                                         {
+	                                                 {0, MakeMbr(SmallHddSectors)}
+        });
+	const auto unsigned_image = WriteImage("drive_install_test_unsigned.img",
+	                                       SmallHddSectors,
+	                                       {});
+	if (partial_cylinder.empty() || unsigned_image.empty()) {
+		GTEST_SKIP() << "temporary file creation not permitted in this environment";
+	}
+
+	EXPECT_EQ(InstallFatImage(BiosHddDriveIndex, partial_cylinder, false),
+	          DriveInstallResult::UnknownGeometry);
+	EXPECT_EQ(InstallFatImage(BiosHddDriveIndex, unsigned_image, false),
+	          DriveInstallResult::UnknownGeometry);
+
+	EXPECT_EQ(Drives.at(BiosHddDriveIndex), old_drive);
+	EXPECT_EQ(imageDiskList.at(BiosHddDriveIndex), nullptr);
+}
+
+TEST_F(DriveInstallTest, HardDiskImageGetsDetectedGeometry)
+{
+	const auto image = WriteImage("drive_install_test_hdd.img",
+	                              SmallHddSectors,
+	                              {
+	                                      {             0,MakeMbr(SmallHddSectors)                                                        },
+	                                      {PartitionStart,
+					       MakeFatBootSector(SmallHddSectors)}
+        });
+	if (image.empty()) {
+		GTEST_SKIP() << "temporary file creation not permitted in this environment";
+	}
+
+	ASSERT_EQ(InstallFatImage(BiosHddDriveIndex, image, false),
+	          DriveInstallResult::Ok);
+
+	const auto disk = imageDiskList.at(BiosHddDriveIndex);
+	ASSERT_NE(disk, nullptr);
+	EXPECT_TRUE(disk->hardDrive);
+
+	uint32_t heads       = 0;
+	uint32_t cylinders   = 0;
+	uint32_t sectors     = 0;
+	uint32_t sector_size = 0;
+	disk->Get_Geometry(&heads, &cylinders, &sectors, &sector_size);
+	EXPECT_EQ(heads, 16u);
+	EXPECT_EQ(cylinders, 6u);
+	EXPECT_EQ(sectors, 63u);
+	EXPECT_EQ(sector_size, 512u);
+}
+
+// -- IsCdRomImage --
+
+// By extension alone, so the file need not exist or be opened.
+TEST_F(DriveInstallTest, CdRomExtensionsAreRecognisedInAnyCase)
+{
+	for (const auto name :
+	     {"game.iso", "GAME.ISO", "game.cue", "game.Bin", "game.mds", "game.ccd"}) {
+		EXPECT_TRUE(IsCdRomImage(fs::path(host_dir) / name)) << name;
+	}
+	for (const auto name :
+	     {"game.img", "game.ima", "game.vhd", "iso", "game.iso.img", "game"}) {
+		EXPECT_FALSE(IsCdRomImage(fs::path(host_dir) / name)) << name;
+	}
+}
+
+TEST_F(DriveInstallTest, Iso9660ContentIsRecognisedWhateverTheExtension)
+{
+	// ECMA-119 section 8.1: "CD001" one byte into sector 16 of 2048 bytes.
+	Sector descriptor = {};
+	std::ranges::copy(std::string_view("CD001"), descriptor.begin() + 1);
+	constexpr int64_t DescriptorSector = 16 * 2048 / SectorSize;
+
+	const auto iso    = WriteImage("drive_install_test_iso.img",
+	                               SmallHddSectors,
+	                               {
+	                                       {DescriptorSector, descriptor}
+        });
+	const auto hybrid = WriteImage("drive_install_test_hybrid.img",
+	                               SmallHddSectors,
+	                               {
+	                                       {               0, SignedSector()},
+	                                       {DescriptorSector,     descriptor}
+        });
+	const auto fat    = WriteImage("drive_install_test_fat.img",
+	                               SmallHddSectors,
+	                               {
+	                                       {0, SignedSector()}
+        });
+	const auto too_short = WriteImage("drive_install_test_short.img", 1, {});
+	if (iso.empty() || hybrid.empty() || fat.empty() || too_short.empty()) {
+		GTEST_SKIP() << "temporary file creation not permitted in this environment";
+	}
+
+	EXPECT_TRUE(IsCdRomImage(iso));
+	EXPECT_FALSE(IsCdRomImage(hybrid));
+	EXPECT_FALSE(IsCdRomImage(fat));
+	EXPECT_FALSE(IsCdRomImage(too_short));
+}
+
+// .bin is used for raw CD dumps and for plain FAT images alike.
+TEST_F(DriveInstallTest, BinFileIsCdRomUnlessItHasFatBootSignature)
+{
+	const auto raw_cd = WriteImage("drive_install_test_raw.bin",
+	                               SmallHddSectors,
+	                               {});
+	const auto fat    = WriteImage("drive_install_test_fat.bin",
+	                               SmallHddSectors,
+	                               {
+	                                       {0, SignedSector()}
+        });
+	if (raw_cd.empty() || fat.empty()) {
+		GTEST_SKIP() << "temporary file creation not permitted in this environment";
+	}
+
+	EXPECT_TRUE(IsCdRomImage(raw_cd));
+	EXPECT_FALSE(IsCdRomImage(fat));
 }
 
 } // namespace

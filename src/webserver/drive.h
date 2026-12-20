@@ -37,7 +37,18 @@ enum class DriveInstallResult {
 	UnmountRefused,
 	// The image file did not yield a usable FAT drive.
 	ImageRejected,
+	// A hard disk image whose CHS geometry cannot be worked out, the
+	// same images IMGMOUNT refuses without an explicit geometry.
+	UnknownGeometry,
 };
+
+// True for CD-ROM images: .iso, .cue, .mds and .ccd files, and any file with
+// an ISO 9660 volume descriptor but no FAT boot signature. A .bin file is one
+// unless it has a FAT boot signature. The mount policy lets these through as
+// disk images, but only a FAT drive can be swapped in.
+//
+// Exposed for testing.
+bool IsCdRomImage(const std::filesystem::path& image_path);
 
 // Puts new_drive on a drive letter (0 = A:). Emulation thread only. An
 // occupied letter is released first, the way MOUNT -u does it: MSCDEX and
@@ -55,7 +66,8 @@ DriveInstallResult InstallDrive(int drive_index,
 // Opens image_path as a read-only FAT drive and installs it with
 // InstallDrive(), then does IMGMOUNT's BIOS bookkeeping (INT 13h disk slot,
 // disk parameter table). The drive is built before the old one is released,
-// so a bad image leaves the letter untouched.
+// so a bad image leaves the letter untouched. Hard disk images get the CHS
+// geometry IMGMOUNT would detect for them.
 //
 // Exposed for testing.
 DriveInstallResult InstallFatImage(int drive_index,
@@ -79,6 +91,7 @@ private:
 	DenyReason deny_reason            = DenyReason::None;
 	bool file_not_found               = false;
 	bool invalid_drive                = false;
+	bool unsupported_image            = false;
 	DriveInstallResult install_result = DriveInstallResult::Ok;
 };
 
