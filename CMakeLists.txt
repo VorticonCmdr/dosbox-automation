@@ -27,6 +27,18 @@ project(dosbox-automation
 
 set(DOSBOX_VERSION ${PROJECT_VERSION}-vc1)
 
+# The version scheme is <upstream base>-vc<release>, and the upstream base is
+# written without a zero patch level: 0.84-vc1, not 0.84.0-vc1. The set() line
+# above keeps its shape because scripts/ci/get-version.sh and
+# scripts/tools/set-version.py parse it.
+if (PROJECT_VERSION_PATCH EQUAL 0)
+  string(REPLACE
+    "${PROJECT_VERSION}"
+    "${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}"
+    DOSBOX_VERSION "${DOSBOX_VERSION}"
+  )
+endif()
+
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
