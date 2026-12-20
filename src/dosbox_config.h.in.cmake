@@ -4,7 +4,7 @@
 #ifndef DOSBOX_DOSBOX_CONFIG_H
 #define DOSBOX_DOSBOX_CONFIG_H
 
-// Current version without 'v' prefix (e.g., 0.84.0-vc1)
+// Current version without 'v' prefix (e.g., 0.84-vc1)
 #define DOSBOX_VERSION "${DOSBOX_VERSION}"
 
 #define DOSBOX_VERSION_SHORT "${PROJECT_VERSION_MAJOR}.${PROJECT_VERSION_MINOR}"

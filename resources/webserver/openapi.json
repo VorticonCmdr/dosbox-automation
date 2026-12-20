@@ -3,7 +3,7 @@
   "info": {
     "title": "dosbox-automation control API",
     "version": "0.84-vc1",
-    "description": "REST API for programmatic control of dosbox-automation. Automate installations, drive games, capture frames, and record or replay input.\n\nThe API is intended for local automation. By default the server binds to 127.0.0.1 and is not designed to be exposed to untrusted networks. Every endpoint under /api/v1 requires a bearer token by default; the documentation assets (this page, the landing page, openapi.json) are served without a token so the docs are browsable. Use the Authorize button to paste your token before running a request. Authentication can be disabled entirely for local development (webserver_require_auth=false, loopback binds only) - see the security scheme description.\n\nAll endpoints read or write internal state atomically between emulated CPU steps. They never run during native DOS functions or interrupts, so the internal data structures are always consistent.",
+    "description": "REST API for programmatic control of dosbox-automation. Automate installations, drive games, capture frames, and record or replay input.\n\nThe API is intended for local automation. By default the server binds to 127.0.0.1 and is not designed to be exposed to untrusted networks. Every endpoint under /api/v1 requires a bearer token by default; the documentation assets (this page, the landing page, openapi.json) are served without a token so the docs are browsable. Use the Authorize button to paste your token before running a request. Authentication can be disabled entirely for local development (webserver_require_auth=false, loopback binds only) - see the security scheme description. With or without a token, requests whose Host header is not the bind address or a localhost name, and requests a browser sends from another origin, are refused with 403; the security scheme description has the exact rule.\n\nAll endpoints read or write internal state atomically between emulated CPU steps. They never run during native DOS functions or interrupts, so the internal data structures are always consistent.\n\nNumeric fields in JSON request bodies on the memory, batch, freeze, cpu and port routes must be JSON integers inside the documented range. Floats (2.0 and 1e3 included), booleans, strings and out-of-range numbers get a 400; nothing is rounded, truncated or wrapped.\n\nOnce the emulator starts shutting down, every request, whatever the route, is answered with 503 and error_code `shutting_down` (see the ShuttingDown response).",
     "license": {
       "name": "GPL-2.0-or-later"
     }
@@ -85,6 +85,7 @@
         ],
         "summary": "Overall emulator status",
         "operationId": "getStatus",
+        "description": "Answers without waiting on the emulation thread, so it still responds when emulation is stalled.",
         "responses": {
           "200": {
             "description": "Current status.",
@@ -99,13 +100,23 @@
                   "is_booted": false,
                   "is_shell": true,
                   "program": "COMMAND",
-                  "canonical_name": "COMMAND.COM"
+                  "canonical_name": "COMMAND.COM",
+                  "last_tick_ms_ago": 3,
+                  "frame": 1520,
+                  "emulation": "running",
+                  "busy": false
                 }
               }
             }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "$ref": "#/components/responses/Forbidden"
+          },
+          "503": {
+            "$ref": "#/components/responses/ShuttingDown"
           }
         }
       }
@@ -145,23 +156,46 @@
         "tags": [
           "Status"
         ],
-        "summary": "DOSBox version and capability features",
+        "summary": "Engine identity, capabilities and limits",
         "operationId": "getInfo",
-        "description": "Returns the version string and a map of feature flags indicating which API groups are available. MCP clients use this to discover capabilities before calling endpoints.",
+        "description": "Returns the engine name and version, the per-group capability states with their limits, server-wide limits, and the identity of this running instance. MCP clients use this to discover capabilities before calling endpoints. `features` is the older boolean view of `capabilities`: true when a group's state is `on` or `degraded`.",
         "responses": {
           "200": {
-            "description": "Version and features.",
+            "description": "Engine identity, capabilities and instance details.",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
+                  "required": [
+                    "name",
+                    "mcp_protocol",
+                    "version",
+                    "features",
+                    "capabilities",
+                    "limits",
+                    "instance_id",
+                    "pid",
+                    "started_at_unix",
+                    "uptime_ms"
+                  ],
                   "properties": {
-                    "version": {
+                    "name": {
                       "type": "string"
+                    },
+                    "mcp_protocol": {
+                      "type": "string",
+                      "description": "Highest dosbox-mcp wire protocol minor this build implements, as major.minor."
+                    },
+                    "version": {
+                      "type": "string",
+                      "description": "Version followed by the build's Git hash in parentheses."
                     },
                     "features": {
                       "type": "object",
-                      "description": "Feature flags for API capability discovery.",
+                      "description": "One boolean per capability group.",
+                      "additionalProperties": {
+                        "type": "boolean"
+                      },
                       "properties": {
                         "memory": {
                           "type": "boolean"
@@ -183,13 +217,121 @@
                         },
                         "debugger": {
                           "type": "boolean"
+                        },
+                        "debug_call": {
+                          "type": "boolean"
+                        },
+                        "script": {
+                          "type": "boolean"
+                        },
+                        "disassemble": {
+                          "type": "boolean"
+                        },
+                        "backtrace": {
+                          "type": "boolean"
+                        },
+                        "drive": {
+                          "type": "boolean"
+                        },
+                        "capture": {
+                          "type": "boolean"
+                        },
+                        "wait": {
+                          "type": "boolean"
+                        },
+                        "batch": {
+                          "type": "boolean"
                         }
                       }
+                    },
+                    "capabilities": {
+                      "type": "object",
+                      "description": "State, reason and limits per API group.",
+                      "additionalProperties": {
+                        "$ref": "#/components/schemas/Capability"
+                      },
+                      "properties": {
+                        "memory": {
+                          "$ref": "#/components/schemas/Capability"
+                        },
+                        "input": {
+                          "$ref": "#/components/schemas/Capability"
+                        },
+                        "cpu_registers": {
+                          "$ref": "#/components/schemas/Capability"
+                        },
+                        "cpu_control": {
+                          "$ref": "#/components/schemas/Capability"
+                        },
+                        "port_io": {
+                          "$ref": "#/components/schemas/Capability"
+                        },
+                        "freeze": {
+                          "$ref": "#/components/schemas/Capability"
+                        },
+                        "debugger": {
+                          "$ref": "#/components/schemas/Capability"
+                        },
+                        "debug_call": {
+                          "$ref": "#/components/schemas/Capability"
+                        },
+                        "script": {
+                          "$ref": "#/components/schemas/Capability"
+                        },
+                        "disassemble": {
+                          "$ref": "#/components/schemas/Capability"
+                        },
+                        "backtrace": {
+                          "$ref": "#/components/schemas/Capability"
+                        },
+                        "drive": {
+                          "$ref": "#/components/schemas/Capability"
+                        },
+                        "capture": {
+                          "$ref": "#/components/schemas/Capability"
+                        },
+                        "wait": {
+                          "$ref": "#/components/schemas/Capability"
+                        },
+                        "batch": {
+                          "$ref": "#/components/schemas/Capability"
+                        }
+                      }
+                    },
+                    "limits": {
+                      "type": "object",
+                      "description": "Limits that apply to every group.",
+                      "properties": {
+                        "max_request_body_bytes": {
+                          "type": "integer"
+                        },
+                        "bridge_default_timeout_ms": {
+                          "type": "integer"
+                        }
+                      }
+                    },
+                    "instance_id": {
+                      "type": "string",
+                      "description": "32 hex characters, generated at webserver start."
+                    },
+                    "pid": {
+                      "type": "integer",
+                      "description": "Process ID of the emulator."
+                    },
+                    "started_at_unix": {
+                      "type": "integer",
+                      "description": "Webserver start time in seconds since the Unix epoch."
+                    },
+                    "uptime_ms": {
+                      "type": "integer",
+                      "description": "Milliseconds since the webserver started."
                     }
                   }
                 },
                 "example": {
-                  "version": "dosbox-automation 0.84-vc1",
+                  "name": "dosbox-automation",
+                  "mcp_protocol": "1.15",
+                  "version": "0.84-vc1 (abc12)",
                   "features": {
                     "memory": true,
                     "input": true,
@@ -197,8 +339,42 @@
                     "cpu_control": true,
                     "port_io": true,
                     "freeze": true,
-                    "debugger": false
-                  }
+                    "debugger": true,
+                    "debug_call": true,
+                    "script": true,
+                    "disassemble": true,
+                    "backtrace": true,
+                    "drive": true,
+                    "capture": true,
+                    "wait": true,
+                    "batch": true
+                  },
+                  "capabilities": {
+                    "freeze": {
+                      "state": "on",
+                      "reason": "always available",
+                      "limits": {
+                        "max_entries": 256
+                      }
+                    },
+                    "debugger": {
+                      "state": "degraded",
+                      "reason": "memory breakpoints unavailable (needs a heavy-debugger build); execute/interrupt breakpoints fire normally on the normal core",
+                      "limits": {
+                        "built": true,
+                        "heavy_debugger_built": false,
+                        "effective_core": "normal"
+                      }
+                    }
+                  },
+                  "limits": {
+                    "max_request_body_bytes": 10485760,
+                    "bridge_default_timeout_ms": 250
+                  },
+                  "instance_id": "3f9c1e0a7b2d4c5e8f6a0b1c2d3e4f50",
+                  "pid": 12345,
+                  "started_at_unix": 1797800000,
+                  "uptime_ms": 4210
                 }
               }
             }
@@ -543,20 +719,44 @@
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
-          "503": {
-            "description": "Allocation failed - either no free block was large enough, or the allocation registry (mem_allocations) is already at its entry cap.",
+          "409": {
+            "description": "The DOS allocator was not run. error_code is `mcb_chain_corrupt` when the guest's MCB chain is not well formed, or `umb_unavailable` when area UMA was asked for and the machine has no upper memory blocks. retryable is false.",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "area UMA is not available: this machine has no upper memory blocks",
+                  "error_code": "umb_unavailable",
+                  "retryable": false
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Allocation failed. error_code is `insufficient_memory` when no free block was large enough, or `registry_full` when the allocation registry (GET /memory/allocations) is at its entry cap. retryable is false.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "insufficient free memory for this allocation",
+                  "error_code": "insufficient_memory",
+                  "retryable": false
                 }
               }
             }
           }
-        }
+        },
+        "description": "Allocates a block from conventional memory, the upper memory area or the XMS page pool. CONV and UMA blocks come from the DOS allocator and are then handed to the system (MCB owner 0x0008), so they are not released when the running program exits. Every block lives until POST /memory/free releases it or the guest frees it itself."
       }
     },
     "/api/v1/memory/free": {
@@ -578,7 +778,9 @@
                 "properties": {
                   "addr": {
                     "type": "integer",
-                    "description": "Physical address."
+                    "description": "Physical address, as returned by memory/allocate.",
+                    "minimum": 0,
+                    "maximum": 4294967295
                   }
                 }
               },
@@ -590,15 +792,51 @@
         },
         "responses": {
           "200": {
-            "description": "Freed."
+            "description": "Freed.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ok"
+                      ]
+                    },
+                    "addr": {
+                      "type": "integer",
+                      "description": "The address that was freed."
+                    }
+                  }
+                },
+                "example": {
+                  "status": "ok",
+                  "addr": 1048576
+                }
+              }
+            }
           },
           "400": {
-            "$ref": "#/components/responses/BadRequest"
+            "description": "Malformed body, or the block could not be freed. error_code is `not_allocated` when addr was not allocated through this API or was already freed, and `owner_changed` when the guest has since freed, resized or overwritten the DOS block (it is then dropped from the registry, not freed). retryable is false.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "addr was not allocated through this API, was already freed, or the engine could not free it",
+                  "error_code": "not_allocated",
+                  "retryable": false
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           }
-        }
+        },
+        "description": "Frees a block that POST /memory/allocate returned. Only addresses this API handed out are accepted."
       }
     },
     "/api/v1/memory/allocations": {
@@ -608,7 +846,7 @@
         ],
         "summary": "Live allocations and free-memory totals",
         "operationId": "getMemoryAllocations",
-        "description": "Lists every allocation memory/allocate has made and not yet freed, plus free-memory totals for conventional, UMB, and XMS. Not part of dos/internals, which exists only to hand out pointers.",
+        "description": "Lists every allocation memory/allocate has made and not yet freed, plus free-memory totals for conventional, UMB, and XMS. Not part of dos/internals, which exists only to hand out pointers. CONV and UMA entries whose block the guest has since freed, resized or overwritten are dropped from the list (the MCB in front of the block must still show the recorded size and owner 0x0008).",
         "responses": {
           "200": {
             "description": "Allocations and free-memory totals.",
@@ -648,7 +886,7 @@
         ],
         "summary": "Read memory at an offset",
         "operationId": "readMemory",
-        "description": "Reads `len` bytes from the given address. Parameters accept hex strings when prefixed with `0x`. The default response is raw binary; send `Accept: application/json` to get the data Base64-encoded in JSON.",
+        "description": "Reads `len` bytes from the given address. Parameters accept hex strings when prefixed with `0x`. The default response is raw binary; send `Accept: application/json` to get the bytes Base64-encoded under `memory.data`, together with the resolved linear address and a register snapshot taken in the same step.",
         "parameters": [
           {
             "$ref": "#/components/parameters/MemoryOffset"
@@ -669,12 +907,30 @@
               },
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "data": {
-                      "type": "string",
-                      "description": "Base64-encoded bytes."
-                    }
+                  "$ref": "#/components/schemas/MemoryRead"
+                },
+                "example": {
+                  "registers": {
+                    "eax": 0,
+                    "ebx": 0,
+                    "ecx": 0,
+                    "edx": 0,
+                    "esi": 0,
+                    "edi": 0,
+                    "esp": 65534,
+                    "ebp": 0,
+                    "eip": 256,
+                    "flags": 514,
+                    "cs": 4660,
+                    "ds": 4660,
+                    "es": 4660,
+                    "ss": 4660,
+                    "fs": 0,
+                    "gs": 0
+                  },
+                  "memory": {
+                    "addr": 1024,
+                    "data": "+AP4AugD6AI="
                   }
                 }
               }
@@ -723,12 +979,30 @@
               },
               "application/json": {
                 "schema": {
-                  "type": "object",
-                  "properties": {
-                    "data": {
-                      "type": "string",
-                      "description": "Base64-encoded bytes."
-                    }
+                  "$ref": "#/components/schemas/MemoryRead"
+                },
+                "example": {
+                  "registers": {
+                    "eax": 0,
+                    "ebx": 0,
+                    "ecx": 0,
+                    "edx": 0,
+                    "esi": 0,
+                    "edi": 0,
+                    "esp": 65534,
+                    "ebp": 0,
+                    "eip": 256,
+                    "flags": 514,
+                    "cs": 4660,
+                    "ds": 4660,
+                    "es": 4660,
+                    "ss": 4660,
+                    "fs": 0,
+                    "gs": 0
+                  },
+                  "memory": {
+                    "addr": 1024,
+                    "data": "+AP4AugD6AI="
                   }
                 }
               }
@@ -753,7 +1027,7 @@
         ],
         "summary": "Write memory at an offset",
         "operationId": "writeMemory",
-        "description": "Writes to the given address. Accepts raw bytes with `Content-Type: application/octet-stream` or a JSON object with a Base64 `data` field. The `If-Match` header (Base64) performs an atomic compare-and-swap and returns 412 when the current bytes do not match.",
+        "description": "Writes to the given address. Accepts raw bytes with `Content-Type: application/octet-stream` or a JSON object with a Base64 `data` field. The `If-Match` header (Base64) performs an atomic compare-and-swap and returns 412 when the current bytes do not match. The Content-Type may carry parameters (`application/json; charset=utf-8`) and is matched case-insensitively; any other media type is 400. Base64 that does not decode, in `data` or in `If-Match`, is 400 as well.",
         "parameters": [
           {
             "$ref": "#/components/parameters/MemoryOffset"
@@ -779,7 +1053,10 @@
                     "type": "string",
                     "description": "Base64-encoded bytes."
                   }
-                }
+                },
+                "required": [
+                  "data"
+                ]
               }
             }
           }
@@ -838,7 +1115,10 @@
                     "type": "string",
                     "description": "Base64-encoded bytes."
                   }
-                }
+                },
+                "required": [
+                  "data"
+                ]
               }
             }
           }
@@ -859,7 +1139,8 @@
           "412": {
             "description": "If-Match precondition failed."
           }
-        }
+        },
+        "description": "Same as PUT /memory/{offset}, with the address given as segment:offset. The Content-Type may carry parameters (`application/json; charset=utf-8`) and is matched case-insensitively; any other media type is 400. Base64 that does not decode, in `data` or in `If-Match`, is 400 as well."
       }
     },
     "/api/v1/input/sequence": {
@@ -869,7 +1150,7 @@
         ],
         "summary": "Inject a sequence of input events",
         "operationId": "postInputSequence",
-        "description": "Returns immediately once the chain is armed (events_scheduled), before any of it has actually dispatched - use GET /input/replay/status to track progress, and DELETE /input/replay to cancel. Events with `t > 0` are scheduled via the PIC timer for cycle-accurate delivery; events carrying a `frame` field are scheduled against the frame counter instead. Returns 400 for unknown key names, event types, or button names, and 409 if a chain of the same kind (PIC-timed or frame-timed) is already running.",
+        "description": "Returns immediately once the chain is armed (events_scheduled), before any of it has actually dispatched - use GET /input/replay/status to track progress, and DELETE /input/replay to cancel. Events with `t > 0` are scheduled via the PIC timer for cycle-accurate delivery; events carrying a `frame` field are scheduled against the frame counter instead. Frame numbers count from the first frame rendered after the chain was armed: `frame: 0` is dispatched on that frame, never on the one in progress when the request arrived. Returns 400 for unknown key names, event types, or button names, for a key event without a string `key`, and for an `x_rel`, `y_rel` or `delta` that is not a number, not finite, or outside -32767..32767. Returns 409 if a chain of the same kind (PIC-timed or frame-timed) is already running.\n\nA chain aborts itself when its next event has waited 5000 ms for keyboard buffer space (capabilities.input.limits.replay_stall_threshold_ms), or when its timer event was lost. The threshold is counted in emulated time, so a pause or a debugger stop does not use it up. A chain that aborts or is cancelled releases the keys and mouse buttons it had pressed and not yet released. A chain that runs to its end leaves down whatever the sequence itself left down.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1204,7 +1485,7 @@
         ],
         "summary": "Capture the current video frame",
         "operationId": "getFrame",
-        "description": "Returns the current frame. The format is chosen by the `format` query parameter or the `Accept` header. The `mode` parameter selects the source: `raw` (default) is the clean emulator framebuffer at native resolution, `rendered` is the post-shader image as shown on screen at window resolution. Neither includes the on-screen automation overlay (OSD). Returns 503 if no frame is available (raw: nothing rendered yet; rendered: nothing is being presented).\n\nThe raw format is a binary header (uint32 width, uint32 height, int32 pitch, uint8 pixel_format, uint16 palette_count) followed by palette data when paletted, then the image data.",
+        "description": "Returns the current frame. The format is chosen by the `format` query parameter or the `Accept` header. The `mode` parameter selects the source: `raw` (default) is the clean emulator framebuffer at native resolution, `rendered` is the post-shader image as shown on screen at window resolution. Neither includes the on-screen automation overlay (OSD). Returns 503 if no frame is available (raw: nothing rendered yet; rendered: nothing is being presented).\n\nThe raw format is a binary header (uint32 width, uint32 height, int32 pitch, uint8 pixel_format, uint16 palette_count) followed by palette data when paletted, then the image data.\n\nAn unknown `format` value is rejected with 400; only `jpeg`, `png` and `raw` exist. Without `format`, `Accept: image/png` or `Accept: application/octet-stream` selects png or raw and anything else gets jpeg, so the response carries `Vary: Accept`.\n\nEvery response carries an `ETag`. It stands for the exact bytes served: the frame (pixels, palette, dimensions and pixel format) together with format, quality or png_level, scale and crop. Send it back in `If-None-Match` on the same request to get a 304 when nothing changed. A tag from one representation never matches another, and none of them equals `frame_hash` from GET /video/frame/info. With `mode=rendered` a frame request waits up to two seconds for the next presented frame.",
         "parameters": [
           {
             "name": "format",
@@ -1217,7 +1498,8 @@
                 "raw"
               ],
               "default": "jpeg"
-            }
+            },
+            "description": "Output format. Any other value is a 400. When omitted the Accept header decides, with jpeg as the fallback."
           },
           {
             "name": "mode",
@@ -1235,18 +1517,106 @@
           {
             "name": "quality",
             "in": "query",
-            "description": "JPEG quality, 1 to 100.",
+            "description": "JPEG quality, 1 to 100. Ignored for png and raw.",
             "schema": {
               "type": "integer",
               "minimum": 1,
               "maximum": 100,
               "default": 98
             }
+          },
+          {
+            "name": "png_level",
+            "in": "query",
+            "description": "PNG compression level, 0 to 9. Only used with format=png; trades encode time for size.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9,
+              "default": 6
+            }
+          },
+          {
+            "name": "scale",
+            "in": "query",
+            "description": "Integer upscale factor for jpeg and png. Not supported with format=raw.",
+            "schema": {
+              "type": "integer",
+              "enum": [
+                1,
+                2,
+                4,
+                8
+              ],
+              "default": 1
+            }
+          },
+          {
+            "name": "crop_x",
+            "in": "query",
+            "description": "Left edge of the crop rectangle in frame pixels. The four crop parameters must be given together.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+            }
+          },
+          {
+            "name": "crop_y",
+            "in": "query",
+            "description": "Top edge of the crop rectangle.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 65535
+            }
+          },
+          {
+            "name": "crop_w",
+            "in": "query",
+            "description": "Crop width. The rectangle must lie inside the frame.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          },
+          {
+            "name": "crop_h",
+            "in": "query",
+            "description": "Crop height.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "description": "ETag from an earlier response. When the frame is unchanged the server answers 304 with no body.",
+            "schema": {
+              "type": "string"
+            }
           }
         ],
         "responses": {
           "200": {
             "description": "Encoded frame.",
+            "headers": {
+              "ETag": {
+                "description": "Quoted 16-digit hex hash of the frame and of the representation served (format, quality or png_level, scale, crop). Not equal to `frame_hash`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Always `Accept`.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "image/jpeg": {
                 "schema": {
@@ -1268,11 +1638,48 @@
               }
             }
           },
+          "304": {
+            "description": "Frame unchanged since the ETag in If-None-Match.",
+            "headers": {
+              "ETag": {
+                "description": "Quoted 16-digit hex hash of the frame and of the representation served (format, quality or png_level, scale, crop). Not equal to `frame_hash`.",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "Vary": {
+                "description": "Always `Accept`.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid parameter: unknown `format`, quality, png_level or scale out of range, scale with format=raw, or a bad crop rectangle.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "format must be 'jpeg', 'png' or 'raw'"
+                }
+              }
+            }
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
           "503": {
-            "description": "No frame available yet."
+            "description": "No frame available yet.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -1284,9 +1691,41 @@
         ],
         "summary": "Frame metadata without image data",
         "operationId": "getFrameInfo",
+        "description": "Metadata for the frame `GET /video/frame` would return, with the same `mode` selection. The `ETag` is specific to this JSON representation: it changes when the frame changes, but it is not `frame_hash` and not the ETag of any /video/frame response.",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "description": "Frame source: the emulator framebuffer or the rendered display.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "raw",
+                "rendered"
+              ],
+              "default": "raw"
+            }
+          },
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "description": "ETag from an earlier response. When the frame is unchanged the server answers 304 with no body.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Frame metadata.",
+            "headers": {
+              "ETag": {
+                "description": "Quoted 16-digit hex hash for this response. Changes with the frame; not equal to `frame_hash`.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -1297,7 +1736,31 @@
                   "height": 400,
                   "pixel_format": "BGRX32_ByteArray",
                   "pitch": 2880,
-                  "is_paletted": false
+                  "is_paletted": false,
+                  "frame_hash": "9a3f0c1d5e7b2a46",
+                  "video_mode": {
+                    "width": 720,
+                    "height": 400,
+                    "is_graphics_mode": false,
+                    "is_double_scanned": false,
+                    "graphics_standard": "VGA",
+                    "color_depth": "16-colour",
+                    "bios_mode_number": 3
+                  },
+                  "rendered_double_scan": false,
+                  "double_width": false,
+                  "double_height": false
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Frame unchanged since the ETag in If-None-Match.",
+            "headers": {
+              "ETag": {
+                "description": "Quoted 16-digit hex hash for this response. Changes with the frame; not equal to `frame_hash`.",
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -1306,7 +1769,14 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "503": {
-            "description": "No frame available yet."
+            "description": "No frame available yet.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -1318,10 +1788,28 @@
         ],
         "summary": "Text-mode screen contents as characters",
         "operationId": "getScreenText",
-        "description": "Reads the text-mode character buffer and returns it as UTF-8, with CP437 box-drawing and shade glyphs preserved. Empty text with is_text_mode false in a graphics mode. Use this to drive installers by screen state instead of fixed timings.",
+        "description": "Reads the text-mode character buffer and returns it as UTF-8, with CP437 box-drawing and shade glyphs preserved. Empty text with is_text_mode false in a graphics mode. Use this to drive installers by screen state instead of fixed timings. The response carries an `ETag` over every field of the body (text, mode, geometry, page and cursor); send it in `If-None-Match` to get a 304 while none of them changed. A cursor move alone changes the ETag. It is not equal to `text_hash`, which covers the text only.",
+        "parameters": [
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "description": "ETag from an earlier response. When no field of the body changed the server answers 304 with no body.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Screen text and geometry.",
+            "headers": {
+              "ETag": {
+                "description": "Quoted 16-digit hex hash of every body field. Not equal to `text_hash`.",
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
@@ -1333,7 +1821,21 @@
                   "columns": 80,
                   "rows": 25,
                   "page": 0,
+                  "cursor_row": 1,
+                  "cursor_col": 0,
+                  "text_hash": "c4b1a09e2f7d3356",
                   "text": "Setup ver 1.666                  (C) 1994 id Software\n"
+                }
+              }
+            }
+          },
+          "304": {
+            "description": "Nothing in the body changed since the ETag in If-None-Match.",
+            "headers": {
+              "ETag": {
+                "description": "Quoted 16-digit hex hash of every body field. Not equal to `text_hash`.",
+                "schema": {
+                  "type": "string"
                 }
               }
             }
@@ -1351,7 +1853,7 @@
         ],
         "summary": "Mount or swap a disk image on a drive",
         "operationId": "driveSwap",
-        "description": "Mount or swap a floppy or hard disk image on a drive letter. For multi-disk installs, call this when the installer prompts for the next disk. A drive already on the letter is unmounted first, then replaced; the internal Z: drive cannot be replaced. GET /mount/images lists what's available under the configured image roots; GET /mount/policy shows those roots and whether mounting is locked.",
+        "description": "Mount or swap a FAT floppy or hard disk image on a drive letter. For multi-disk installs, call this when the installer prompts for the next disk. A drive already on the letter is unmounted first, then replaced; the internal Z: drive cannot be replaced. Hard disk images (anything over 2880 KB) get the CHS geometry IMGMOUNT would detect: 16 heads and 63 sectors per track, which needs a boot signature in the first sector and a size that is a whole number of cylinders. CD-ROM images (ISO, CUE and the like) pass the mount policy but cannot be swapped in. GET /mount/images lists what's available under the configured image roots; GET /mount/policy shows those roots and whether mounting is locked.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1390,7 +1892,7 @@
             }
           },
           "400": {
-            "description": "Rejected: a missing field, an invalid drive letter, or the image path failed mount policy. error_code is one of missing_field, invalid_drive_letter, does_not_resolve, not_regular_file, symlink_component, system_path, outside_whitelist, not_a_disk_image - see GET /mount/policy for the configured roots a policy-denied path must be under.",
+            "description": "Rejected: a missing field, an invalid drive letter, an image path that failed mount policy, or an image swap cannot mount. error_code is one of missing_field, invalid_drive_letter, does_not_resolve, not_regular_file, symlink_component, system_path, outside_whitelist, not_a_disk_image - see GET /mount/policy for the configured roots a policy-denied path must be under - or unsupported_image_type for a CD-ROM image, or unknown_geometry for a hard disk image whose CHS geometry cannot be detected. Nothing was changed.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1636,7 +2138,7 @@
         ],
         "summary": "Load a Lua automation script",
         "operationId": "scriptLoad",
-        "description": "The request body is the Lua source. Loading replaces any previously loaded script.",
+        "description": "The request body is the Lua source, at most 256 KiB. It may contain well-formed UTF-8 (comments, strings); control characters and bytes outside well-formed UTF-8 are tolerated up to 1% of the body, for the odd raw code page 437 byte. Loading replaces any previously loaded script, but only once the new one compiles: after a failed load (400) the previous script stays loaded with its name, parameters and log. After a successful load GET /script/status reports state `loaded` until POST /script/start.",
         "parameters": [
           {
             "name": "name",
@@ -1733,12 +2235,20 @@
             }
           },
           "400": {
-            "description": "No script loaded, or already running."
+            "description": "No script loaded, the script is already running, or it could not be started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           }
-        }
+        },
+        "description": "Starts the loaded script. A script that has finished, failed or been stopped can be started again without a reload; it then runs in a fresh Lua state and sees no globals or modified library tables from the earlier run."
       }
     },
     "/api/v1/script/stop": {
@@ -1818,7 +2328,10 @@
                   "type": "object",
                   "properties": {
                     "status": {
-                      "type": "string"
+                      "type": "string",
+                      "enum": [
+                        "recording"
+                      ]
                     },
                     "mode": {
                       "type": "string",
@@ -1842,11 +2355,24 @@
               }
             }
           },
-          "409": {
-            "description": "A video capture is already running and the request tried to change the compression level."
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "A video capture is already running.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "a video capture is already running"
+                }
+              }
+            }
           },
           "500": {
             "description": "Capture could not start."
@@ -1881,7 +2407,8 @@
               }
             }
           }
-        }
+        },
+        "description": "Starts a recording. Refused with 409 whenever a video capture is already running, whatever the body says: neither a new mode nor a new compression level would apply to the running recording. Stop it first."
       }
     },
     "/api/v1/capture/video/stop": {
@@ -1893,14 +2420,19 @@
         "operationId": "captureStop",
         "responses": {
           "200": {
-            "description": "Stopped.",
+            "description": "Stopped, or nothing was running.",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
                   "properties": {
                     "status": {
-                      "type": "string"
+                      "type": "string",
+                      "enum": [
+                        "stopped",
+                        "not_capturing"
+                      ],
+                      "description": "`stopped` when a running capture was ended, `not_capturing` when there was none."
                     }
                   }
                 },
@@ -1916,7 +2448,8 @@
           "500": {
             "description": "Capture could not stop."
           }
-        }
+        },
+        "description": "Stops the running recording. With nothing running the call still answers 200, so it is safe to repeat, but reports `not_capturing`."
       }
     },
     "/api/v1/capture/video/status": {
@@ -2101,7 +2634,7 @@
         ],
         "summary": "Type a string with paced key injection",
         "operationId": "postInputType",
-        "description": "Translates each character to its key equivalent and injects them paced to avoid overflowing the keyboard buffer. The optional cps parameter controls characters per second. Maximum 4096 characters per call.",
+        "description": "Translates each character to its key equivalent and injects them paced to avoid overflowing the keyboard buffer. The optional cps parameter controls characters per second. Maximum 4096 characters per call. Characters with no key on the US layout are left out; `typed` and `skipped` in the response say how many.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2143,13 +2676,24 @@
                       "type": "string"
                     },
                     "chars": {
-                      "type": "integer"
+                      "type": "integer",
+                      "description": "Bytes of `text` received."
+                    },
+                    "typed": {
+                      "type": "integer",
+                      "description": "Characters that were turned into keystrokes."
+                    },
+                    "skipped": {
+                      "type": "integer",
+                      "description": "`chars` minus `typed`: bytes with no key on the US layout, which were not typed."
                     }
                   }
                 },
                 "example": {
                   "status": "ok",
-                  "chars": 6
+                  "chars": 6,
+                  "typed": 5,
+                  "skipped": 1
                 }
               }
             }
@@ -2469,7 +3013,7 @@
         ],
         "summary": "Set a trainer-style value freeze",
         "operationId": "setFreeze",
-        "description": "Pins a memory location to a fixed value. The value is rewritten every emulation frame. Calling again with the same address updates the frozen value.",
+        "description": "Pins a memory location to a fixed value. The value is rewritten every emulation frame. Calling again with the same address updates the frozen value. `address`, `value` and `width` must be JSON integers; `value` has to fit `width`, and the address range has to lie inside guest memory.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2576,19 +3120,25 @@
         ],
         "summary": "Remove freezes",
         "operationId": "deleteFreezes",
-        "description": "With no body or without an address field, clears all freezes. With an address field, removes only that one.",
+        "description": "An empty body or `{}` clears all freezes. `{\"address\": n}` removes only that one. Anything else is rejected with 400: a body that is not a JSON object, a key other than `address`, or an `address` that is not an integer 0..4294967295. A misspelt key therefore never clears everything.",
         "requestBody": {
           "required": false,
           "content": {
             "application/json": {
               "schema": {
                 "type": "object",
+                "additionalProperties": false,
                 "properties": {
                   "address": {
                     "type": "integer",
+                    "minimum": 0,
+                    "maximum": 4294967295,
                     "description": "Remove only this freeze. Omit to clear all."
                   }
                 }
+              },
+              "example": {
+                "address": 65536
               }
             }
           }
@@ -2602,21 +3152,41 @@
                   "type": "object",
                   "properties": {
                     "status": {
-                      "type": "string"
+                      "type": "string",
+                      "enum": [
+                        "cleared",
+                        "removed"
+                      ],
+                      "description": "`cleared` when all freezes were dropped, `removed` when one was."
                     },
                     "address": {
-                      "type": "integer"
+                      "type": "integer",
+                      "description": "Only with status `removed`."
                     }
                   }
+                },
+                "example": {
+                  "status": "removed",
+                  "address": 65536
                 }
               }
             }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
-            "description": "No freeze at that address."
+            "description": "No freeze at that address.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       }
@@ -2694,7 +3264,7 @@
         ],
         "summary": "Write an x86 I/O port",
         "operationId": "writePort",
-        "description": "Writes a byte or word to an I/O port.",
+        "description": "Writes a byte or word to an I/O port. `value` must fit `width` (0..255 for a byte, 0..65535 for a word); a larger value is rejected with 400, not truncated.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2712,7 +3282,10 @@
                     "maximum": 65535
                   },
                   "value": {
-                    "type": "integer"
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65535,
+                    "description": "0..255 for width 1, 0..65535 for width 2."
                   },
                   "width": {
                     "type": "integer",
@@ -2797,7 +3370,9 @@
                   },
                   "value": {
                     "type": "integer",
-                    "description": "Value to set."
+                    "minimum": 0,
+                    "maximum": 4294967295,
+                    "description": "Value to set, 0..4294967295 (0..65535 for a segment register). Negative numbers and floats are rejected."
                   }
                 }
               },
@@ -3116,7 +3691,7 @@
         ],
         "summary": "Cancel an active replay",
         "operationId": "deleteReplay",
-        "description": "Drains both the PIC-timed and frame-timed chains unconditionally, whichever (if either) is active. Safe to call when nothing is running - reports cancelled:false rather than erroring.",
+        "description": "Drains both the PIC-timed and frame-timed chains unconditionally, whichever (if either) is active. Safe to call when nothing is running - reports cancelled:false rather than erroring. Keys and mouse buttons the cancelled chain had pressed and not yet released are released, so nothing is left held down or auto-repeating in the guest.",
         "responses": {
           "200": {
             "description": "Cancelled (or nothing was running).",
@@ -3261,7 +3836,7 @@
           "Debug"
         ],
         "summary": "Pause execution",
-        "description": "Idempotent: pausing an already-paused emulator returns status 'ok' again rather than an error.",
+        "description": "Idempotent: pausing an already-paused emulator does nothing and returns status 'ok' with the stop it is already in (same stop_id); no new stop is published.",
         "operationId": "debugPause",
         "responses": {
           "200": {
@@ -3373,7 +3948,8 @@
           "501": {
             "$ref": "#/components/responses/DebuggerNotBuilt"
           }
-        }
+        },
+        "description": "Steps over a call, int, loop or rep by planting a one-shot breakpoint behind it; any other instruction is a plain step. The one-shot breakpoint is removed at the next stop of any kind (another breakpoint, a pause, a step), not only when its target is reached."
       }
     },
     "/api/v1/debug/run_to": {
@@ -3430,7 +4006,8 @@
           "501": {
             "$ref": "#/components/responses/DebuggerNotBuilt"
           }
-        }
+        },
+        "description": "Plants a one-shot breakpoint at segment:offset and resumes. The one-shot breakpoint is removed at the next stop of any kind (another breakpoint, a pause, a step), not only when its target is reached. 400 when segment:offset wraps past 4 GiB or, with paging off, lies outside emulated memory, in any CPU mode."
       }
     },
     "/api/v1/debug/step_out": {
@@ -3439,7 +4016,7 @@
           "Debug"
         ],
         "summary": "Run until the current function returns",
-        "description": "Backtraces (heuristically, real mode has no reliable frame pointer chain) to the caller's return address and plants a one-shot breakpoint there.",
+        "description": "Backtraces (heuristically, real mode has no reliable frame pointer chain) to the caller's return address and plants a one-shot breakpoint there. The one-shot breakpoint is removed at the next stop of any kind (another breakpoint, a pause, a step), not only when its target is reached. The caller frame counts as low confidence, and the call answers `no_confident_caller_frame`, also when the call site is confirmed but BP does not look like the frame of the routine at the PC (a routine without a frame leaves BP at its caller's).",
         "operationId": "debugStepOut",
         "responses": {
           "200": {
@@ -3468,7 +4045,7 @@
           "Debug"
         ],
         "summary": "Call a guest routine from the paused state and restore the machine",
-        "description": "Runs the routine at segment:offset like its callers do, once per case, each from the state the debugger is paused in, and restores guest RAM, VGA memory, CPU/FPU state, the decoder and the main loop afterwards. The return lands on a DOSBox callback (far16, near32) or on a 4-byte stub written at CS:stub_offset (near16; excluded from the diff). Real DOS, BIOS and DPMI handlers answer the routine's interrupts. Hardware interrupts stay off unless timers is true, so the same inputs give the same result. Every port access, interrupt and DOSBox-side handler call (DOS, BIOS, EMS, mouse) is reported. Handler calls outside a short list of functions known to touch only guest RAM, port I/O, exceptions and elapsed machine time are listed per case in unrestored, since the restore cannot cover them. return: replace is for a state paused at the routine's first instruction. The emulation thread runs the routine while it holds the Bridge, so other requests wait until the call returns (bounded by timeout_ms). Paging must be off. Limits: capabilities.debug_call.",
+        "description": "Runs the routine at segment:offset like its callers do, once per case, each from the state the debugger is paused in, and restores guest RAM, VGA memory, CPU/FPU state, the decoder and the main loop afterwards. The return lands on a DOSBox callback (far16, near32) or on a 4-byte stub written at CS:stub_offset (near16; excluded from the diff). The stub has to lie in ordinary RAM: a stub_offset that lands in video memory, an EMS page or the HMA with A20 off is rejected with 400. Real DOS, BIOS and DPMI handlers answer the routine's interrupts. Hardware interrupts stay off unless timers is true, so the same inputs give the same result. Every port access, interrupt and DOSBox-side handler call (DOS, BIOS, EMS, mouse) is reported. Handler calls outside a short list of functions known to touch only guest RAM, port I/O, exceptions and elapsed machine time are listed per case in unrestored, since the restore cannot cover them. return: replace is for a state paused at the routine's first instruction. The routine runs on the emulation thread as one API command, so other requests wait until the call returns (bounded by timeout_ms); GET /status reports busy: true meanwhile. Paging must be off. Limits: capabilities.debug_call.",
         "operationId": "debugCall",
         "requestBody": {
           "required": true,
@@ -3509,7 +4086,7 @@
                   },
                   "stub_offset": {
                     "type": "integer",
-                    "description": "near16 only: CS offset of the return stub (default 0xFFFC)"
+                    "description": "near16 only: CS offset of the return stub (default 0xFFFC). Must be in guest RAM that is not remapped (video memory, an EMS page, the HMA with A20 off), else 400."
                   },
                   "registers": {
                     "type": "object",
@@ -3692,7 +4269,7 @@
           "Debug"
         ],
         "summary": "Long-poll for the next debugger stop",
-        "description": "Blocks the calling connection (not a Bridge command, so it never holds the emulation thread) until a stop newer than since_stop_id is published or timeout_ms elapses.",
+        "description": "Blocks the calling connection (not a Bridge command, so it never holds the emulation thread) until a stop newer than since_stop_id is published or timeout_ms elapses. Without since_stop_id the call returns the current stop at once when the debugger is paused, and otherwise waits for the next stop; it never returns a stop that is already over.",
         "operationId": "debugWait",
         "parameters": [
           {
@@ -3700,10 +4277,9 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer",
-              "default": 0
+              "type": "integer"
             },
-            "description": "Return immediately if the current stop_id already exceeds this."
+            "description": "Return immediately if the current stop_id already exceeds this. When omitted: 0 while paused (the current stop is returned), the latest stop_id while running (wait for the next stop)."
           },
           {
             "name": "timeout_ms",
@@ -3744,7 +4320,7 @@
           "Debug"
         ],
         "summary": "Disassemble instructions starting at segment:offset",
-        "description": "Real-mode-style seg:off addressing, decoded with the live CS's current operand-size default - not a protected-mode GDT resolution. Always available, regardless of the debugger capability.",
+        "description": "Real-mode-style seg:off addressing, decoded with the live CS's current operand-size default - not a protected-mode GDT resolution. Always available, regardless of the debugger capability. Reading never faults the guest. Where an execute breakpoint is armed, `bytes` and `text` show the original instruction, not the 0xCC trap byte. `target` of a relative branch decoded with a 16-bit operand size wraps inside the 64K of the segment, like IP does.",
         "operationId": "debugDisassemble",
         "parameters": [
           {
@@ -3775,7 +4351,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Decoded instructions. truncated is true when count instructions would have read past the end of emulated memory, or into a page the guest has not mapped.",
+            "description": "Decoded instructions. truncated is true when count instructions would have read past the end of emulated memory, or when an instruction after the first needs a byte in a page the guest has not mapped. An instruction that ends just before an unmapped page is still decoded.",
             "content": {
               "application/json": {
                 "example": {
@@ -3802,7 +4378,19 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "$ref": "#/components/responses/PageNotPresent"
+            "description": "The first instruction needs a byte in a page the guest has not mapped. error_code is page_not_present. An unmapped page further on sets truncated instead.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "address range 0x400ffe + 3 touches a page the guest has not mapped (page not present)",
+                  "error_code": "page_not_present",
+                  "retryable": false
+                }
+              }
+            }
           }
         }
       }
@@ -3813,7 +4401,7 @@
           "Debug"
         ],
         "summary": "Walk the call stack from the current frame",
-        "description": "Heuristic in DOS real mode: expect most walks to resolve confidently one or two frames before confidence drops. Always available, regardless of the debugger capability.",
+        "description": "Heuristic in DOS real mode: expect most walks to resolve confidently one or two frames before confidence drops. Always available, regardless of the debugger capability. The stack and near frames resolve through the live SS and CS bases in every CPU mode; a far frame's segment is taken as a real-mode paragraph, so in protected mode everything above a far frame is unreliable. At a routine's first instruction, between `push bp` and `mov bp, sp`, and at its ret, frame 1 is read off the top of the stack. Frame 1 is reported with confidence 'low' when its call site is confirmed but BP is probably not the frame of the routine at the PC; POST /debug/step_out answers `no_confident_caller_frame` in the same cases.",
         "operationId": "debugBacktrace",
         "parameters": [
           {
@@ -3889,14 +4477,15 @@
           "501": {
             "$ref": "#/components/responses/DebuggerNotBuilt"
           }
-        }
+        },
+        "description": "Breakpoints are disarmed for as long as the guest is stopped in the debugger and armed again on resume, so every entry reads `active: false` while paused. The one-shot breakpoint of run_to, step_over and step_out is not listed."
       },
       "post": {
         "tags": [
           "Debug"
         ],
         "summary": "Add a breakpoint",
-        "description": "type is 'execute', 'interrupt', or 'memory'. execute/memory take segment+offset; interrupt takes int (0x00-0xFF) and optional ah/al (omit for wildcard). Optional: once (bool), ignore_count (int, mutually exclusive with once), condition (BreakpointCondition, mutually exclusive with once). memory breakpoints additionally need a heavy-debugger build - see capabilities.debugger in GET /dosbox/info - and return 501 otherwise even when C_DEBUGGER is on. memory breakpoints additionally accept an optional 'trigger' ('write', the default, or 'read').",
+        "description": "type is 'execute', 'interrupt', or 'memory'. execute/memory take segment+offset; interrupt takes int (0x00-0xFF) and optional ah/al (omit for wildcard). Optional: once (bool), ignore_count (int, mutually exclusive with once), condition (BreakpointCondition, mutually exclusive with once). memory breakpoints additionally need a heavy-debugger build - see capabilities.debugger in GET /dosbox/info - and return 501 otherwise even when C_DEBUGGER is on. memory breakpoints additionally accept an optional 'trigger' ('write', the default, or 'read'). segment:offset is resolved on the emulation thread the way the debugger itself resolves it (live CS base, descriptor base for a valid selector in protected mode, segment * 16 otherwise). In every CPU mode a location, or a memory condition's location, is rejected with 400 when base + offset runs past 4 GiB or, with paging off, past emulated memory; such an address used to wrap into low memory. At most 256 breakpoints can exist. A breakpoint added while the guest is running is armed at once and comes back with `active: true`; one added while paused comes back `active: false` and is armed by the next resume.",
         "operationId": "debugAddBreakpoint",
         "requestBody": {
           "required": true,
@@ -3986,11 +4575,16 @@
             "$ref": "#/components/responses/BadRequest"
           },
           "409": {
-            "description": "A breakpoint already exists at this location and either it or this one carries an ignore_count or condition - only the first match in list order is ever evaluated, so the second would silently never fire. List existing breakpoints and delete the conflicting one first.",
+            "description": "error_code `breakpoint_conflict`: a breakpoint already exists at this location and either it or this one carries an ignore_count or condition - only the first match in list order is ever evaluated, so the second would silently never fire. Same location means the same resolved address, so 1000:0010 and 1001:0000 collide. List existing breakpoints and delete the conflicting one first. error_code `breakpoint_limit`: 256 breakpoints exist already; delete one first.",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "the limit of 256 breakpoints is reached - delete one first",
+                  "error_code": "breakpoint_limit",
+                  "retryable": false
                 }
               }
             }
@@ -4107,7 +4701,7 @@
           "Debug"
         ],
         "summary": "Add a watched variable",
-        "description": "name is capped at 15 characters. segment:offset resolves to a flat address at add time, the same way the interactive IV console command does - matches the console's own IV command, exposed for automation.",
+        "description": "name is capped at 15 characters. segment:offset resolves to a flat address at add time, the same way the interactive IV console command does - matches the console's own IV command, exposed for automation. At most 256 watches can exist, and an address can be watched only once. segment:offset is validated like a breakpoint location: 400 when it wraps past 4 GiB or, with paging off, lies outside emulated memory.",
         "operationId": "debugAddWatch",
         "requestBody": {
           "required": true,
@@ -4164,6 +4758,21 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "409": {
+            "description": "error_code `watch_exists`: this address is watched already. error_code `watch_limit`: 256 watches exist already; delete one first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "this address is watched already",
+                  "error_code": "watch_exists",
+                  "retryable": false
+                }
+              }
+            }
+          },
           "501": {
             "$ref": "#/components/responses/DebuggerNotBuilt"
           }
@@ -4174,7 +4783,7 @@
           "Debug"
         ],
         "summary": "Delete watched variables",
-        "description": "Body is optional. Specify 'address' to delete a single watch; omit the body (or send an empty one) to delete all.",
+        "description": "Body is optional. Specify 'address' to delete every watch at that address (the console's IV command can create several at one address); omit the body (or send an empty one) to delete all.",
         "operationId": "debugDeleteWatches",
         "requestBody": {
           "required": false,
@@ -4196,7 +4805,7 @@
         },
         "responses": {
           "200": {
-            "description": "Deleted. An empty body deletes all watches (status 'cleared'); a body with 'address' deletes just that one (status 'removed').",
+            "description": "Deleted. An empty body deletes all watches (status 'cleared'); a body with 'address' deletes all watches at that address (status 'removed').",
             "content": {
               "application/json": {
                 "example": {
@@ -4320,7 +4929,7 @@
                   },
                   "baseline_hash": {
                     "type": "string",
-                    "description": "'screen_change' condition: 16 hex chars, from a prior text_hash/hash value."
+                    "description": "'screen_change' condition: 16 hex chars. For source 'text' the text_hash of GET /video/text, for source 'frame' the frame_hash of GET /video/frame/info, or the hash a previous wait returned. The ETag headers of those routes are different values and do not work here."
                   },
                   "source": {
                     "type": "string",
@@ -4328,7 +4937,7 @@
                       "text",
                       "frame"
                     ],
-                    "description": "'screen_change' condition."
+                    "description": "'screen_change' condition, default text. 'frame' compares the frame hash, which covers pixels, palette, dimensions and pixel format."
                   },
                   "count": {
                     "type": "integer",
@@ -4432,7 +5041,8 @@
                       "type": "string"
                     },
                     "version": {
-                      "type": "string"
+                      "type": "string",
+                      "description": "Version and short git hash of the build, as \"<version> (<hash>)\"."
                     },
                     "mcp_protocol": {
                       "type": "string",
@@ -4442,8 +5052,8 @@
                 },
                 "example": {
                   "name": "dosbox-automation",
-                  "version": "dosbox-automation 0.84-vc1 (abc1234)",
-                  "mcp_protocol": "1.14"
+                  "version": "0.84-vc1 (abc12)",
+                  "mcp_protocol": "1.15"
                 }
               }
             }
@@ -4457,7 +5067,7 @@
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "The API token, written to the token file at startup by default (see webserver_token_file), or supplied via DOSBOX_API_TOKEN. The log only ever gets a short preview. Send it as `Authorization: Bearer <token>`. The server can be configured to skip this check entirely (webserver_require_auth=false, loopback binds only) - if so, every route behaves like /api/v1/hello and this header is ignored. Independent of the token, a request that a browser marks as coming from another origin (an Origin header other than this server's own http origin, or Sec-Fetch-Site other than same-origin/none) is refused with 403."
+        "description": "The API token, written to the token file at startup by default (see webserver_token_file), or supplied via DOSBOX_API_TOKEN. The log only ever gets a short preview. Send it as `Authorization: Bearer <token>`. The server can be configured to skip this check entirely (webserver_require_auth=false, loopback binds only) - if so, every route behaves like /api/v1/hello and this header is ignored. Independent of the token, every request has to pass a Host check and an origin check, or it is refused with 403 (see the Forbidden response). Host: the header must be present once and name, case-insensitively, the bind address or, on a loopback bind, `localhost` (a `localhost` bind also takes `127.0.0.1` and `[::1]`). The port is not compared. On a wildcard bind (`0.0.0.0` or `::`) any IP literal is accepted as Host, but no DNS name other than `localhost`. Origin: when the header is present it must be exactly `http://` plus the Host the same request was accepted with (with a port-less Host, the listening port or no port); `null`, `https` and any other host or port fail. Sec-Fetch-Site: when present it must be `same-origin` or `none` on every API route; only the public documentation pages are exempt. Clients that send neither Origin nor Sec-Fetch-Site (curl, scripts, the MCP bridge) are unaffected. OPTIONS requests are always answered with 403."
       }
     },
     "parameters": {
@@ -4546,6 +5156,34 @@
             }
           }
         }
+      },
+      "ShuttingDown": {
+        "description": "The emulator is shutting down. Any route can return this, before the Host, origin and token checks run. error_code is shutting_down.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": "The emulator is shutting down",
+              "error_code": "shutting_down"
+            }
+          }
+        }
+      },
+      "Forbidden": {
+        "description": "Refused before routing. error_code is `forbidden_host` (Host header missing, repeated, malformed or not an accepted name), `forbidden_origin` (Origin header is not this request's own Host), `forbidden_fetch_site` (Sec-Fetch-Site is neither same-origin nor none on an API route) or `insufficient_scope` (the token lacks the scope the route needs, see webserver_token_scopes). Any route can return this.",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            },
+            "example": {
+              "error": "Forbidden",
+              "error_code": "forbidden_origin"
+            }
+          }
+        }
       }
     },
     "schemas": {
@@ -4607,6 +5245,54 @@
           },
           "canonical_name": {
             "type": "string"
+          },
+          "last_tick_ms_ago": {
+            "type": "integer",
+            "description": "Milliseconds since the emulation thread last serviced API requests."
+          },
+          "frame": {
+            "type": "integer",
+            "description": "Count of frames rendered so far."
+          },
+          "emulation": {
+            "type": "string",
+            "enum": [
+              "running",
+              "paused",
+              "stalled"
+            ],
+            "description": "`stalled` when the emulation thread has not serviced API requests for over a second, `paused` when the emulator is paused. A long-running API command also stops the servicing; check `busy` to tell that apart from a hang."
+          },
+          "busy": {
+            "type": "boolean",
+            "description": "True while the emulation thread is executing an API command (debug/call, a big memory search). `last_tick_ms_ago` keeps growing and `emulation` can read `stalled` for that long without the emulator being hung."
+          }
+        }
+      },
+      "Capability": {
+        "type": "object",
+        "required": [
+          "state",
+          "reason",
+          "limits"
+        ],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": [
+              "on",
+              "off",
+              "degraded"
+            ]
+          },
+          "reason": {
+            "type": "string",
+            "description": "Why the group is in this state."
+          },
+          "limits": {
+            "type": "object",
+            "description": "Limits the server enforces for this group. Keys differ per group; empty when there are none.",
+            "additionalProperties": true
           }
         }
       },
@@ -4681,6 +5367,35 @@
           }
         }
       },
+      "MemoryRead": {
+        "type": "object",
+        "required": [
+          "registers",
+          "memory"
+        ],
+        "properties": {
+          "registers": {
+            "$ref": "#/components/schemas/Registers"
+          },
+          "memory": {
+            "type": "object",
+            "required": [
+              "addr",
+              "data"
+            ],
+            "properties": {
+              "addr": {
+                "type": "integer",
+                "description": "Linear address the read started at, after resolving segment and offset."
+              },
+              "data": {
+                "type": "string",
+                "description": "Base64-encoded bytes."
+              }
+            }
+          }
+        }
+      },
       "MemoryAllocate": {
         "type": "object",
         "required": [
@@ -4689,7 +5404,9 @@
         "properties": {
           "size": {
             "type": "integer",
-            "description": "Bytes to allocate (1-65535)."
+            "description": "Bytes to allocate (1-65535).",
+            "minimum": 1,
+            "maximum": 65535
           },
           "area": {
             "type": "string",
@@ -4713,7 +5430,7 @@
       },
       "MemoryAllocations": {
         "type": "object",
-        "description": "Free-memory totals plus every allocation this API has made and not yet freed.",
+        "description": "Free-memory totals plus every allocation this API has made that is still live: not freed through memory/free and, for CONV and UMA, not freed or changed by the guest.",
         "properties": {
           "allocations": {
             "type": "array",
@@ -4784,7 +5501,7 @@
           },
           "key": {
             "type": "string",
-            "description": "Key name, e.g. KBD_enter. Used by key events."
+            "description": "Key name, e.g. KBD_enter. Required for key events and must be a string."
           },
           "pressed": {
             "type": "boolean",
@@ -4792,11 +5509,15 @@
           },
           "x_rel": {
             "type": "number",
-            "description": "Horizontal mouse delta in pixels, positive right (mouse_move events). Ignored if 'x_abs'/'y_abs' are also given on the same event."
+            "description": "Horizontal mouse delta in pixels, positive right (mouse_move events). Ignored if 'x_abs'/'y_abs' are also given on the same event. Must be a finite number in -32767..32767.",
+            "minimum": -32767,
+            "maximum": 32767
           },
           "y_rel": {
             "type": "number",
-            "description": "Relative Y motion. Used by mouse_move."
+            "description": "Vertical mouse delta in pixels, positive down (mouse_move events). Same range as 'x_rel'.",
+            "minimum": -32767,
+            "maximum": 32767
           },
           "button": {
             "type": "string",
@@ -4809,7 +5530,9 @@
           },
           "delta": {
             "type": "number",
-            "description": "Wheel delta. Used by mouse_wheel."
+            "description": "Wheel delta. Used by mouse_wheel. Must be a finite number in -32767..32767.",
+            "minimum": -32767,
+            "maximum": 32767
           },
           "delay_ms": {
             "type": "number",
@@ -4818,7 +5541,7 @@
           },
           "frame": {
             "type": "integer",
-            "description": "Frame number for frame-locked replay (recording format)."
+            "description": "Frame number for frame-locked replay (recording format), counted from the first frame rendered after the chain was armed."
           },
           "x_abs": {
             "type": "integer",
@@ -4993,6 +5716,49 @@
           },
           "is_paletted": {
             "type": "boolean"
+          },
+          "frame_hash": {
+            "type": "string",
+            "description": "16-digit hex hash of the frame: pixels, palette, dimensions and pixel format, so a palette fade or a mode change with identical pixel bytes changes it. This is the value frame-change waits compare (POST /wait with source 'frame'). It is not the ETag."
+          },
+          "video_mode": {
+            "type": "object",
+            "description": "The emulated video mode the frame came from.",
+            "properties": {
+              "width": {
+                "type": "integer"
+              },
+              "height": {
+                "type": "integer"
+              },
+              "is_graphics_mode": {
+                "type": "boolean"
+              },
+              "is_double_scanned": {
+                "type": "boolean"
+              },
+              "graphics_standard": {
+                "type": "string"
+              },
+              "color_depth": {
+                "type": "string"
+              },
+              "bios_mode_number": {
+                "type": "integer"
+              }
+            }
+          },
+          "rendered_double_scan": {
+            "type": "boolean",
+            "description": "Scanlines are already doubled in the frame data."
+          },
+          "double_width": {
+            "type": "boolean",
+            "description": "The frame should be displayed at twice its width."
+          },
+          "double_height": {
+            "type": "boolean",
+            "description": "The frame should be displayed at twice its height."
           }
         }
       },
@@ -5009,14 +5775,31 @@
           },
           "columns": {
             "type": "integer",
-            "description": "Live column count from the BIOS data area."
+            "minimum": 0,
+            "maximum": 132,
+            "description": "Column count the text was read at: the live BIOS value, capped at 132. 0 when the text cannot be read (graphics mode, buffer not mapped)."
           },
           "rows": {
-            "type": "integer"
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 60,
+            "description": "Live row count, so 43 and 50 line screens report 43 and 50. Capped at 60. 0 when the text cannot be read."
           },
           "page": {
             "type": "integer",
             "description": "Active display page."
+          },
+          "cursor_row": {
+            "type": "integer",
+            "description": "Cursor row on the active page, from the BIOS data area. Reported in graphics modes too."
+          },
+          "cursor_col": {
+            "type": "integer",
+            "description": "Cursor column on the active page."
+          },
+          "text_hash": {
+            "type": "string",
+            "description": "16-digit hex hash of the screen text alone, before UTF-8 conversion. Pass it as baseline_hash to a screen_change wait. Not the ETag, which also covers the other fields."
           },
           "text": {
             "type": "string",
@@ -5054,7 +5837,8 @@
               "completed",
               "error",
               "unknown"
-            ]
+            ],
+            "description": "`idle` before any load, `loaded` between a successful POST /script/load and POST /script/start, then `running` or `yielded`, ending in `completed` or `error`. A load clears the previous run's state and error."
           },
           "frame": {
             "type": "integer"
@@ -5064,7 +5848,7 @@
           },
           "error": {
             "type": "string",
-            "description": "Present only when the script errored."
+            "description": "Present only when the script errored. Capped at 4096 bytes; longer text is cut and marked."
           },
           "output": {
             "type": "object",
@@ -5090,7 +5874,9 @@
         "properties": {
           "value": {
             "type": "integer",
-            "description": "Value to search for."
+            "minimum": 0,
+            "maximum": 4294967295,
+            "description": "Value to search for. Must fit `width`: 0..255, 0..65535 or 0..4294967295. A larger value is rejected with 400."
           },
           "width": {
             "type": "integer",
@@ -5104,16 +5890,22 @@
           },
           "start": {
             "type": "integer",
-            "description": "Physical start address of the scan range."
+            "description": "Physical start address of the scan range.",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "end": {
             "type": "integer",
-            "description": "Physical end address (exclusive). Max span 16 MB."
+            "description": "Physical end address (exclusive). Max span 16 MB.",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "limit": {
             "type": "integer",
             "default": 256,
-            "description": "Max matches to return, 1-4096. The full match count is still reported in 'total' even when it exceeds this."
+            "description": "Max matches to return, 1-4096. The full match count is still reported in 'total' even when it exceeds this.",
+            "minimum": 1,
+            "maximum": 4096
           }
         }
       },
@@ -5131,16 +5923,22 @@
           },
           "start": {
             "type": "integer",
-            "description": "Physical start address of the scan range."
+            "description": "Physical start address of the scan range.",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "end": {
             "type": "integer",
-            "description": "Physical end address (exclusive). Max span 16 MB."
+            "description": "Physical end address (exclusive). Max span 16 MB.",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "limit": {
             "type": "integer",
             "default": 256,
-            "description": "Max matches to return, 1-4096. The full match count is still reported in 'total' even when it exceeds this."
+            "description": "Max matches to return, 1-4096. The full match count is still reported in 'total' even when it exceeds this.",
+            "minimum": 1,
+            "maximum": 4096
           }
         }
       },
@@ -5153,11 +5951,15 @@
         "properties": {
           "start": {
             "type": "integer",
-            "description": "Physical start address of the range to capture."
+            "description": "Physical start address of the range to capture.",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "end": {
             "type": "integer",
-            "description": "Physical end address (exclusive). Max span 16 MB."
+            "description": "Physical end address (exclusive). Max span 16 MB.",
+            "minimum": 0,
+            "maximum": 4294967295
           }
         }
       },
@@ -5170,7 +5972,8 @@
         "properties": {
           "handle": {
             "type": "integer",
-            "description": "Handle returned by POST /memory/snapshot."
+            "description": "Handle returned by POST /memory/snapshot.",
+            "minimum": 0
           },
           "op": {
             "type": "string",
@@ -5196,7 +5999,9 @@
           "limit": {
             "type": "integer",
             "default": 256,
-            "description": "Max matches to return, 1-4096. The full survivor count is still reported in 'total' even when it exceeds this."
+            "description": "Max matches to return, 1-4096. The full survivor count is still reported in 'total' even when it exceeds this.",
+            "minimum": 1,
+            "maximum": 4096
           }
         }
       },
@@ -5209,11 +6014,15 @@
         "properties": {
           "address": {
             "type": "integer",
-            "description": "Physical address to freeze."
+            "description": "Physical address to freeze.",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "value": {
             "type": "integer",
-            "description": "Value to pin."
+            "minimum": 0,
+            "maximum": 4294967295,
+            "description": "Value to pin. Must fit `width`: at most 255, 65535 or 4294967295. A larger value is rejected with 400, not cut down."
           },
           "width": {
             "type": "integer",
@@ -5501,7 +6310,7 @@
           },
           "elapsed_ms": {
             "type": "number",
-            "description": "Wall-clock time since the chain started. Live while active; frozen at its final value once the chain finishes, is cancelled, or self-aborts (see capabilities.input.limits.replay_stall_threshold_ms)."
+            "description": "Wall-clock time since the chain started. Live while active; frozen at its final value once the chain finishes, is cancelled, or self-aborts. The self-abort threshold itself (capabilities.input.limits.replay_stall_threshold_ms) is counted in emulated time, not wall-clock time."
           },
           "drift_ms": {
             "type": "number",
@@ -5534,7 +6343,7 @@
         "required": [
           "op"
         ],
-        "description": "One operation. 'op' selects the shape of the rest: mem_read (segment?, offset, len), mem_write (segment?, offset, data), mem_cas (segment?, offset, data, expected), cpu_read (), cpu_write (register, value), port_read (port, width?), port_write (port, width?, value), freeze_set (address, value, width?), freeze_clear (address).",
+        "description": "One operation. 'op' selects the shape of the rest: mem_read (segment?, offset, len), mem_write (segment?, offset, data), mem_cas (segment?, offset, data, expected), cpu_read (), cpu_write (register, value), port_read (port, width?), port_write (port, width?, value), freeze_set (address, value, width?), freeze_clear (address). Numeric fields follow the rules of the single-op routes: JSON integers only, in range, and 'value' must fit 'width' for port_write and freeze_set. A bad field or invalid Base64 in any op fails the whole request with 400 before anything is applied; the message names the op as ops[i].",
         "properties": {
           "op": {
             "type": "string",
@@ -5551,15 +6360,18 @@
             ]
           },
           "segment": {
-            "description": "mem_read/mem_write/mem_cas only. Register name (cs/ds/es/fs/gs/ss, resolved live at execution time) or a fixed paragraph value 0x0000..0xFFFF. Omit for a plain linear offset."
+            "description": "mem_read/mem_write/mem_cas only. Register name (cs/ds/es/fs/gs/ss, resolved live at execution time) or a fixed paragraph value as a JSON integer 0..65535. Omit for a plain linear offset."
           },
           "offset": {
             "type": "integer",
-            "description": "mem_read/mem_write/mem_cas only. Segment-relative if 'segment' is given, otherwise a linear physical offset."
+            "description": "mem_read/mem_write/mem_cas only. Segment-relative if 'segment' is given, otherwise a linear physical offset.",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "len": {
             "type": "integer",
-            "description": "mem_read only. Bytes to read."
+            "description": "mem_read only. Bytes to read.",
+            "minimum": 1
           },
           "data": {
             "type": "string",
@@ -5575,11 +6387,15 @@
           },
           "value": {
             "type": "integer",
-            "description": "cpu_write/port_write/freeze_set only."
+            "description": "cpu_write (0..4294967295, 0..65535 for a segment register), port_write and freeze_set (must fit 'width').",
+            "minimum": 0,
+            "maximum": 4294967295
           },
           "port": {
             "type": "integer",
-            "description": "port_read/port_write only. 0x0000..0xFFFF."
+            "description": "port_read/port_write only.",
+            "minimum": 0,
+            "maximum": 65535
           },
           "width": {
             "type": "integer",
@@ -5587,7 +6403,9 @@
           },
           "address": {
             "type": "integer",
-            "description": "freeze_set/freeze_clear only."
+            "description": "freeze_set/freeze_clear only.",
+            "minimum": 0,
+            "maximum": 4294967295
           }
         }
       },
@@ -5752,7 +6570,8 @@
             "description": "Removed automatically after its first hit."
           },
           "active": {
-            "type": "boolean"
+            "type": "boolean",
+            "description": "Whether the breakpoint is armed right now. False for every breakpoint while the debugger is paused; true while the guest runs."
           },
           "hit_count": {
             "type": "integer"

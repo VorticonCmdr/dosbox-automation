@@ -172,7 +172,7 @@ void DisassembleCommand::Get(const Request& req, Response& res)
 	// debugger_disasm.cpp's own per-instruction byte cap - cheap
 	// individually, but matches SearchMemoryCommand/DebugStepCommand's
 	// own raised-deadline precedent for a bounded, non-trivial worst
-	// case under the held Bridge mutex.
+	// case on the emulation thread.
 	cmd.WaitForCompletion(2000);
 
 	if (cmd.page_not_present) {

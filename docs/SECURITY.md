@@ -22,7 +22,7 @@ analysis, and patches are welcome in public.
 ## Security model in short
 
 Most of the mechanism below is inherited from upstream unchanged; upstream's
-own [security documentation](https://dosbox-automation.org/0.84-da3/automation/security/)
+own [security documentation](https://www.dosbox-automation.org/0.84-da3/automation/security/)
 describes it in more detail (that page does not cover this fork's own
 additions: the auth opt-out and cross-origin check below, and a stricter
 `webserver_allow_remote` check than upstream's - it now rejects any
@@ -41,20 +41,33 @@ webserver an attack surface by design. The short version:
   the token file is not served over HTTP while auth is off.
 - The webserver binds to localhost only by default; any `webserver_bind_address`
   other than `127.0.0.1`, `::1`, or `localhost` needs `webserver_allow_remote=true`
-  (stricter than upstream, which only special-cases `0.0.0.0`/`::`). Host
-  header validation rejects DNS rebinding. Request bodies are capped.
+  (stricter than upstream, which only special-cases `0.0.0.0`/`::`).
+  Request bodies are capped.
+- The `Host` header is checked against DNS rebinding. It must be sent
+  exactly once, be a plain `host[:port]`, and name the bind address or, on a
+  loopback bind, `localhost` (a `localhost` bind also takes `127.0.0.1` and
+  `[::1]`). The comparison ignores case and the port. On a wildcard bind
+  (`0.0.0.0`, `::`) the reachable addresses can't be listed, so any IP
+  literal is accepted there, but no DNS name other than `localhost`:
+  rebinding needs a name to re-point. Anything else gets 403
+  (`forbidden_host`).
 - Requests from other websites are refused (this fork's own addition).
   A browser sends a GET or a plain-text POST to a loopback port without a
   preflight, so the missing CORS headers and the refused OPTIONS preflight
   only keep a foreign page from reading responses and from sending JSON
   content types or custom headers. The server therefore answers 403,
   whether or not auth is on, to any request whose `Origin` header is not
-  exactly its own (`http://<allowed host>:<port>`; `null` and `https`
-  fail) or whose `Sec-Fetch-Site` header is anything but `same-origin` or
-  `none`. Clients that send neither header (curl, scripts, the MCP bridge)
-  are unaffected. The static documentation pages can still be opened from
-  a link on another site, but refuse to be framed. This depends on the
-  browser sending those headers, which all current ones do.
+  exactly `http://` plus the `Host` that same request was accepted with
+  (`forbidden_origin`). There is no fixed list of origins: a page on one
+  accepted name can't call another, `null`, `https` and other ports fail,
+  and a `Host` without a port matches the listening port or no port. On
+  API routes a `Sec-Fetch-Site` header must be `same-origin` or `none`
+  (`forbidden_fetch_site`); `same-site` is refused too, since another port
+  on localhost is a different origin. Clients that send neither header
+  (curl, scripts, the MCP bridge) are unaffected. The static documentation
+  pages are exempt from the `Sec-Fetch-Site` check, so they can still be
+  opened from a link on another site, but they refuse to be framed. This
+  depends on the browser sending those headers, which all current ones do.
 - The bundled web UIs insert API data (host paths, file names, disassembly)
   as text, never as HTML.
 - Every MOUNT, BOOT, and drive-swap path is validated before a drive is

@@ -98,7 +98,7 @@ public:
 	static constexpr size_t MaxEntries    = 4096;
 	// Cap on the number of addresses a Sparse-mode handle tracks.
 	// Refine reads every tracked address individually, in one Bridge
-	// Command, with the Bridge mutex held for the whole call - without
+	// Command, on the emulation thread - without
 	// this cap a single diff on an unbounded candidate set could stall
 	// the emulation thread for as long as that takes.
 	static constexpr size_t MaxCandidates = 65536;

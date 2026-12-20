@@ -84,7 +84,7 @@ works the same as the explicit `*` form.
 
 | Command | Description |
 |---|---|
-| `IV [seg]:[off] [name]` | Name an address; the name replaces the raw address in the disassembly and data views from then on. This is the same list the REST API's `debug_watch_add`/`debug_watch_list`/`debug_watch_delete` operate on. |
+| `IV [seg]:[off] [name]` | Name an address; the name replaces the raw address in the disassembly and data views from then on. This is the same list the REST API's `/api/v1/debug/watches` routes (`GET`, `POST`, `DELETE`) operate on; the MCP tools `debug_watch_add`/`debug_watch_list`/`debug_watch_delete` wrap those. |
 | `SV [file]` | Save the current variable list to `file`. |
 | `LV [file]` | Load a variable list from `file`. |
 
@@ -180,11 +180,46 @@ routine produced. Real DOS, BIOS and DPMI answer the routine's interrupts.
 - Hardware interrupts stay off unless `timers` is set, so the same inputs
   always give the same result. With `timers` the PIC runs without wall-clock
   pacing; machine time then advances and isn't rewound.
-- The routine runs on the emulation thread while it holds the Bridge, so
-  other requests wait for it. `max_cycles` and `timeout_ms` bound it.
+- The routine runs on the emulation thread as a single Bridge command, so
+  other requests wait for it. The Bridge does not hold its lock while a
+  command runs; a nested `ProcessRequests()` from inside the routine just
+  returns. `GET /api/v1/status` reports `busy: true` for the duration.
+  `max_cycles` and `timeout_ms` bound it.
+- A near16 return stub has to lie in ordinary RAM. A `stub_offset` that
+  lands in video memory, an EMS page or the HMA with A20 off is refused
+  with 400.
 - The routine runs on the normal core whatever `core` is set to.
 
 Limits are in `capabilities.debug_call` of `GET /api/v1/dosbox/info`.
+
+### REST semantics worth knowing
+
+- Breakpoints and watches are capped at 256 each. `POST /debug/breakpoints`
+  answers 409 with `error_code` `breakpoint_limit` or `breakpoint_conflict`,
+  `POST /debug/watches` with `watch_limit` or `watch_exists`. Two
+  breakpoints are at the same place when their resolved addresses match,
+  however segment:offset is spelled.
+- A segment:offset that wraps past 4 GiB or, with paging off, lies outside
+  emulated memory is a 400 in every CPU mode. This goes for breakpoints,
+  memory conditions, watches and `run_to`.
+- A breakpoint added while the guest runs is armed at once (`active: true`).
+  While paused all breakpoints are disarmed, so the list shows
+  `active: false` until the next resume.
+- `run_to`, `step_over` and `step_out` plant a one-shot breakpoint. It is
+  removed at the next stop of any kind, not only at its target.
+- `POST /debug/pause` while paused does nothing and returns the stop the
+  guest is already in.
+- `GET /debug/wait` without `since_stop_id` returns the current stop when
+  paused and otherwise waits for the next one.
+- `DELETE /debug/watches` with an address removes every watch at that
+  address; `IV` can create several.
+- Backtrace reports frame 1 with low confidence when BP is probably not
+  the frame of the routine at the PC, and `step_out` then answers
+  `no_confident_caller_frame` without arming anything.
+- Disassembly shows the original bytes under armed breakpoints, never
+  faults the guest, and only reports `page_not_present` or `truncated`
+  when an instruction itself needs an unmapped byte. Branch targets of
+  16-bit code wrap at 64K.
 
 Stepping out of the current function and running to a specific address exist
 through the debugger REST API (`/api/v1/debug/step_out`,

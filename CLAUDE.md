@@ -64,7 +64,9 @@ python3 tests/run-e2e.py --category e2e        # manifest-driven installer autom
 python3 tests/run-e2e.py --list                # list available tests
 python3 tests/run-e2e.py --list-games          # list game manifests / disk availability
 ```
-`DOSBOX_BIN` env var points at the binary (default `build/debug-linux/dosbox`).
+`DOSBOX_BIN` env var points at the binary (default: the first existing preset
+build for the platform, falling back to `build/debug-linux/dosbox`; see
+`tests/integration/dosbox_bin.py`).
 
 The branch tip must build and pass the full test suite. The optional
 `scripts/tools/compile-commits.sh` checks individual commits for bisectability.
@@ -109,8 +111,11 @@ thread(s) via httplib). They never touch shared state directly.
   assets). Keep it exact-match; anything looser risks leaking the token file
   path.
 - Each API area has a `<name>.cpp`/`<name>.h` (or `private/<name>.h`) pair
-  under `src/webserver/`: `cpu`, `debug`, `dos`, `drive`, `freeze`, `input`,
-  `io_port`, `memory`, `video`, `capture`, `control`, `frame_tap`. Follow this
+  under `src/webserver/`: `backtrace`, `batch`, `capabilities`, `capture`,
+  `control`, `cpu`, `debug`, `debug_call`, `debug_events`, `disassemble`,
+  `dos`, `drive`, `frame_tap`, `freeze`, `guest_memory`, `input`,
+  `instance_files`, `io_port`, `memory`, `memory_snapshot`, `video`, `wait`.
+  Follow this
   pattern for new endpoint groups: a `*Command` (or `*Handlers`) struct with
   static handler methods, backed by a `Command` subclass that does the actual
   emulator-side work via the Bridge.

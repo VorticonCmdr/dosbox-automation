@@ -185,33 +185,19 @@ cmake --build --preset=release-linux-vcpkg
 
 Once built, you can launch dosbox-automation with the following commands.
 
+The vcpkg presets build into the same directories as the system-library
+presets (see `binaryDir` in `CMakePresets.json`).
+
 Debug build:
 
 ``` bash
-./build/debug-linux-vcpkg/dosbox
+./build/debug-linux/dosbox
 ```
 
 Release build:
 
 ``` bash
-./build/release-linux-vcpkg/dosbox
-```
-
-## Bisecting and building old versions
-
-Prior to release 0.83.0, the Meson build system was used. The following commands
-can be used to configure and build the project:
-
-```bash
-meson setup -Dbuildtype=release build
-meson compile -C build
-```
-
-Prior to release 0.77.0, the Autotools build system was used. A build script
-available in these old versions can be used (choose one for your compiler):
-
-```bash
-./scripts/build.sh -c clang -t release` or `./scripts/build.sh -c gcc -t release
+./build/release-linux/dosbox
 ```
 
 ## Unit tests

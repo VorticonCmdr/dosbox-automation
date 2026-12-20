@@ -116,12 +116,13 @@ click away via the linked `/api.html`.
 ### Web debugger
 
 `/debugger.html` needs no token to load — like the landing page and Swagger UI, it's a static
-page. Once open, paste the bearer token (from the token file or log preview) into the page itself;
-every actual debug/memory/CPU call it makes still requires it, same as any other API client.
+page. Once open, paste the bearer token into the page itself (it is in the token file, or
+whatever `DOSBOX_API_TOKEN` was set to; the log only shows a short preview). Every actual
+debug/memory/CPU call it makes still requires it, same as any other API client.
 
 ## Security
 
-If you open a web server, you open an attack surface. dosbox-automation ships with bearer token authentication, host header validation, mount path restrictions, and localhost-only binding — authentication itself can be turned off for local development (`webserver_require_auth`, loopback binds only). See [SECURITY.md](docs/SECURITY.md) for this fork's model and how to report an issue, or upstream's [security documentation](https://www.dosbox-automation.org/0.84-da1/automation/security/) for the base mechanism this fork inherits.
+If you open a web server, you open an attack surface. dosbox-automation ships with bearer token authentication, host header validation, mount path restrictions, and localhost-only binding — authentication itself can be turned off for local development (`webserver_require_auth`, loopback binds only). See [SECURITY.md](docs/SECURITY.md) for this fork's model and how to report an issue, or upstream's [security documentation](https://www.dosbox-automation.org/0.84-da3/automation/security/) for the base mechanism this fork inherits.
 
 ## Upstream project website
 

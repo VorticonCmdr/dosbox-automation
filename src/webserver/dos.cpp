@@ -318,7 +318,7 @@ std::vector<std::pair<uint32_t, AllocationInfo>> AllocationRegistry::List() cons
 // Both chains DOS_AllocateMemory can walk. Its own loops, and
 // DOS_CompressMemory before them, follow size fields until they meet a 'Z'
 // block with no bound: a guest-corrupted chain that wraps around hangs the
-// emulation thread with the Bridge mutex held, and a bad type byte can end
+// emulation thread, and a bad type byte can end
 // in E_Exit under mcb_fault_strategy=deny.
 static bool DosMcbChainsWellFormed()
 {
