@@ -4,6 +4,7 @@
 
 #include "private/dos.h"
 #include "bridge.h"
+#include "private/json_int.h"
 #include "webserver.h"
 
 #include <algorithm>
@@ -26,6 +27,8 @@ namespace Webserver {
 
 constexpr int DosBlockSize = 16;
 
+static_assert(ApiMcbOwner == MCB_DOS);
+
 std::vector<McbBlock> WalkMcbChain(const uint16_t start_segment,
                                    const McbReader& reader, const int max_blocks)
 {
@@ -46,7 +49,15 @@ std::vector<McbBlock> WalkMcbChain(const uint16_t start_segment,
 		}
 
 		chain.push_back(block);
-		seg = seg + block.size_paras + 1;
+
+		// A block that claims to run past segment 0xFFFF would wrap
+		// the walk back into low memory, where it can meet the same
+		// blocks again and never reach a 'Z'.
+		const int next_seg = seg + block.size_paras + 1;
+		if (next_seg > std::numeric_limits<uint16_t>::max()) {
+			break;
+		}
+		seg = static_cast<uint16_t>(next_seg);
 	}
 	return chain;
 }
@@ -54,6 +65,39 @@ std::vector<McbBlock> WalkMcbChain(const uint16_t start_segment,
 bool McbChainTruncated(const std::vector<McbBlock>& chain)
 {
 	return chain.empty() || !chain.back().is_last;
+}
+
+bool McbChainWellFormed(const uint16_t start_segment, const McbReader& reader)
+{
+	return !McbChainTruncated(
+	        WalkMcbChain(start_segment, reader, MaxMcbWalkBlocks));
+}
+
+McbFreeTotals SumFreeBlocks(const std::vector<McbBlock>& chain,
+                            const uint16_t end_segment)
+{
+	McbFreeTotals totals = {};
+	for (const auto& block : chain) {
+		if (block.segment >= end_segment) {
+			break;
+		}
+		if (block.psp_segment != MCB_FREE) {
+			continue;
+		}
+		const auto free_bytes = static_cast<uint32_t>(block.size_paras) *
+		                        DosBlockSize;
+		totals.free_bytes += free_bytes;
+		totals.largest_block_bytes = std::max(totals.largest_block_bytes,
+		                                      free_bytes);
+	}
+	return totals;
+}
+
+bool McbMatchesAllocation(const McbBlock& mcb, const AllocationInfo& info)
+{
+	const bool valid_type = mcb.type == 0x4D || mcb.type == 0x5A;
+	return valid_type && mcb.psp_segment == ApiMcbOwner &&
+	       static_cast<uint32_t>(mcb.size_paras) * DosBlockSize == info.size;
 }
 
 static McbBlock ReadMcbFromGuest(const uint16_t segment)
@@ -77,7 +121,7 @@ void DosInternalsCommand::Execute()
 	dos_swappable_area = PhysicalMake(DOS_SDA_SEG, DOS_SDA_OFS);
 	first_shell        = PhysicalMake(DOS_FIRST_SHELL, 0);
 
-	memory_map = WalkMcbChain(dos.firstMCB, ReadMcbFromGuest, 1000);
+	memory_map = WalkMcbChain(dos.firstMCB, ReadMcbFromGuest, MaxMcbWalkBlocks);
 	memory_map_truncated = McbChainTruncated(memory_map);
 
 	LOG_DEBUG("API: DosInternalsCommand()");
@@ -233,10 +277,19 @@ bool AllocationRegistry::IsFull() const
 }
 
 void AllocationRegistry::Add(const uint32_t addr, const uint32_t size,
-                             const MemoryArea area, const uint16_t owner_psp)
+                             const MemoryArea area)
 {
 	std::lock_guard<std::mutex> lock(mtx);
-	live_addrs[addr] = AllocationInfo{size, area, owner_psp};
+	live_addrs[addr] = AllocationInfo{size, area};
+}
+
+size_t AllocationRegistry::RemoveIf(
+        const std::function<bool(uint32_t, const AllocationInfo&)>& is_stale)
+{
+	std::lock_guard<std::mutex> lock(mtx);
+	return std::erase_if(live_addrs, [&](const auto& entry) {
+		return is_stale(entry.first, entry.second);
+	});
 }
 
 std::optional<AllocationInfo> AllocationRegistry::Remove(const uint32_t addr)
@@ -262,10 +315,54 @@ std::vector<std::pair<uint32_t, AllocationInfo>> AllocationRegistry::List() cons
 	return result;
 }
 
+// Both chains DOS_AllocateMemory can walk. Its own loops, and
+// DOS_CompressMemory before them, follow size fields until they meet a 'Z'
+// block with no bound: a guest-corrupted chain that wraps around hangs the
+// emulation thread with the Bridge mutex held, and a bad type byte can end
+// in E_Exit under mcb_fault_strategy=deny.
+static bool DosMcbChainsWellFormed()
+{
+	if (!McbChainWellFormed(dos.firstMCB, ReadMcbFromGuest)) {
+		return false;
+	}
+	const uint16_t umb_start = dos_infoblock.GetStartOfUMBChain();
+	return umb_start != UmbStartSegment ||
+	       McbChainWellFormed(umb_start, ReadMcbFromGuest);
+}
+
+static McbBlock ReadMcbOfAllocation(const uint32_t addr)
+{
+	return ReadMcbFromGuest(static_cast<uint16_t>(addr / DosBlockSize - 1));
+}
+
+// Drops DOS-area entries whose block the guest has since freed, resized
+// or overwritten, so they are neither listed as live nor counted toward
+// MaxEntries.
+static void PruneStaleAllocations()
+{
+	AllocationRegistry::Instance().RemoveIf([](const uint32_t addr,
+	                                           const AllocationInfo& info) {
+		return info.area != MemoryArea::Xms &&
+		       !McbMatchesAllocation(ReadMcbOfAllocation(addr), info);
+	});
+}
+
 void AllocMemoryCommand::AllocDos()
 {
-	uint16_t blocks   = (bytes + DosBlockSize - 1) / DosBlockSize;
-	auto old_strategy = DOS_GetMemAllocStrategy();
+	if (!DosMcbChainsWellFormed()) {
+		failure = AllocFailure::McbChainCorrupt;
+		return;
+	}
+	if (area == MemoryArea::Uma &&
+	    dos_infoblock.GetStartOfUMBChain() != UmbStartSegment) {
+		// The allocator would search conventional memory instead.
+		failure = AllocFailure::UmbUnavailable;
+		return;
+	}
+
+	uint16_t blocks = static_cast<uint16_t>((bytes + DosBlockSize - 1) /
+	                                        DosBlockSize);
+	const auto old_strategy = DOS_GetMemAllocStrategy();
 	uint16_t segment  = 0;
 
 	uint16_t new_strategy = 0;
@@ -303,27 +400,33 @@ void AllocMemoryCommand::AllocDos()
 	default: assertm(false, "Invalid memory area"); break;
 	}
 
+	// The guest did not make this call, so it must not find a DOS error
+	// code it never caused.
+	const auto saved_errorcode = dos.errorcode;
+
 	DOS_SetMemAllocStrategy(new_strategy);
+	const auto ok = DOS_AllocateMemory(&segment, &blocks);
+	DOS_SetMemAllocStrategy(old_strategy);
 
-	auto ok = DOS_AllocateMemory(&segment, &blocks);
-	addr    = PhysicalMake(segment, 0);
+	dos.errorcode = saved_errorcode;
 
-	LOG_DEBUG("API: AllocMemoryCommand(%d): result=%d, %d bytes at %p (DOS allocator)",
+	LOG_DEBUG("API: AllocMemoryCommand(%d): result=%d, %d bytes at segment %04x (DOS allocator)",
 	          bytes,
 	          ok,
 	          blocks * DosBlockSize,
-	          addr);
-
-	DOS_SetMemAllocStrategy(old_strategy);
+	          segment);
 
 	if (!ok) {
-		addr = 0;
-	} else if (blocks * DosBlockSize < bytes) {
-		DOS_FreeMemory(segment);
-		addr = 0;
-	} else {
-		allocated_bytes = static_cast<uint32_t>(blocks) * DosBlockSize;
+		failure = AllocFailure::InsufficientMemory;
+		return;
 	}
+
+	// DOS_AllocateMemory hands the block to the running program. See
+	// ApiMcbOwner for why it must not stay there.
+	DOS_MCB(static_cast<uint16_t>(segment - 1)).SetPSPSeg(ApiMcbOwner);
+
+	addr            = PhysicalMake(segment, 0);
+	allocated_bytes = static_cast<uint32_t>(blocks) * DosBlockSize;
 }
 
 void AllocMemoryCommand::AllocXms()
@@ -339,15 +442,20 @@ void AllocMemoryCommand::AllocXms()
 	          handle,
 	          num_pages * MEM_PAGE_SIZE,
 	          addr);
+
+	if (!addr) {
+		failure = AllocFailure::InsufficientMemory;
+	}
 }
 
 void AllocMemoryCommand::Execute()
 {
+	PruneStaleAllocations();
+
 	if (AllocationRegistry::Instance().IsFull()) {
 		// Refuse rather than mint an address the registry cannot
 		// track: FreeMemoryCommand would never be able to free it.
-		addr          = 0;
-		registry_full = true;
+		failure = AllocFailure::RegistryFull;
 		return;
 	}
 
@@ -357,40 +465,25 @@ void AllocMemoryCommand::Execute()
 		AllocXms();
 	}
 
-	if (addr) {
-		// dos.psp() is stable to read here: AllocDos/AllocXms never
-		// change it, they only read it (AllocDos indirectly, inside
-		// DOS_AllocateMemory). Meaningless for Xms - MEM_AllocatePages
-		// has no concept of a PSP owner - so left at its default (0)
-		// there; FreeMemoryCommand only consults it for Conv/Uma.
-		const uint16_t owner_psp = (area == MemoryArea::Xms) ? 0
-		                                                     : dos.psp();
-		AllocationRegistry::Instance().Add(addr, allocated_bytes, area, owner_psp);
+	if (failure == AllocFailure::None) {
+		AllocationRegistry::Instance().Add(addr, allocated_bytes, area);
 	}
 }
 
 void AllocMemoryCommand::Post(const httplib::Request& req, httplib::Response& res)
 {
-	auto j        = json::parse(req.body);
-	uint32_t size = j.at("size");
+	const auto j = json::parse(req.body);
+	RequireJsonObject(j);
 
-	// AllocMemoryCommand's constructor takes a uint16_t byte count, as
-	// does every allocator underneath it (DOS memory blocks are
-	// paragraph-counted with a uint16_t block count). Without this
-	// check, a size above 65535 narrows silently at the constructor
-	// call: a request for 65536 truncates to 0 and allocates nothing
-	// while still reporting a "valid" address.
-	constexpr uint32_t MaxAllocBytes = std::numeric_limits<uint16_t>::max();
-	if (size == 0 || size > MaxAllocBytes) {
-		throw std::invalid_argument("'size' must be between 1 and " +
-		                            std::to_string(MaxAllocBytes) + " bytes");
-	}
+	// DOS memory blocks are counted in paragraphs with a 16-bit count,
+	// and AllocMemoryCommand takes the byte count as uint16_t.
+	const auto size = RequireJsonInt<uint16_t>(j, "size", 1);
 
 	const auto area = [&]() {
 		using enum MemoryArea;
 
 		if (j.contains("area")) {
-			std::string req_area = j["area"];
+			auto req_area = RequireJsonString(j, "area");
 			upcase(req_area);
 
 			if (req_area == "CONV") {
@@ -412,7 +505,7 @@ void AllocMemoryCommand::Post(const httplib::Request& req, httplib::Response& re
 		using enum AllocStrategy;
 
 		if (j.contains("strategy")) {
-			std::string req_strategy = j["strategy"];
+			auto req_strategy = RequireJsonString(j, "strategy");
 			upcase(req_strategy);
 
 			if (req_strategy == "FIRST_FIT") {
@@ -437,35 +530,49 @@ void AllocMemoryCommand::Post(const httplib::Request& req, httplib::Response& re
 	AllocMemoryCommand cmd(size, area, strategy);
 	cmd.WaitForCompletion();
 
-	if (cmd.addr) {
-		json j;
-		j["addr"] = cmd.addr;
-		send_json(res, j);
-	} else {
-		res.status = httplib::StatusCode::ServiceUnavailable_503;
-		json err;
-		// Structured error_code/retryable alongside the message,
-		// matching the shape the centralized exception handler gives
-		// every other route (webserver.cpp's send_error) - this path
-		// can't reuse that helper directly (it's file-local there), but
-		// dosbox-mcp's DosboxClient._handle() depends on both fields
-		// being present to tell this failure's two causes apart
-		// programmatically, not just in the free-text message. Neither
-		// cause clears on its own, so retryable stays false for both -
-		// a caller must free something (registry_full) or free up guest
-		// memory (insufficient_memory) before retrying, not just wait.
-		if (cmd.registry_full) {
-			err["error"] = "allocation registry is full (" +
-			               std::to_string(AllocationRegistry::MaxEntries) +
-			               " live entries) - free some allocations first";
-			err["error_code"] = "registry_full";
-		} else {
-			err["error"] = "insufficient free memory for this allocation";
-			err["error_code"] = "insufficient_memory";
-		}
-		err["retryable"] = false;
-		send_json(res, err);
+	if (cmd.failure == AllocFailure::None) {
+		json result;
+		result["addr"] = cmd.addr;
+		send_json(res, result);
+		return;
 	}
+
+	// error_code/retryable are added by hand to match the shape the
+	// central exception handler gives every other route (webserver.cpp's
+	// send_error is file-local). Clients tell the causes apart by
+	// error_code. None of them clears by waiting, so retryable is false.
+	json err;
+	switch (cmd.failure) {
+	case AllocFailure::RegistryFull:
+		res.status   = httplib::StatusCode::ServiceUnavailable_503;
+		err["error"] = "allocation registry is full (" +
+		               std::to_string(AllocationRegistry::MaxEntries) +
+		               " live entries) - free some allocations first";
+		err["error_code"] = "registry_full";
+		break;
+	case AllocFailure::McbChainCorrupt:
+		res.status = httplib::StatusCode::Conflict_409;
+		err["error"] =
+		        "the guest's DOS memory chain is not well formed, so "
+		        "the DOS allocator was not run";
+		err["error_code"] = "mcb_chain_corrupt";
+		break;
+	case AllocFailure::UmbUnavailable:
+		res.status = httplib::StatusCode::Conflict_409;
+		err["error"] =
+		        "area UMA is not available: this machine has no upper "
+		        "memory blocks";
+		err["error_code"] = "umb_unavailable";
+		break;
+	case AllocFailure::InsufficientMemory:
+	case AllocFailure::None:
+		res.status   = httplib::StatusCode::ServiceUnavailable_503;
+		err["error"] = "insufficient free memory for this allocation";
+		err["error_code"] = "insufficient_memory";
+		break;
+	}
+	err["retryable"] = false;
+	send_json(res, err);
 }
 
 void FreeMemoryCommand::Execute()
@@ -481,22 +588,20 @@ void FreeMemoryCommand::Execute()
 	}
 
 	if (removed->area != MemoryArea::Xms) {
-		// DOS_FreeMemory's own segment-to-MCB relationship
-		// (dos_memory.cpp): the MCB header sits one paragraph before
-		// the data segment it returned. Re-read who currently owns it
-		// - see AllocationInfo::owner_psp for why this can have
-		// changed since allocation without this registry ever
-		// hearing about it.
-		const DOS_MCB mcb(static_cast<uint16_t>(addr / DosBlockSize) - 1);
-		if (mcb.GetPSPSeg() != removed->owner_psp) {
+		// DOS_FreeMemory only looks at the type byte. Type, size and
+		// owner together say the block is still the one this API
+		// allocated; if the guest freed, resized or overwrote it, the
+		// memory may be someone else's by now.
+		if (!McbMatchesAllocation(ReadMcbOfAllocation(addr), *removed)) {
 			owner_changed = true;
 			success       = false;
 			return;
 		}
-	}
 
-	if (addr < XMS_START * MEM_PAGE_SIZE) {
-		success = DOS_FreeMemory(addr / DosBlockSize);
+		const auto saved_errorcode = dos.errorcode;
+		success = DOS_FreeMemory(static_cast<uint16_t>(addr / DosBlockSize));
+		dos.errorcode = saved_errorcode;
+
 		LOG_DEBUG("API: FreeMemoryCommand(%p): success=%d (DOS allocator)",
 		          addr,
 		          success);
@@ -515,53 +620,59 @@ void FreeMemoryCommand::Execute()
 
 void FreeMemoryCommand::Post(const httplib::Request& req, httplib::Response& res)
 {
-	auto j        = json::parse(req.body);
-	uint32_t addr = j.at("addr");
+	const auto j = json::parse(req.body);
+	RequireJsonObject(j);
+	const auto addr = RequireJsonInt<uint32_t>(j, "addr");
 
 	FreeMemoryCommand cmd(addr);
 	cmd.WaitForCompletion();
 
-	if (!cmd.success) {
-		res.status = httplib::StatusCode::BadRequest_400;
-		json err;
-		// See AllocMemoryCommand::Post's identical comment on why
-		// error_code/retryable are added by hand here rather than via
-		// the (file-local) send_error helper.
-		if (cmd.owner_changed) {
-			err["error"] =
-			        "addr's owner has changed since it was allocated - "
-			        "the program it belonged to has likely exited and "
-			        "DOS has since reused this memory for a different, "
-			        "currently-running program; freeing it now would "
-			        "corrupt that program's memory, so this has been "
-			        "refused";
-			err["error_code"] = "owner_changed";
-		} else {
-			err["error"] =
-			        "addr was not allocated through this API, was "
-			        "already freed, or the engine could not free it";
-			err["error_code"] = "not_allocated";
-		}
-		err["retryable"] = false;
-		send_json(res, err);
+	if (cmd.success) {
+		json result;
+		result["status"] = "ok";
+		result["addr"]   = addr;
+		send_json(res, result);
+		return;
 	}
+
+	res.status = httplib::StatusCode::BadRequest_400;
+	json err;
+	// See AllocMemoryCommand::Post's comment on why error_code/retryable
+	// are added by hand.
+	if (cmd.owner_changed) {
+		err["error"] =
+		        "the DOS memory block at addr is no longer the one this "
+		        "API allocated: the guest has freed, resized or "
+		        "overwritten it. Freeing it now could release memory "
+		        "that belongs to a running program, so this has been "
+		        "refused";
+		err["error_code"] = "owner_changed";
+	} else {
+		err["error"] =
+		        "addr was not allocated through this API, was "
+		        "already freed, or the engine could not free it";
+		err["error_code"] = "not_allocated";
+	}
+	err["retryable"] = false;
+	send_json(res, err);
 }
 
 void MemoryAllocationsCommand::Execute()
 {
+	PruneStaleAllocations();
 	allocations = AllocationRegistry::Instance().List();
 
-	const auto conv_chain = WalkMcbChain(dos.firstMCB, ReadMcbFromGuest, 1000);
+	const auto conv_chain  = WalkMcbChain(dos.firstMCB,
+	                                      ReadMcbFromGuest,
+	                                      MaxMcbWalkBlocks);
 	conventional_truncated = McbChainTruncated(conv_chain);
-	for (const auto& block : conv_chain) {
-		if (block.psp_segment == MCB_FREE) {
-			const auto free_bytes = static_cast<uint32_t>(block.size_paras) *
-			                        DosBlockSize;
-			conventional_free_bytes += free_bytes;
-			conventional_largest_block_bytes = std::max(
-			        conventional_largest_block_bytes, free_bytes);
-		}
-	}
+
+	// With UMBs linked in (DOS_LinkUMBsToMemChain), this walk carries on
+	// through the upper memory blocks, which are counted separately
+	// below. Conventional memory ends where the UMB chain starts.
+	const auto conv_totals  = SumFreeBlocks(conv_chain, UmbStartSegment);
+	conventional_free_bytes = conv_totals.free_bytes;
+	conventional_largest_block_bytes = conv_totals.largest_block_bytes;
 
 	// GetStartOfUMBChain() reads UmbStartSegment when a UMB chain is
 	// linked, or 0xffff when it isn't - nothing in the engine ever
@@ -576,16 +687,11 @@ void MemoryAllocationsCommand::Execute()
 	// failing safe.
 	if (const uint16_t umb_start = dos_infoblock.GetStartOfUMBChain();
 	    umb_start == UmbStartSegment) {
-		const auto umb_chain = WalkMcbChain(umb_start, ReadMcbFromGuest, 1000);
-		umb_truncated = McbChainTruncated(umb_chain);
-		for (const auto& block : umb_chain) {
-			if (block.psp_segment == MCB_FREE) {
-				const auto free_bytes = static_cast<uint32_t>(
-				                                block.size_paras) *
-				                        DosBlockSize;
-				umb_free_bytes += free_bytes;
-			}
-		}
+		const auto umb_chain = WalkMcbChain(umb_start,
+		                                    ReadMcbFromGuest,
+		                                    MaxMcbWalkBlocks);
+		umb_truncated        = McbChainTruncated(umb_chain);
+		umb_free_bytes       = SumFreeBlocks(umb_chain).free_bytes;
 	}
 
 	xms_free_bytes = MEM_FreeTotal() * MEM_PAGE_SIZE;

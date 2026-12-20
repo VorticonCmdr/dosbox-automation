@@ -36,6 +36,14 @@ struct McbBlock {
 
 using McbReader = std::function<McbBlock(uint16_t segment)>;
 
+// Upper bound on blocks followed in one walk of a guest MCB chain. Real
+// chains hold a few dozen blocks.
+constexpr int MaxMcbWalkBlocks = 1000;
+
+// Follows the chain from `start_segment` until its 'Z' block. Stops early,
+// leaving the chain without a last block, on a bad type byte, after
+// `max_blocks`, or when a block's size would carry the walk past segment
+// 0xFFFF.
 std::vector<McbBlock> WalkMcbChain(uint16_t start_segment,
                                    const McbReader& reader, int max_blocks);
 
@@ -46,6 +54,20 @@ std::vector<McbBlock> WalkMcbChain(uint16_t start_segment,
 // surface that rather than silently reporting a partial result as
 // complete.
 bool McbChainTruncated(const std::vector<McbBlock>& chain);
+
+// True when the chain at `start_segment` reaches its 'Z' block within
+// MaxMcbWalkBlocks. The DOS allocator must not be run on a chain that
+// fails this: it walks with no bound of its own.
+bool McbChainWellFormed(uint16_t start_segment, const McbReader& reader);
+
+struct McbFreeTotals {
+	uint32_t free_bytes          = 0;
+	uint32_t largest_block_bytes = 0;
+};
+
+// Free bytes in the blocks of `chain` that start below `end_segment`.
+McbFreeTotals SumFreeBlocks(const std::vector<McbBlock>& chain,
+                            uint16_t end_segment = 0xFFFF);
 
 // Get pointers to interesting data structures, this command is just to prevent
 // breakages if these ever change and users hard-code these offsets. It's not
@@ -105,18 +127,25 @@ struct AllocationInfo {
 	// out, matching the LOG_DEBUG lines in AllocDos/AllocXms.
 	uint32_t size   = 0;
 	MemoryArea area = MemoryArea::Conv;
-	// The PSP DOS_AllocateMemory stamped this block's MCB with
-	// (dos.psp() at allocation time) - meaningless (left 0) for Xms,
-	// which is page-allocator-backed and never MCB/PSP-tracked at all.
-	// FreeMemoryCommand re-reads the block's *current* MCB owner before
-	// freeing a Conv/Uma entry and refuses if it no longer matches this:
-	// DOS_FreeProcessMemory silently reclaims every block a program
-	// owns when that program exits, with no notification to this
-	// registry, so a still-tracked address can by then legitimately
-	// belong to a different, currently-running program - freeing it
-	// would corrupt that program's memory, not just fail cleanly.
-	uint16_t owner_psp = 0;
 };
+
+// MCB owner given to every block allocated in the Conv and Uma areas: the
+// value DOS uses for memory that belongs to the system (MCB_DOS).
+//
+// DOS_AllocateMemory hands a new block to whichever program is running.
+// Left like that, DOS_FreeProcessMemory takes the block back when that
+// program exits without this registry hearing of it, and a relaunched
+// program gets the same PSP segment, so an owner check cannot tell the
+// API's block from one the new program allocated at the same place.
+// Owned by the system instead, a block lives until memory/free releases
+// it, whatever programs start or exit in between.
+constexpr uint16_t ApiMcbOwner = 0x0008;
+
+// True when `mcb`, the header in front of a Conv/Uma allocation, still
+// describes that allocation: valid type byte, the recorded size, owned
+// by ApiMcbOwner. False once the guest has freed, resized or overwritten
+// the block.
+bool McbMatchesAllocation(const McbBlock& mcb, const AllocationInfo& info);
 
 // Tracks addresses this API has allocated and not yet freed, so
 // FreeMemoryCommand can refuse to reach DOS_FreeMemory/MEM_ReleasePages
@@ -134,15 +163,13 @@ public:
 	static constexpr size_t MaxEntries = 4096;
 
 	bool IsFull() const;
-	void Add(uint32_t addr, uint32_t size, MemoryArea area,
-	         uint16_t owner_psp = 0);
+	void Add(uint32_t addr, uint32_t size, MemoryArea area);
 
 	// nullopt if addr was never allocated through this API, or was
 	// already freed - the caller must not proceed to free it. Otherwise
-	// the removed entry, so the caller can still use its area/owner_psp
-	// after this call (e.g. the current-owner check described on
-	// AllocationInfo::owner_psp) without a second lookup of an entry
-	// this call has already erased.
+	// the removed entry, so the caller can still check it against the
+	// block's MCB (McbMatchesAllocation) without a second lookup of an
+	// entry this call has already erased.
 	std::optional<AllocationInfo> Remove(uint32_t addr);
 
 	// Every currently-live allocation, address ascending - the order is
@@ -150,11 +177,28 @@ public:
 	// order matters for a route a caller might poll repeatedly.
 	std::vector<std::pair<uint32_t, AllocationInfo>> List() const;
 
+	// Removes every entry `is_stale` returns true for and returns how
+	// many went. `is_stale` runs with the registry locked and must not
+	// call back into it.
+	size_t RemoveIf(const std::function<bool(uint32_t, const AllocationInfo&)>& is_stale);
+
 	static AllocationRegistry& Instance();
 
 private:
 	mutable std::mutex mtx                                  = {};
 	std::unordered_map<uint32_t, AllocationInfo> live_addrs = {};
+};
+
+enum class AllocFailure {
+	None,
+	// AllocationRegistry::MaxEntries live allocations already.
+	RegistryFull,
+	InsufficientMemory,
+	// The guest's MCB chain does not reach a proper end, so the DOS
+	// allocator was not run on it.
+	McbChainCorrupt,
+	// Area Uma on a machine without an upper memory chain.
+	UmbUnavailable,
 };
 
 class AllocMemoryCommand : public Command {
@@ -170,16 +214,23 @@ public:
 	void Execute() override;
 	static void Post(const httplib::Request& req, httplib::Response& res);
 
+	// Physical address of the new block. 0 unless Failure() is None.
+	uint32_t Addr() const
+	{
+		return addr;
+	}
+	AllocFailure Failure() const
+	{
+		return failure;
+	}
+
 private:
 	MemoryArea area          = {};
 	AllocStrategy strategy   = AllocStrategy::BestFit;
 	uint32_t addr            = 0;
 	uint16_t bytes           = 0;
 	uint32_t allocated_bytes = 0;
-	// Set instead of addr staying 0 for the ordinary "engine is out of
-	// room" case, so Post can report which one actually happened
-	// instead of a single generic failure message.
-	bool registry_full = false;
+	AllocFailure failure     = AllocFailure::None;
 
 	void AllocDos();
 	void AllocXms();
@@ -192,12 +243,22 @@ public:
 	void Execute() override;
 	static void Post(const httplib::Request& req, httplib::Response& res);
 
+	bool Succeeded() const
+	{
+		return success;
+	}
+	bool OwnerChanged() const
+	{
+		return owner_changed;
+	}
+
 private:
 	uint32_t addr = 0;
 	bool success  = false;
 	// Set instead of success staying false for the ordinary "never
 	// allocated/already freed" case, so Post can report the more
-	// specific reason - see AllocationInfo::owner_psp.
+	// specific reason: the block's MCB no longer matches the allocation
+	// (McbMatchesAllocation). The name is the error_code clients know.
 	bool owner_changed = false;
 };
 

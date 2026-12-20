@@ -8,9 +8,12 @@
 
 #include <gtest/gtest.h>
 
+using Webserver::MaxMcbWalkBlocks;
 using Webserver::McbBlock;
 using Webserver::McbChainTruncated;
+using Webserver::McbChainWellFormed;
 using Webserver::SanitizeDosHandleName;
+using Webserver::SumFreeBlocks;
 using Webserver::WalkMcbChain;
 
 namespace {
@@ -132,6 +135,145 @@ TEST(SanitizeDosHandleNameTest, HighBitBytesAreNonPrintable)
 	std::array<char, 8> raw = {
 	        static_cast<char>(0xFF), 'A', 'B', 'C', 'D', 'E', 'F', 'G'};
 	EXPECT_EQ(SanitizeDosHandleName(raw), "");
+}
+
+// -- Chains a guest can build to trap an unbounded walker --
+
+TEST(DosMap, StopsWhenABlockRunsPastTheLastSegment)
+{
+	// An 'M' block of 0xFFFF paragraphs: segment + size + 1 wraps to
+	// the very same segment, so DOS's own walk never ends.
+	int reads   = 0;
+	auto reader = [&](uint16_t) -> McbBlock {
+		++reads;
+		return {0, 0x4D, 0x0008, 0xFFFF, "", false};
+	};
+	const auto chain = WalkMcbChain(0x0100, reader, 1000);
+	EXPECT_EQ(reads, 1);
+	ASSERT_EQ(chain.size(), 1u);
+	EXPECT_TRUE(McbChainTruncated(chain));
+}
+
+TEST(DosMap, StopsWhenAWrapWouldLandOnAnEarlierBlock)
+{
+	// 0xF000 + 0x1FFF + 1 wraps to 0x1000, back at the first block: a
+	// two-block loop with valid type bytes all the way.
+	auto reader = [](const uint16_t seg) -> McbBlock {
+		if (seg == 0x1000) {
+			return {0, 0x4D, 0x0008, 0xDFFF, "", false};
+		}
+		return {0, 0x4D, 0x0008, 0x1FFF, "", false};
+	};
+	const auto chain = WalkMcbChain(0x1000, reader, 1000);
+	ASSERT_EQ(chain.size(), 2u);
+	EXPECT_EQ(chain[1].segment, 0xF000);
+	EXPECT_TRUE(McbChainTruncated(chain));
+}
+
+TEST(DosMap, ABlockEndingExactlyAtTheLastSegmentIsFollowed)
+{
+	auto reader = [](const uint16_t seg) -> McbBlock {
+		if (seg == 0xFFFF) {
+			return {0, 0x5A, 0x0000, 0x0000, "", false};
+		}
+		return {0, 0x4D, 0x0008, static_cast<uint16_t>(0xFFFF - seg - 1), "", false};
+	};
+	const auto chain = WalkMcbChain(0x1000, reader, 1000);
+	ASSERT_EQ(chain.size(), 2u);
+	EXPECT_EQ(chain[1].segment, 0xFFFF);
+	EXPECT_FALSE(McbChainTruncated(chain));
+}
+
+TEST(McbChainWellFormedTest, TrueForAChainThatReachesItsEnd)
+{
+	auto reader = [](const uint16_t seg) -> McbBlock {
+		if (seg == 0x0100) {
+			return {0, 0x4D, 0x0008, 0x000B, "", false};
+		}
+		return {0, 0x5A, 0x0000, 0x0010, "", false};
+	};
+	EXPECT_TRUE(McbChainWellFormed(0x0100, reader));
+}
+
+TEST(McbChainWellFormedTest, FalseForABadTypeByte)
+{
+	// Under mcb_fault_strategy=deny the DOS allocator's triage can end
+	// the emulator on one of these.
+	auto reader = [](const uint16_t seg) -> McbBlock {
+		if (seg == 0x0100) {
+			return {0, 0x4D, 0x0008, 0x000B, "", false};
+		}
+		return {0, 0xFF, 0x0000, 0x0010, "", false};
+	};
+	EXPECT_FALSE(McbChainWellFormed(0x0100, reader));
+
+	auto garbage = [](uint16_t) -> McbBlock {
+		return {0, 0x00, 0x0000, 0x0000, "", false};
+	};
+	EXPECT_FALSE(McbChainWellFormed(0x0100, garbage));
+}
+
+TEST(McbChainWellFormedTest, FalseForAChainThatWraps)
+{
+	auto reader = [](uint16_t) -> McbBlock {
+		return {0, 0x4D, 0x0000, 0xFFFF, "", false};
+	};
+	EXPECT_FALSE(McbChainWellFormed(0x0100, reader));
+}
+
+TEST(McbChainWellFormedTest, FalseForAChainLongerThanTheBound)
+{
+	// Zero-size 'M' blocks: each step moves one paragraph, valid all
+	// the way, and far more of them than any real chain has.
+	int reads   = 0;
+	auto reader = [&](uint16_t) -> McbBlock {
+		++reads;
+		return {0, 0x4D, 0x0000, 0x0000, "", false};
+	};
+	EXPECT_FALSE(McbChainWellFormed(0x0100, reader));
+	EXPECT_EQ(reads, MaxMcbWalkBlocks);
+}
+
+// -- SumFreeBlocks --
+
+TEST(SumFreeBlocksTest, AddsFreeBlocksAndTracksTheLargest)
+{
+	const std::vector<McbBlock> chain = {
+	        {0x0100, 0x4D, 0x0008, 0x0010, "", false},
+	        {0x0111, 0x4D, 0x0000, 0x0020, "", false},
+	        {0x0132, 0x4D, 0x0850, 0x0100, "", false},
+	        {0x0233, 0x5A, 0x0000, 0x0040, "",  true},
+	};
+	const auto totals = SumFreeBlocks(chain);
+	EXPECT_EQ(totals.free_bytes, (0x20u + 0x40u) * 16);
+	EXPECT_EQ(totals.largest_block_bytes, 0x40u * 16);
+}
+
+TEST(SumFreeBlocksTest, StopsAtTheEndSegment)
+{
+	// The conventional chain with UMBs linked in: its last block is an
+	// 'M', followed by the system block covering video memory at 0x9FFF
+	// and the free upper memory block. Counting that one as conventional
+	// memory reported it twice, here and under umbFreeBytes.
+	const std::vector<McbBlock> chain = {
+	        {0x0100, 0x4D, 0x0850, 0x1000,   "", false},
+	        {0x1101, 0x4D, 0x0000, 0x8EFD,   "", false},
+	        {0x9FFF, 0x4D, 0x0008, 0x3000, "SC", false},
+	        {0xD000, 0x5A, 0x0000, 0x1FFF,   "",  true},
+	};
+	const auto conventional = SumFreeBlocks(chain, 0x9FFF);
+	EXPECT_EQ(conventional.free_bytes, 0x8EFDu * 16);
+	EXPECT_EQ(conventional.largest_block_bytes, 0x8EFDu * 16);
+
+	const auto everything = SumFreeBlocks(chain);
+	EXPECT_EQ(everything.free_bytes, (0x8EFDu + 0x1FFFu) * 16);
+}
+
+TEST(SumFreeBlocksTest, EmptyChainIsZero)
+{
+	const auto totals = SumFreeBlocks({});
+	EXPECT_EQ(totals.free_bytes, 0u);
+	EXPECT_EQ(totals.largest_block_bytes, 0u);
 }
 
 } // namespace
