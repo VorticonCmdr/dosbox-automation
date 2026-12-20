@@ -6,6 +6,7 @@
 #define DOSBOX_WEBSERVER_INPUT_H
 
 #include "bridge.h"
+#include "hardware/input/mouse.h"
 #include "libs/http/http.h"
 #include "libs/json/json.h"
 
@@ -35,15 +36,22 @@ struct InputEvent {
 	// Mouse move params
 	float x_rel = 0, y_rel = 0;
 	float x_abs = 0, y_abs = 0;
-	// Whether x_abs/y_abs were explicitly given (as opposed to
-	// defaulted to 0) - a hand-authored mouse_move event's (0,0) is a
+	// Whether x_abs/y_abs are guest pixel coordinates to warp the
+	// INT 33h cursor to - a hand-authored mouse_move event's (0,0) is a
 	// legal target, so presence has to be tracked separately from the
-	// value. Only ever set true by the /input/sequence JSON parser;
-	// InputRecording::OnMouseMove never sets it, since a recorded
-	// event's x_abs/y_abs are host window coordinates (see
-	// EventToJson), not the guest pixel coordinates this flag promises
-	// dispatch_input_event.
+	// value. Set by the /input/sequence JSON parser, and by a recording
+	// for the one event that anchors the cursor (MakeCursorAnchorEvent).
+	// On every other recorded move it is false and x_abs/y_abs are host
+	// window coordinates (see EventToJson), kept for inspection only.
 	bool has_abs = false;
+
+	// Pointer position inside the draw area, 0.0 to 1.0 per axis, for
+	// a move made while the mouse was not captured (seamless): the
+	// INT 33h driver took the cursor position from the host pointer,
+	// so replay has to give it the position, not just the deltas.
+	float x_norm  = 0;
+	float y_norm  = 0;
+	bool has_norm = false;
 
 	// Mouse button params
 	std::string button = {};
@@ -69,29 +77,67 @@ public:
 	bool Empty() const;
 	void Clear();
 
+	// Takes over everything `other` holds, leaving it empty.
+	void Absorb(HeldInputs& other);
+
+	// KBD_KEYS values and button names, in the order they were pressed.
+	const std::vector<int>& Keys() const;
+	const std::vector<std::string>& Buttons() const;
+
 private:
 	std::vector<int> keys            = {};
 	std::vector<std::string> buttons = {};
 };
 
 // Serializes one event the same way RecordingHandlers::PostStop's
-// include_events=true response does - a recorded MouseMove's absolute
+// include_events=true response does. A recorded MouseMove's host window
 // position comes out as 'host_x_abs'/'host_y_abs' (host window pixels
-// at record time), never 'x_abs'/'y_abs' (the request-body field,
-// guest DOS screen pixels - see dispatch_input_event and
-// MOUSEDOS_SetPosition), so a dump can never be reposted verbatim as a
-// /input/sequence body and silently warp the cursor with the wrong
-// numbers. Exposed for testing.
+// at record time, for inspection), never as 'x_abs'/'y_abs' (the
+// request-body field, guest DOS screen pixels - see dispatch_input_event
+// and MOUSEDOS_SetPosition): /input/sequence ignores the host_ fields,
+// so a reposted dump cannot warp the cursor with numbers from the wrong
+// coordinate space. A move recorded with the mouse not captured also
+// has 'x_norm'/'y_norm'. The cursor anchor event is the exception: its
+// position is in guest pixels and comes out as 'x_abs'/'y_abs'.
+// Exposed for testing.
 nlohmann::json EventToJson(const InputEvent& ev);
 
+// What a recording stores for one pointer movement reported by the
+// mouse move hook, and how a later movement in the same rendered frame
+// is folded into it (summed deltas, latest position and mode).
+// Exposed for testing.
+InputEvent MakeRecordedMove(const MouseMoveHookEvent& move, double t_ms,
+                            uint64_t frame);
+void MergeRecordedMove(InputEvent& recorded, const MouseMoveHookEvent& move,
+                       double t_ms);
+
+// The event a recording puts ahead of its first mouse event: a warp of
+// the INT 33h cursor to where it was at that moment. Relative movement
+// only replays onto the same guest pixels if it starts from the same
+// place. Exposed for testing.
+InputEvent MakeCursorAnchorEvent(const MouseDosPosition& position, double t_ms,
+                                 uint64_t frame);
+
 // Upper bound for an event's position on the replay timeline ('t',
-// 'delay_ms' after accumulation, and 'cps'-derived timing). PIC_AddEvent
-// (hardware/pic.h) turns this delay into `CPU_CycleMax * delay_ms` CPU
-// cycles and asserts the result fits an int32_t; an unbounded value from
-// the request body reaches that assert directly (or is undefined
-// behaviour with asserts compiled out). No legitimate automation
-// sequence needs a timeline longer than this.
+// 'delay_ms' after accumulation, and 'cps'-derived timing). A sanity
+// limit: no legitimate automation sequence needs a longer timeline, and
+// a finite bound keeps the timing arithmetic well away from the edges
+// of a double. It is not what keeps PIC_AddEvent's delay in range; a
+// delay this long would overflow the PIC's cycle arithmetic at any
+// cycles setting above about 24. SplitPicDelay takes care of that.
 inline constexpr double MaxEventTimeMs = 24.0 * 60 * 60 * 1000; // 24 hours
+
+// The PIC-timed engine waits for an event in hops of at most
+// PicMaxEventDelayMs (hardware/pic.h), the longest delay PIC_AddEvent
+// can take at every cycles setting. `now_ms` is the hop to schedule
+// now, `later_ms` what is left to wait once it has passed (0 if the
+// delay fits one hop). A negative or non-finite delay is taken as 0.
+// Exposed for testing.
+struct PicDelayHop {
+	double now_ms   = 0;
+	double later_ms = 0;
+};
+PicDelayHop SplitPicDelay(double delay_ms);
 
 // Generous upper bound for a frame-relative event's target frame (a
 // billion frames is months of continuous playback at any real frame
@@ -100,11 +146,11 @@ inline constexpr double MaxEventTimeMs = 24.0 * 60 * 60 * 1000; // 24 hours
 inline constexpr uint64_t MaxEventFrame = 1'000'000'000;
 
 // A cps near zero makes ExpandTextToEvents' step_ms (1000/cps) huge:
-// accumulated across up to MaxTypedTextChars characters, that reaches the
-// same PIC_AddEvent overflow MaxEventTimeMs guards against. MinTypingCps
-// is already an unrealistically slow "one keystroke every 10 seconds";
-// MaxTypedTextChars characters at that rate stays comfortably under
-// MaxEventTimeMs.
+// accumulated across up to MaxTypedTextChars characters, that runs past
+// the timeline bound MaxEventTimeMs sets for 't' and 'delay_ms'.
+// MinTypingCps is already an unrealistically slow "one keystroke every
+// 10 seconds"; MaxTypedTextChars characters at that rate stays
+// comfortably under MaxEventTimeMs.
 inline constexpr double MinTypingCps = 0.1;
 inline constexpr double MaxTypingCps = 1000.0;
 
@@ -142,8 +188,9 @@ inline constexpr double ReplayStallThresholdMs = 5000.0;
 
 // How far past its due time (emulated ms) the PIC-timed chain's handler
 // may be before the chain is taken for dead. The handler normally runs
-// within the tick it was scheduled for; it only goes missing when
-// PIC_AddEvent dropped it because the PIC event queue was full.
+// within the tick it was scheduled for. The chain already aborts on the
+// spot when PIC_AddEvent reports a full queue, so this only catches an
+// event that went missing some other way.
 inline constexpr double PicLostEventGraceMs = 250.0;
 
 // Position of `current_frame` on a frame-timed chain's own timeline, or
@@ -164,11 +211,8 @@ inline constexpr double MaxMouseDelta = 32767.0;
 bool IsValidMouseDelta(double delta);
 
 // Bounds for an event's position on the replay timeline and a
-// frame-relative event's target frame. PIC_AddEvent (hardware/pic.h)
-// turns an event's time into CPU cycles and asserts the result fits an
-// int32_t; these reject anything that would reach that assert (or be
-// undefined behaviour with asserts compiled out) before it does.
-// Exposed for testing.
+// frame-relative event's target frame, see MaxEventTimeMs and
+// MaxEventFrame. Rejects NaN too. Exposed for testing.
 bool IsValidEventTimeMs(double t_ms);
 bool IsValidEventFrame(int64_t frame);
 
@@ -188,6 +232,17 @@ inline constexpr int64_t MaxMouseCoordinate = 65535;
 // Exposed for testing.
 bool IsValidMouseCoordinate(int64_t value);
 
+// A mouse_move event's 'x_norm'/'y_norm': finite and within 0.0 to 1.0.
+// Exposed for testing.
+bool IsValidNormalizedPosition(double value);
+
+// A frame-timed sequence needs a frame on every event. One that has it
+// on only some would get frame 0 for the rest, and those would fire
+// right behind their predecessor whatever their 't' says. True if
+// `with_frame` of `total` events is all of them or none.
+// Exposed for testing.
+bool IsConsistentFrameTiming(size_t with_frame, size_t total);
+
 // The same bound, applied to a JSON number's raw double value before
 // it's ever narrowed to an integer type: rejects non-finite (NaN/Inf)
 // and genuinely fractional (100.5) values in addition to
@@ -205,6 +260,10 @@ public:
 	InputSequenceCommand(std::vector<InputEvent> events, bool has_frame_data);
 	void Execute() override;
 	static void Post(const httplib::Request& req, httplib::Response& res);
+
+	// The chain's timer event could not be queued (PIC event queue
+	// full). Nothing was scheduled; `error` is set as well.
+	bool schedule_failed = false;
 
 private:
 	void ExecuteFrameBased();
@@ -226,6 +285,9 @@ public:
 	{}
 	void Execute() override;
 	static void Post(const httplib::Request& req, httplib::Response& res);
+
+	// See InputSequenceCommand::schedule_failed.
+	bool schedule_failed = false;
 
 private:
 	std::vector<InputEvent> events = {};
@@ -272,8 +334,9 @@ size_t EventCount();
 double DurationMs();
 bool IsTruncated();
 
+// The On* functions run on the emulation thread, from the input hooks.
 void OnKeyEvent(int key, bool pressed);
-void OnMouseMove(float x_rel, float y_rel, float x_abs, float y_abs);
+void OnMouseMove(const MouseMoveHookEvent& move);
 void OnMouseButton(const std::string& button, bool pressed);
 void OnMouseWheel(float delta);
 
@@ -345,6 +408,11 @@ void ReplayDispatchFrame(uint64_t current_frame);
 // total/dispatched/elapsed_ms/drift_ms rather than zeroing them out -
 // checking status right after a replay ends (or a stall aborts it) is
 // the normal sequence.
+//
+// held_keys/held_buttons name what sequences have pressed and not
+// released: by a chain still running, or left down on purpose by one
+// that finished (a lone press is how a client holds a key). A release
+// from any source takes the entry out again.
 struct ReplayStatus {
 	bool active            = false;
 	std::string engine     = "none";
@@ -353,6 +421,9 @@ struct ReplayStatus {
 	double elapsed_ms      = 0;
 	double drift_ms        = 0;
 	uint64_t current_frame = 0;
+
+	std::vector<std::string> held_keys    = {};
+	std::vector<std::string> held_buttons = {};
 };
 
 namespace InputReplay {
@@ -370,7 +441,8 @@ ReplayStatus GetStatus();
 } // namespace InputReplay
 
 // DELETE /api/v1/input/replay: drain both chains, release the keys and
-// mouse buttons they still hold down, cancel any pending PIC
+// mouse buttons they still hold down and the ones finished sequences
+// left down, cancel any pending PIC
 // event for the PIC-timed one (PIC_RemoveEvents must run on the
 // emulation thread - pic_input_handler already takes pending_mutex
 // there, so this is not a new lock-ordering risk), and clear the
@@ -383,6 +455,10 @@ public:
 
 	bool cancelled_pic   = false;
 	bool cancelled_frame = false;
+
+	// Names of what was let go, see ReplayStatus.
+	std::vector<std::string> released_keys    = {};
+	std::vector<std::string> released_buttons = {};
 };
 
 struct ReplayHandlers {

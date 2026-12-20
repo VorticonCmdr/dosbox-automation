@@ -4,7 +4,9 @@
 
 #include "webserver/input.h"
 
+#include "cpu/cpu.h"
 #include "hardware/input/keyboard.h"
+#include "hardware/pic.h"
 
 #include <cstdint>
 #include <gtest/gtest.h>
@@ -50,6 +52,11 @@ TEST(EventTimeValidation, RejectsExtremeValueThatWouldOverflowPicMakeCycles)
 	// to assert-fail (debug) or invoke undefined behaviour (release) in
 	// PIC_MakeCycles from a single malformed request.
 	EXPECT_FALSE(IsValidEventTimeMs(1e308));
+}
+
+TEST(EventTimeValidation, RejectsNaN)
+{
+	EXPECT_FALSE(IsValidEventTimeMs(std::numeric_limits<double>::quiet_NaN()));
 }
 
 TEST(EventFrameValidation, AcceptsZero)
@@ -239,16 +246,16 @@ TEST(EventToJsonTest, MouseMoveSerializesHostAbsFieldsNotRequestAbsFields)
 	// A recorded MouseMove's absolute position must come out as
 	// host_x_abs/host_y_abs, in a genuinely different coordinate space
 	// (host window pixels) from the request-body 'x_abs'/'y_abs' field
-	// (guest DOS screen pixels) - reposting this dump verbatim as a
-	// /input/sequence body must fail loudly on the unrecognized field
-	// name rather than silently misinterpreting the coordinate space.
+	// (guest DOS screen pixels) - /input/sequence ignores the host_
+	// fields, so a dump posted back verbatim cannot have its host
+	// position taken for a guest one.
 	InputEvent ev;
 	ev.type    = InputEvent::Type::MouseMove;
 	ev.x_rel   = 5.0f;
 	ev.y_rel   = -2.0f;
 	ev.x_abs   = 320.0f;
 	ev.y_abs   = 180.0f;
-	ev.has_abs = false; // never set by the recording pipeline
+	ev.has_abs = false; // only the cursor anchor event sets it
 
 	const auto j = EventToJson(ev);
 
@@ -658,6 +665,324 @@ TEST_F(RecordingStoreTest, SaveStillOverwritesAnExistingNameAtCapacity)
 	}
 	EXPECT_TRUE(RecordingStore::Save("slot3", {MakeKeyEvent(0, 0)}, false, 1));
 	EXPECT_EQ(RecordingStore::Get("slot3")->size(), 1u);
+}
+
+} // namespace
+
+namespace {
+
+// -- PIC delay hops --
+
+using Webserver::MaxEventTimeMs;
+using Webserver::SplitPicDelay;
+
+constexpr double Int32Max = std::numeric_limits<int32_t>::max();
+
+TEST(PicDelayHopTest, TheTimelineBoundAloneDoesNotFitThePicArithmetic)
+{
+	// Why the hops exist: PIC_MakeCycles multiplies the delay by the
+	// cycles per millisecond and needs the product in an int32_t. The
+	// longest allowed timeline overflows that even at the default 3000
+	// cycles, let alone at the maximum.
+	EXPECT_GT(MaxEventTimeMs * 3000.0, Int32Max);
+	EXPECT_GT(MaxEventTimeMs * CpuCyclesMax, Int32Max);
+}
+
+TEST(PicDelayHopTest, AHopFitsThePicArithmeticAtTheHighestCyclesSetting)
+{
+	// One more millisecond than the hop: PIC_AddEvent adds the
+	// position within the current tick to the delay.
+	EXPECT_LE((PicMaxEventDelayMs + 1.0) * CpuCyclesMax, Int32Max);
+}
+
+TEST(PicDelayHopTest, AShortDelayIsOneHop)
+{
+	const auto hop = SplitPicDelay(250.0);
+	EXPECT_EQ(hop.now_ms, 250.0);
+	EXPECT_EQ(hop.later_ms, 0.0);
+}
+
+TEST(PicDelayHopTest, TheBoundaryIsStillOneHop)
+{
+	const auto hop = SplitPicDelay(PicMaxEventDelayMs);
+	EXPECT_EQ(hop.now_ms, PicMaxEventDelayMs);
+	EXPECT_EQ(hop.later_ms, 0.0);
+}
+
+TEST(PicDelayHopTest, ALongDelayIsCutAtTheBound)
+{
+	const auto hop = SplitPicDelay(60000.0);
+	EXPECT_EQ(hop.now_ms, PicMaxEventDelayMs);
+	EXPECT_EQ(hop.later_ms, 60000.0 - PicMaxEventDelayMs);
+}
+
+TEST(PicDelayHopTest, HopsOfTheLongestTimelineStayInBoundsAndAddUp)
+{
+	double left_ms   = MaxEventTimeMs;
+	double waited_ms = 0.0;
+	int num_hops     = 0;
+
+	while (left_ms > 0.0) {
+		const auto hop = SplitPicDelay(left_ms);
+		ASSERT_GT(hop.now_ms, 0.0);
+		ASSERT_LE(hop.now_ms, PicMaxEventDelayMs);
+		ASSERT_LE((hop.now_ms + 1.0) * CpuCyclesMax, Int32Max);
+		waited_ms += hop.now_ms;
+		left_ms = hop.later_ms;
+		++num_hops;
+	}
+	EXPECT_EQ(waited_ms, MaxEventTimeMs);
+	EXPECT_EQ(num_hops, static_cast<int>(MaxEventTimeMs / PicMaxEventDelayMs));
+}
+
+TEST(PicDelayHopTest, ZeroNegativeAndNonFiniteDelaysBecomeAnImmediateHop)
+{
+	const double bad_delays[] = {0.0,
+	                             -5.0,
+	                             std::numeric_limits<double>::quiet_NaN(),
+	                             std::numeric_limits<double>::infinity(),
+	                             -std::numeric_limits<double>::infinity()};
+	for (const auto delay_ms : bad_delays) {
+		const auto hop = SplitPicDelay(delay_ms);
+		EXPECT_EQ(hop.now_ms, 0.0);
+		EXPECT_EQ(hop.later_ms, 0.0);
+	}
+}
+
+// -- Frame timing consistency --
+
+using Webserver::IsConsistentFrameTiming;
+
+TEST(FrameTimingConsistencyTest, AllOrNoneIsConsistent)
+{
+	EXPECT_TRUE(IsConsistentFrameTiming(0, 0));
+	EXPECT_TRUE(IsConsistentFrameTiming(0, 5));
+	EXPECT_TRUE(IsConsistentFrameTiming(5, 5));
+}
+
+TEST(FrameTimingConsistencyTest, SomeButNotAllIsNot)
+{
+	EXPECT_FALSE(IsConsistentFrameTiming(1, 5));
+	EXPECT_FALSE(IsConsistentFrameTiming(4, 5));
+}
+
+// -- Normalised pointer position --
+
+using Webserver::IsValidNormalizedPosition;
+
+TEST(NormalizedPositionValidation, AcceptsTheUnitRange)
+{
+	EXPECT_TRUE(IsValidNormalizedPosition(0.0));
+	EXPECT_TRUE(IsValidNormalizedPosition(0.5));
+	EXPECT_TRUE(IsValidNormalizedPosition(1.0));
+}
+
+TEST(NormalizedPositionValidation, RejectsOutsideAndNonFinite)
+{
+	EXPECT_FALSE(IsValidNormalizedPosition(-0.001));
+	EXPECT_FALSE(IsValidNormalizedPosition(1.001));
+	EXPECT_FALSE(IsValidNormalizedPosition(1e300));
+	EXPECT_FALSE(IsValidNormalizedPosition(
+	        std::numeric_limits<double>::quiet_NaN()));
+	EXPECT_FALSE(IsValidNormalizedPosition(
+	        std::numeric_limits<double>::infinity()));
+}
+
+// -- What a recording stores for mouse movement --
+
+using Webserver::MakeCursorAnchorEvent;
+using Webserver::MakeRecordedMove;
+using Webserver::MergeRecordedMove;
+
+MouseMoveHookEvent MakeHookMove(const float x_rel, const float y_rel,
+                                const bool is_absolute, const float x_norm = 0.0f,
+                                const float y_norm = 0.0f)
+{
+	MouseMoveHookEvent move = {};
+	move.x_rel              = x_rel;
+	move.y_rel              = y_rel;
+	move.x_abs              = 111.0f;
+	move.y_abs              = 222.0f;
+	move.is_absolute        = is_absolute;
+	move.x_norm             = x_norm;
+	move.y_norm             = y_norm;
+	return move;
+}
+
+TEST(RecordedMoveTest, ACapturedMoveIsRelativeOnly)
+{
+	// The position a captured mouse reports is where the hidden host
+	// pointer happens to be, so it must not end up in the recording as
+	// something to replay.
+	const auto ev = MakeRecordedMove(MakeHookMove(3.0f, -4.0f, false, 0.7f, 0.2f),
+	                                 12.5,
+	                                 7);
+	EXPECT_EQ(ev.type, InputEvent::Type::MouseMove);
+	EXPECT_EQ(ev.t_ms, 12.5);
+	EXPECT_EQ(ev.frame, 7u);
+	EXPECT_EQ(ev.x_rel, 3.0f);
+	EXPECT_EQ(ev.y_rel, -4.0f);
+	EXPECT_FALSE(ev.has_norm);
+	EXPECT_EQ(ev.x_norm, 0.0f);
+	EXPECT_EQ(ev.y_norm, 0.0f);
+	EXPECT_FALSE(ev.has_abs);
+}
+
+TEST(RecordedMoveTest, ASeamlessMoveKeepsItsPosition)
+{
+	const auto ev = MakeRecordedMove(MakeHookMove(3.0f, -4.0f, true, 0.25f, 0.75f),
+	                                 0.0,
+	                                 0);
+	EXPECT_TRUE(ev.has_norm);
+	EXPECT_EQ(ev.x_norm, 0.25f);
+	EXPECT_EQ(ev.y_norm, 0.75f);
+	EXPECT_EQ(ev.x_rel, 3.0f);
+	// The host window position stays what it was: inspection only.
+	EXPECT_EQ(ev.x_abs, 111.0f);
+	EXPECT_FALSE(ev.has_abs);
+}
+
+TEST(RecordedMoveTest, MergingSumsTheDeltasAndTakesTheLatestPosition)
+{
+	auto ev = MakeRecordedMove(MakeHookMove(3.0f, -4.0f, true, 0.25f, 0.75f),
+	                           1.0,
+	                           2);
+	MergeRecordedMove(ev, MakeHookMove(1.0f, 1.0f, true, 0.5f, 0.5f), 1.5);
+
+	EXPECT_EQ(ev.x_rel, 4.0f);
+	EXPECT_EQ(ev.y_rel, -3.0f);
+	EXPECT_EQ(ev.t_ms, 1.5);
+	EXPECT_EQ(ev.frame, 2u);
+	EXPECT_TRUE(ev.has_norm);
+	EXPECT_EQ(ev.x_norm, 0.5f);
+	EXPECT_EQ(ev.y_norm, 0.5f);
+}
+
+TEST(RecordedMoveTest, MergingACapturedSampleDropsThePosition)
+{
+	auto ev = MakeRecordedMove(MakeHookMove(3.0f, 0.0f, true, 0.25f, 0.75f),
+	                           1.0,
+	                           2);
+	MergeRecordedMove(ev, MakeHookMove(1.0f, 0.0f, false, 0.9f, 0.9f), 1.5);
+
+	EXPECT_FALSE(ev.has_norm);
+	EXPECT_EQ(ev.x_norm, 0.0f);
+	EXPECT_EQ(ev.x_rel, 4.0f);
+}
+
+TEST(RecordedMoveTest, TheCursorAnchorIsAGuestPixelWarp)
+{
+	MouseDosPosition position = {};
+	position.x                = 320;
+	position.y                = 96;
+
+	const auto ev = MakeCursorAnchorEvent(position, 40.0, 3);
+	EXPECT_EQ(ev.type, InputEvent::Type::MouseMove);
+	EXPECT_EQ(ev.t_ms, 40.0);
+	EXPECT_EQ(ev.frame, 3u);
+	EXPECT_TRUE(ev.has_abs);
+	EXPECT_EQ(ev.x_abs, 320.0f);
+	EXPECT_EQ(ev.y_abs, 96.0f);
+	EXPECT_EQ(ev.x_rel, 0.0f);
+	EXPECT_FALSE(ev.has_norm);
+}
+
+TEST(EventToJsonTest, ASeamlessMoveGainsTheNormalisedPosition)
+{
+	const auto j = EventToJson(MakeRecordedMove(
+	        MakeHookMove(3.0f, -4.0f, true, 0.25f, 0.75f), 0.0, 0));
+
+	EXPECT_EQ(j.at("x_norm"), 0.25f);
+	EXPECT_EQ(j.at("y_norm"), 0.75f);
+	EXPECT_EQ(j.at("host_x_abs"), 111.0f);
+	EXPECT_FALSE(j.contains("x_abs"));
+}
+
+TEST(EventToJsonTest, ACapturedMoveHasTheSameShapeAsBefore)
+{
+	// A recording made before positions were stored has exactly these
+	// fields, and one made with a captured mouse still does.
+	const auto j = EventToJson(
+	        MakeRecordedMove(MakeHookMove(3.0f, -4.0f, false), 0.0, 0));
+
+	EXPECT_EQ(j.size(), 7u);
+	for (const auto* field :
+	     {"t", "frame", "type", "x_rel", "y_rel", "host_x_abs", "host_y_abs"}) {
+		EXPECT_TRUE(j.contains(field)) << field;
+	}
+}
+
+TEST(EventToJsonTest, TheCursorAnchorComesOutInTheRequestFields)
+{
+	MouseDosPosition position = {};
+	position.x                = 320;
+	position.y                = 96;
+
+	const auto j = EventToJson(MakeCursorAnchorEvent(position, 0.0, 0));
+
+	EXPECT_EQ(j.at("type"), "mouse_move");
+	EXPECT_EQ(j.at("x_abs"), 320.0f);
+	EXPECT_EQ(j.at("y_abs"), 96.0f);
+	// Guest pixels, so not under the host_ names, and no position to
+	// replay as a pointer move either.
+	EXPECT_FALSE(j.contains("host_x_abs"));
+	EXPECT_FALSE(j.contains("x_norm"));
+}
+
+// -- HeldInputs: what a finished chain hands over --
+
+TEST(HeldInputsTest, ExposesWhatIsHeldInPressOrder)
+{
+	HeldInputs held;
+	held.Track(MakeKey(30, true));
+	held.Track(MakeButton("left", true));
+	held.Track(MakeKey(42, true));
+	held.Track(MakeKey(30, false));
+
+	EXPECT_EQ(held.Keys(), std::vector<int>{42});
+	EXPECT_EQ(held.Buttons(), std::vector<std::string>{"left"});
+}
+
+TEST(HeldInputsTest, AbsorbTakesOverAndEmptiesTheSource)
+{
+	HeldInputs kept;
+	kept.Track(MakeKey(30, true));
+
+	HeldInputs chain;
+	chain.Track(MakeKey(42, true));
+	chain.Track(MakeButton("right", true));
+
+	kept.Absorb(chain);
+
+	EXPECT_TRUE(chain.Empty());
+	EXPECT_EQ(kept.Keys(), (std::vector<int>{30, 42}));
+	EXPECT_EQ(kept.Buttons(), std::vector<std::string>{"right"});
+}
+
+TEST(HeldInputsTest, AbsorbDoesNotHoldTheSameInputTwice)
+{
+	HeldInputs kept;
+	kept.Track(MakeKey(30, true));
+
+	HeldInputs chain;
+	chain.Track(MakeKey(30, true));
+
+	kept.Absorb(chain);
+
+	// One release is all the guest needs, and all it should get.
+	EXPECT_EQ(kept.TakeReleaseEvents().size(), 1u);
+}
+
+TEST(HeldInputsTest, AReleaseEndsAHoldThatWasAbsorbed)
+{
+	HeldInputs chain;
+	chain.Track(MakeKey(30, true));
+
+	HeldInputs kept;
+	kept.Absorb(chain);
+	kept.Track(MakeKey(30, false));
+
+	EXPECT_TRUE(kept.Empty());
 }
 
 } // namespace

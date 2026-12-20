@@ -73,8 +73,18 @@ void PIC_DeActivateIRQ(uint8_t irq);
 void PIC_runIRQs();
 bool PIC_RunQueue();
 
-//Delay in milliseconds
-void PIC_AddEvent(PIC_EventHandler handler, double delay, uint32_t val = 0);
+// Longest delay that is safe to hand to PIC_AddEvent at any cycles
+// setting. The delay of the event at the head of the queue is turned
+// into CPU cycles (PIC_MakeCycles in AddEntry, and again in PIC_RunQueue)
+// and has to fit an int32_t: at CpuCyclesMax that leaves room for about
+// 1073 ms. The extra millisecond covers the tick fraction PIC_AddEvent
+// adds to the delay. Callers that wait longer schedule in hops.
+constexpr double PicMaxEventDelayMs = 1000.0;
+static_assert((PicMaxEventDelayMs + 1.0) * CpuCyclesMax <= INT32_MAX);
+
+// Delay in milliseconds. False if the event queue was full and the
+// event was dropped.
+bool PIC_AddEvent(PIC_EventHandler handler, double delay, uint32_t val = 0);
 void PIC_RemoveEvents(PIC_EventHandler handler);
 void PIC_RemoveSpecificEvents(PIC_EventHandler handler, uint32_t val);
 

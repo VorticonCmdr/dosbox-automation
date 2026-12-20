@@ -486,3 +486,107 @@ TEST(InputSequencePost, RejectsOutOfRangeOrNonNumericWheelDelta)
 }
 
 } // namespace
+
+namespace {
+
+std::string PostSequenceError(const std::string& body)
+{
+	httplib::Request req;
+	req.body = body;
+	httplib::Response res;
+	InputSequenceCommand::Post(req, res);
+	if (res.status != 400) {
+		return "status " + std::to_string(res.status);
+	}
+	return nlohmann::json::parse(res.body).at("error").get<std::string>();
+}
+
+// -- Frame timing on only some events --
+
+TEST(InputSequencePost, RejectsFrameOnOnlySomeEvents)
+{
+	// The event without a frame used to get frame 0 and fire right
+	// after the press, whatever its 't' said.
+	const auto error = PostSequenceError(R"({"events": [
+	        {"type": "key", "key": "KBD_a", "pressed": true, "frame": 10},
+	        {"type": "key", "key": "KBD_a", "pressed": false, "t": 500}]})");
+
+	EXPECT_NE(error.find("1 of 2"), std::string::npos) << error;
+	EXPECT_NE(error.find("'frame'"), std::string::npos) << error;
+}
+
+TEST(InputSequencePost, RejectsFrameMissingFromOneEventOfMany)
+{
+	std::string body = R"({"events": [)";
+	for (int i = 0; i < 9; ++i) {
+		body += R"({"type": "key", "key": "KBD_a", "frame": )" +
+		        std::to_string(i) + "},";
+	}
+	body += R"({"type": "key", "key": "KBD_a", "pressed": false}]})";
+
+	const auto error = PostSequenceError(body);
+	EXPECT_NE(error.find("9 of 10"), std::string::npos) << error;
+}
+
+// -- The position fields of a recorded mouse move --
+
+TEST(InputSequencePost, RejectsXNormWithoutYNorm)
+{
+	const auto error = PostSequenceError(
+	        R"({"events": [{"type": "mouse_move", "x_norm": 0.5}]})");
+	EXPECT_NE(error.find("together"), std::string::npos) << error;
+}
+
+TEST(InputSequencePost, RejectsNormalisedPositionOutsideTheUnitRange)
+{
+	EXPECT_EQ(PostSequenceStatus(
+	                  R"({"events": [{"type": "mouse_move", "x_norm": 1.5, "y_norm": 0.5}]})"),
+	          400);
+	EXPECT_EQ(PostSequenceStatus(
+	                  R"({"events": [{"type": "mouse_move", "x_norm": 0.5, "y_norm": -0.1}]})"),
+	          400);
+	EXPECT_EQ(PostSequenceStatus(
+	                  R"({"events": [{"type": "mouse_move", "x_norm": 1e300, "y_norm": 0}]})"),
+	          400);
+}
+
+TEST(InputSequencePost, RejectsNonNumericNormalisedPosition)
+{
+	EXPECT_EQ(PostSequenceStatus(
+	                  R"({"events": [{"type": "mouse_move", "x_norm": "0.5", "y_norm": 0.5}]})"),
+	          400);
+	EXPECT_EQ(PostSequenceStatus(
+	                  R"({"events": [{"type": "mouse_move", "x_norm": 0.5, "y_norm": null}]})"),
+	          400);
+	EXPECT_EQ(PostSequenceStatus(
+	                  R"({"events": [{"type": "mouse_move", "x_norm": true, "y_norm": 0.5}]})"),
+	          400);
+}
+
+TEST(InputSequencePost, RejectsGuestPixelsAndNormalisedPositionTogether)
+{
+	const auto error = PostSequenceError(R"({"events": [{"type": "mouse_move",
+	        "x_abs": 10, "y_abs": 10, "x_norm": 0.5, "y_norm": 0.5}]})");
+	EXPECT_NE(error.find("not both"), std::string::npos) << error;
+}
+
+TEST(InputSequencePost, RejectsNonNumericHostPosition)
+{
+	// Ignored when well-formed, but still not a place for arbitrary
+	// JSON to ride along.
+	const auto error = PostSequenceError(R"({"events": [{"type": "mouse_move",
+	        "host_x_abs": {"a": [1, 2, 3]}, "host_y_abs": 5}]})");
+	EXPECT_NE(error.find("host_x_abs"), std::string::npos) << error;
+}
+
+TEST(InputSequencePost, PositionFieldsBelongToMouseMovesOnly)
+{
+	EXPECT_EQ(PostSequenceStatus(
+	                  R"({"events": [{"type": "key", "key": "KBD_a", "x_norm": 0.5, "y_norm": 0.5}]})"),
+	          400);
+	EXPECT_EQ(PostSequenceStatus(
+	                  R"({"events": [{"type": "mouse_button", "host_x_abs": 1}]})"),
+	          400);
+}
+
+} // namespace

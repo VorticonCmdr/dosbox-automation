@@ -459,11 +459,11 @@ static void AddEntry(PICEntry * entry) {
 static bool InEventService = false;
 static double srv_lag = 0.0;
 
-void PIC_AddEvent(PIC_EventHandler handler, double delay, uint32_t val)
+bool PIC_AddEvent(PIC_EventHandler handler, double delay, uint32_t val)
 {
 	if (!pic_queue.free_entry) {
 		LOG(LOG_PIC,LOG_ERROR)("Event queue full");
-		return;
+		return false;
 	}
 	PICEntry * entry=pic_queue.free_entry;
 	if(InEventService) entry->index = delay + srv_lag;
@@ -473,6 +473,7 @@ void PIC_AddEvent(PIC_EventHandler handler, double delay, uint32_t val)
 	entry->value=val;
 	pic_queue.free_entry=pic_queue.free_entry->next;
 	AddEntry(entry);
+	return true;
 }
 
 void PIC_RemoveSpecificEvents(PIC_EventHandler handler, uint32_t val)

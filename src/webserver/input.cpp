@@ -37,6 +37,27 @@ bool IsValidEventTimeMs(const double t_ms)
 	return t_ms >= 0 && t_ms <= MaxEventTimeMs;
 }
 
+PicDelayHop SplitPicDelay(const double delay_ms)
+{
+	if (!(delay_ms > 0.0) || !std::isfinite(delay_ms)) {
+		return {};
+	}
+	PicDelayHop hop = {};
+	hop.now_ms      = std::min(delay_ms, PicMaxEventDelayMs);
+	hop.later_ms    = delay_ms - hop.now_ms;
+	return hop;
+}
+
+bool IsValidNormalizedPosition(const double value)
+{
+	return std::isfinite(value) && value >= 0.0 && value <= 1.0;
+}
+
+bool IsConsistentFrameTiming(const size_t with_frame, const size_t total)
+{
+	return with_frame == 0 || with_frame == total;
+}
+
 bool IsValidEventFrame(const int64_t frame)
 {
 	return frame >= 0 && static_cast<uint64_t>(frame) <= MaxEventFrame;
@@ -293,6 +314,30 @@ void HeldInputs::Clear()
 	buttons.clear();
 }
 
+void HeldInputs::Absorb(HeldInputs& other)
+{
+	const auto append_new = [](auto& held, const auto& more) {
+		for (const auto& id : more) {
+			if (std::find(held.begin(), held.end(), id) == held.end()) {
+				held.push_back(id);
+			}
+		}
+	};
+	append_new(keys, other.keys);
+	append_new(buttons, other.buttons);
+	other.Clear();
+}
+
+const std::vector<int>& HeldInputs::Keys() const
+{
+	return keys;
+}
+
+const std::vector<std::string>& HeldInputs::Buttons() const
+{
+	return buttons;
+}
+
 std::optional<uint64_t> ReplayRelativeFrame(const uint64_t armed_at_frame,
                                             const uint64_t current_frame)
 {
@@ -327,6 +372,12 @@ static void inject_input_event(const InputEvent& ev)
 			// the caller most likely wants.
 			MOUSEDOS_SetPosition(static_cast<uint16_t>(ev.x_abs),
 			                     static_cast<uint16_t>(ev.y_abs));
+		} else if (ev.has_norm) {
+			// Recorded with the mouse not captured: the INT 33h
+			// driver placed its cursor from the pointer position
+			// then, and has to again. The deltas still go along
+			// for the mickey counters.
+			MOUSE_InjectMovedAbsolute(ev.x_rel, ev.y_rel, ev.x_norm, ev.y_norm);
 		} else {
 			MOUSE_InjectMoved(ev.x_rel, ev.y_rel);
 		}
@@ -346,22 +397,51 @@ static void inject_input_event(const InputEvent& ev)
 	in_replay_dispatch = false;
 }
 
+// What sequences that ran to their end left pressed, on purpose: a lone
+// press is how a client holds a key across requests. Kept so that status
+// can show it and DELETE /input/replay can let go of it. Shared by both
+// engines, so it has its own mutex; always the innermost lock, like
+// last_engine_mutex.
+static std::mutex left_held_mutex;
+static HeldInputs left_held;
+
+// A release, whoever sent it, ends a hold a finished sequence left.
+static void forget_left_held(const InputEvent& release)
+{
+	std::lock_guard<std::mutex> lock(left_held_mutex);
+	left_held.Track(release);
+}
+
 static void dispatch_input_event(const InputEvent& ev, HeldInputs& held)
 {
 	inject_input_event(ev);
 	held.Track(ev);
+	if (!ev.pressed) {
+		forget_left_held(ev);
+	}
+}
+
+// Hands what a chain that ran to its end still holds over to left_held.
+// Caller holds the chain's mutex.
+static void keep_held_after_completion(HeldInputs& held)
+{
+	std::lock_guard<std::mutex> lock(left_held_mutex);
+	left_held.Absorb(held);
 }
 
 // Lets go of what a chain that is being cut short still holds down. Its
 // queued releases are gone, and a key left down keeps auto-repeating in
 // the guest. The key-up bypasses the buffer-space check on purpose: with
 // a full buffer the break code is lost, but KEYBOARD_AddKey still stops
-// the typematic repeat. Emulation thread only.
-static void release_held(HeldInputs& held)
+// the typematic repeat. Returns what it released. Emulation thread only.
+static std::vector<InputEvent> release_held(HeldInputs& held)
 {
-	for (const auto& ev : held.TakeReleaseEvents()) {
+	auto releases = held.TakeReleaseEvents();
+	for (const auto& ev : releases) {
 		inject_input_event(ev);
+		forget_left_held(ev);
 	}
+	return releases;
 }
 
 static size_t pending_total       = 0;
@@ -383,10 +463,13 @@ static double pending_drift_ms   = 0;
 // event) doesn't. See ReplayStallThresholdMs.
 static std::optional<double> pending_backpressure_since_ms;
 
-// Emulated time the scheduled pic_input_handler call is due. PIC_AddEvent
-// drops the event without telling anyone when its queue is full, so this
-// is what check_pic_chain_alive() goes by.
+// Emulated time the scheduled pic_input_handler call is due, which is
+// what check_pic_chain_alive() goes by.
 static double pending_next_due_ms = 0;
+
+// What is left to wait for the front event once the scheduled hop has
+// passed, see SplitPicDelay.
+static double pending_wait_left_ms = 0;
 
 // Guarded by pending_mutex.
 static HeldInputs pending_held;
@@ -432,11 +515,20 @@ static constexpr double backpressure_retry_ms = 1.0;
 
 static void pic_input_handler(uint32_t);
 
-static void schedule_pic_handler(const double delay_ms)
+// False if the PIC event queue is full: the handler will not run, and
+// the caller has to end the chain.
+[[nodiscard]] static bool schedule_pic_handler(const double delay_ms)
 {
-	PIC_AddEvent(pic_input_handler, delay_ms);
-	pending_next_due_ms = PIC_FullIndex() + delay_ms;
+	const auto hop = SplitPicDelay(delay_ms);
+	if (!PIC_AddEvent(pic_input_handler, hop.now_ms)) {
+		return false;
+	}
+	pending_wait_left_ms = hop.later_ms;
+	pending_next_due_ms  = PIC_FullIndex() + hop.now_ms;
+	return true;
 }
+
+static constexpr auto PicQueueFullReason = "the PIC event queue is full";
 
 // Caller holds pending_mutex. Emulation thread only.
 static void abort_pic_chain(const char* reason)
@@ -444,6 +536,7 @@ static void abort_pic_chain(const char* reason)
 	const auto dropped = pending_events.size();
 	std::queue<InputEvent>().swap(pending_events);
 	pending_backpressure_since_ms.reset();
+	pending_wait_left_ms = 0;
 	pending_elapsed_ms = std::chrono::duration<double, std::milli>(
 	                             std::chrono::steady_clock::now() - replay_start_wall)
 	                             .count();
@@ -459,10 +552,12 @@ static void abort_pic_chain(const char* reason)
 	        pending_total);
 }
 
-// A chain whose handler is overdue in emulated time lost its PIC event
-// to a full queue: nothing would ever call the handler again, and every
-// later POST /input/sequence would get 409. Emulated time does not
-// advance while paused or in the debugger, so neither trips this.
+// A chain whose handler is overdue in emulated time lost its PIC event:
+// nothing would ever call the handler again, and every later POST
+// /input/sequence would get 409. A full queue is reported by
+// PIC_AddEvent and handled where it happens, so this is the backstop for
+// anything else that removes the event. Emulated time does not advance
+// while paused or in the debugger, so neither trips this.
 static void check_pic_chain_alive()
 {
 	std::lock_guard<std::mutex> lock(pending_mutex);
@@ -473,13 +568,21 @@ static void check_pic_chain_alive()
 		return;
 	}
 	PIC_RemoveEvents(pic_input_handler);
-	abort_pic_chain("its timer event was lost (PIC event queue full)");
+	abort_pic_chain("its timer event was lost");
 }
 
 static void pic_input_handler(uint32_t)
 {
 	std::lock_guard<std::mutex> lock(pending_mutex);
 	if (pending_events.empty()) {
+		return;
+	}
+
+	// The front event is further away than one hop reaches
+	if (pending_wait_left_ms > 0.0) {
+		if (!schedule_pic_handler(pending_wait_left_ms)) {
+			abort_pic_chain(PicQueueFullReason);
+		}
 		return;
 	}
 
@@ -499,7 +602,9 @@ static void pic_input_handler(uint32_t)
 			abort_pic_chain("stuck waiting for keyboard buffer space");
 			return;
 		}
-		schedule_pic_handler(backpressure_retry_ms);
+		if (!schedule_pic_handler(backpressure_retry_ms)) {
+			abort_pic_chain(PicQueueFullReason);
+		}
 		return;
 	}
 	pending_backpressure_since_ms.reset();
@@ -534,12 +639,14 @@ static void pic_input_handler(uint32_t)
 	if (!pending_events.empty()) {
 		const auto& next = pending_events.front();
 		const auto delay = std::max(next.t_ms - dispatched_ev.t_ms, 0.0);
-		schedule_pic_handler(delay);
+		if (!schedule_pic_handler(delay)) {
+			abort_pic_chain(PicQueueFullReason);
+		}
 	} else {
 		// Whatever is still down was left down by the sequence itself
 		// (a lone press is how a client holds a key), so it is the
 		// client's to release from here on.
-		pending_held.Clear();
+		keep_held_after_completion(pending_held);
 		mark_last_engine("pic");
 		TITLEBAR_NotifyApiReplayStatus(false);
 		LOG_MSG("REPLAY chain complete: %zu/%zu events dispatched, pic=%+.2fms wall=%+.2fms",
@@ -584,13 +691,23 @@ void InputSequenceCommand::ExecutePicBased()
 	// whatever chain last dispatched, misattributed to this new one.
 	pending_drift_ms = 0;
 	pending_backpressure_since_ms.reset();
+	pending_wait_left_ms = 0;
 	pending_held.Clear();
 	LOG_DEBUG("REPLAY (PIC) starting chain: %zu timed events", pending_total);
 	if (!pending_events.empty()) {
 		replay_start_pic_ms = PIC_FullIndex();
 		replay_start_wall   = std::chrono::steady_clock::now();
+		if (!schedule_pic_handler(pending_events.front().t_ms)) {
+			// Nothing was dispatched and nothing is held; the
+			// client gets told instead of a chain that never runs
+			std::queue<InputEvent>().swap(pending_events);
+			pending_total   = 0;
+			schedule_failed = true;
+			error           = std::string("Replay not started, ") +
+			                  PicQueueFullReason;
+			return;
+		}
 		TITLEBAR_NotifyApiReplayStatus(true);
-		schedule_pic_handler(pending_events.front().t_ms);
 		mark_last_engine("pic");
 	}
 }
@@ -654,6 +771,24 @@ void InputSequenceCommand::ExecuteFrameBased()
 	}
 }
 
+// A chain that could not start: 409 while another one is running, 503
+// if the emulator had no room to schedule it (worth a retry, the PIC
+// event queue drains by itself).
+static void send_replay_start_error(httplib::Response& res, const std::string& error,
+                                    const bool schedule_failed)
+{
+	json err;
+	err["error"] = error;
+	if (schedule_failed) {
+		res.status        = 503;
+		err["error_code"] = "event_queue_full";
+		err["retryable"]  = true;
+	} else {
+		res.status = 409;
+	}
+	send_json(res, err);
+}
+
 void InputSequenceCommand::Post(const httplib::Request& req, httplib::Response& res)
 {
 	auto body = json::parse(req.body);
@@ -709,10 +844,7 @@ void InputSequenceCommand::Post(const httplib::Request& req, httplib::Response& 
 		cmd.WaitForCompletion(5000);
 
 		if (!cmd.error.empty()) {
-			res.status = 409;
-			json err;
-			err["error"] = cmd.error;
-			send_json(res, err);
+			send_replay_start_error(res, cmd.error, cmd.schedule_failed);
 			return;
 		}
 
@@ -744,11 +876,19 @@ void InputSequenceCommand::Post(const httplib::Request& req, httplib::Response& 
 	// misnamed field (say 'x' instead of 'x_rel') injects zero-motion
 	// events and leaves the caller diagnosing ghosts; the first field
 	// test drive lost an hour to exactly that.
+	static const std::vector<std::string> mouse_move_fields = {"x_rel",
+	                                                           "y_rel",
+	                                                           "x_abs",
+	                                                           "y_abs",
+	                                                           "x_norm",
+	                                                           "y_norm",
+	                                                           "host_x_abs",
+	                                                           "host_y_abs"};
 	static const std::unordered_map<std::string, std::vector<std::string>> allowed_fields = {
-	        {         "key",                   {"key", "pressed"}},
-	        {  "mouse_move", {"x_rel", "y_rel", "x_abs", "y_abs"}},
-	        {"mouse_button",                {"button", "pressed"}},
-	        { "mouse_wheel",                            {"delta"}},
+	        {         "key",    {"key", "pressed"}},
+	        {  "mouse_move",     mouse_move_fields},
+	        {"mouse_button", {"button", "pressed"}},
+	        { "mouse_wheel",             {"delta"}},
 	};
 	static const std::vector<std::string> common_fields = {"type",
 	                                                       "t",
@@ -764,6 +904,8 @@ void InputSequenceCommand::Post(const httplib::Request& req, httplib::Response& 
 
 	// Running timeline position for 'delay_ms' (relative) timing
 	double cumulative_t_ms = 0.0;
+
+	size_t events_with_frame = 0;
 
 	for (const auto& jev : body["events"]) {
 		InputEvent ev = {};
@@ -858,6 +1000,7 @@ void InputSequenceCommand::Post(const httplib::Request& req, httplib::Response& 
 				return;
 			}
 			ev.frame = static_cast<uint64_t>(frame_val);
+			++events_with_frame;
 		}
 
 		if (type_str == "key") {
@@ -914,6 +1057,66 @@ void InputSequenceCommand::Post(const httplib::Request& req, httplib::Response& 
 				ev.x_abs = static_cast<float>(x_abs);
 				ev.y_abs = static_cast<float>(y_abs);
 			}
+
+			// The position a recording made with the mouse not
+			// captured carries, see EventToJson.
+			const bool has_x_norm = jev.contains("x_norm");
+			const bool has_y_norm = jev.contains("y_norm");
+			if (has_x_norm != has_y_norm) {
+				res.status = 400;
+				json err;
+				err["error"] =
+				        "'x_norm' and 'y_norm' must be given "
+				        "together, or not at all";
+				send_json(res, err);
+				return;
+			}
+			if (has_x_norm && ev.has_abs) {
+				res.status = 400;
+				json err;
+				err["error"] =
+				        "Use either 'x_abs'/'y_abs' (guest pixels) or "
+				        "'x_norm'/'y_norm' (0.0 to 1.0), not both";
+				send_json(res, err);
+				return;
+			}
+			if (has_x_norm) {
+				for (const auto* name : {"x_norm", "y_norm"}) {
+					const auto& value = jev[name];
+					if (!value.is_number() ||
+					    !IsValidNormalizedPosition(
+					            value.get<double>())) {
+						res.status = 400;
+						json err;
+						err["error"] = std::string("'") +
+						               name +
+						               "' must be a number "
+						               "between 0.0 and 1.0";
+						send_json(res, err);
+						return;
+					}
+				}
+				ev.x_norm = static_cast<float>(
+				        jev["x_norm"].get<double>());
+				ev.y_norm = static_cast<float>(
+				        jev["y_norm"].get<double>());
+				ev.has_norm = true;
+			}
+
+			// 'host_x_abs'/'host_y_abs' come with a recording dump
+			// and are for inspection only: accepted so a dump can
+			// be posted back as it is, and not used. They are host
+			// window pixels, not a position the guest knows.
+			for (const auto* name : {"host_x_abs", "host_y_abs"}) {
+				if (jev.contains(name) && !jev[name].is_number()) {
+					res.status = 400;
+					json err;
+					err["error"] = std::string("'") + name +
+					               "' must be a number";
+					send_json(res, err);
+					return;
+				}
+			}
 		} else if (type_str == "mouse_button") {
 			ev.type    = InputEvent::Type::MouseButton;
 			ev.button  = jev.value("button", "left");
@@ -941,22 +1144,24 @@ void InputSequenceCommand::Post(const httplib::Request& req, httplib::Response& 
 		events.push_back(std::move(ev));
 	}
 
-	bool has_frame_data = false;
-	for (const auto& jev : body["events"]) {
-		if (jev.contains("frame")) {
-			has_frame_data = true;
-			break;
-		}
+	if (!IsConsistentFrameTiming(events_with_frame, events.size())) {
+		res.status = 400;
+		json err;
+		err["error"] = "Only " + std::to_string(events_with_frame) +
+		               " of " + std::to_string(events.size()) +
+		               " events have 'frame'. A frame-timed sequence "
+		               "needs it on every event; leave it out of all "
+		               "of them to time the sequence by 't'/'delay_ms'";
+		send_json(res, err);
+		return;
 	}
+	const bool has_frame_data = events_with_frame > 0;
 
 	InputSequenceCommand cmd(std::move(events), has_frame_data);
 	cmd.WaitForCompletion(5000);
 
 	if (!cmd.error.empty()) {
-		res.status = 409;
-		json err;
-		err["error"] = cmd.error;
-		send_json(res, err);
+		send_replay_start_error(res, cmd.error, cmd.schedule_failed);
 		return;
 	}
 
@@ -978,6 +1183,14 @@ static uint64_t rec_start_frame = 0;
 // Set once rec_buffer hits MaxInputEvents and a new event gets dropped
 // rather than appended. Cleared on the next StartOnEmulationThread().
 static bool rec_truncated = false;
+
+// The recording has no mouse event yet, so the next one gets the cursor
+// anchor put ahead of it (see MakeCursorAnchorEvent). Done then and not
+// at the start of the recording: an event at frame 0 would keep the
+// frame-timed engine from stripping the dead time before the first
+// real input, and the guest may still move the cursor itself (a driver
+// reset on program start) until the user first touches the mouse.
+static bool rec_cursor_anchor_pending = false;
 
 // Caller must already hold rec_mutex. True if rec_buffer has room for
 // one more event; if not, latches rec_truncated and returns false.
@@ -1026,6 +1239,7 @@ bool InputRecording::StartOnEmulationThread()
 	rec_active       = true;
 	rec_paused       = false;
 	rec_truncated    = false;
+	rec_cursor_anchor_pending = true;
 	rec_start_pic_ms = PIC_FullIndex();
 	rec_start_frame  = GFX_GetRenderedFrameCount();
 	TITLEBAR_NotifyApiRecordingStatus(true);
@@ -1129,13 +1343,80 @@ void InputRecording::OnKeyEvent(int key, bool pressed)
 	rec_buffer.push_back(std::move(ev));
 }
 
-void InputRecording::OnMouseMove(float x_rel, float y_rel, float x_abs, float y_abs)
+InputEvent MakeRecordedMove(const MouseMoveHookEvent& move, const double t_ms,
+                            const uint64_t frame)
+{
+	InputEvent ev;
+	ev.t_ms     = t_ms;
+	ev.frame    = frame;
+	ev.type     = InputEvent::Type::MouseMove;
+	ev.x_rel    = move.x_rel;
+	ev.y_rel    = move.y_rel;
+	ev.x_abs    = move.x_abs;
+	ev.y_abs    = move.y_abs;
+	ev.has_norm = move.is_absolute;
+	if (ev.has_norm) {
+		ev.x_norm = move.x_norm;
+		ev.y_norm = move.y_norm;
+	}
+	return ev;
+}
+
+void MergeRecordedMove(InputEvent& recorded, const MouseMoveHookEvent& move,
+                       const double t_ms)
+{
+	recorded.x_rel += move.x_rel;
+	recorded.y_rel += move.y_rel;
+	recorded.x_abs = move.x_abs;
+	recorded.y_abs = move.y_abs;
+	recorded.t_ms  = t_ms;
+
+	// The latest sample decides. If the mouse got captured within the
+	// frame, the position of the earlier samples no longer says where
+	// the cursor ends up.
+	recorded.has_norm = move.is_absolute;
+	recorded.x_norm   = move.is_absolute ? move.x_norm : 0.0f;
+	recorded.y_norm   = move.is_absolute ? move.y_norm : 0.0f;
+}
+
+InputEvent MakeCursorAnchorEvent(const MouseDosPosition& position,
+                                 const double t_ms, const uint64_t frame)
+{
+	InputEvent ev;
+	ev.t_ms    = t_ms;
+	ev.frame   = frame;
+	ev.type    = InputEvent::Type::MouseMove;
+	ev.x_abs   = static_cast<float>(position.x);
+	ev.y_abs   = static_cast<float>(position.y);
+	ev.has_abs = true;
+	return ev;
+}
+
+// Caller holds rec_mutex and is about to record a mouse event at
+// t_ms/frame. Emulation thread only: reads the driver's state from guest
+// memory. Without an INT 33h driver to ask there is nothing to anchor.
+static void maybe_record_cursor_anchor(const double t_ms, const uint64_t frame)
+{
+	if (!rec_cursor_anchor_pending) {
+		return;
+	}
+	rec_cursor_anchor_pending = false;
+
+	const auto position = MOUSEDOS_GetPosition();
+	if (!position || !RecordingHasRoom()) {
+		return;
+	}
+	rec_buffer.push_back(MakeCursorAnchorEvent(*position, t_ms, frame));
+}
+
+void InputRecording::OnMouseMove(const MouseMoveHookEvent& move)
 {
 	std::lock_guard<std::mutex> lock(rec_mutex);
 	if (!rec_active || rec_paused) {
 		return;
 	}
 	const auto frame = GFX_GetRenderedFrameCount() - rec_start_frame;
+	const auto t_ms  = rec_elapsed_ms_precise();
 
 	// Host mice sample at 125-1000 Hz against a much slower render
 	// clock, so several samples routinely land in the same rendered
@@ -1144,37 +1425,29 @@ void InputRecording::OnMouseMove(float x_rel, float y_rel, float x_abs, float y_
 	// magnitude and loses nothing the frame-timed replay engine can
 	// act on, since it only ever dispatches on frame boundaries anyway.
 	// Never subject to RecordingHasRoom(): merging into an existing
-	// entry doesn't grow rec_buffer.
+	// entry doesn't grow rec_buffer. The cursor anchor is a warp, not
+	// a movement, and takes no part in this.
 	if (!rec_buffer.empty()) {
 		auto& last = rec_buffer.back();
-		if (last.type == InputEvent::Type::MouseMove && last.frame == frame) {
-			last.x_rel += x_rel;
-			last.y_rel += y_rel;
-			last.x_abs = x_abs;
-			last.y_abs = y_abs;
-			last.t_ms  = rec_elapsed_ms_precise();
+		if (last.type == InputEvent::Type::MouseMove &&
+		    last.frame == frame && !last.has_abs) {
+			MergeRecordedMove(last, move, t_ms);
 			return;
 		}
 	}
 
+	maybe_record_cursor_anchor(t_ms, frame);
+
 	if (!RecordingHasRoom()) {
 		return;
 	}
-	InputEvent ev;
-	ev.t_ms  = rec_elapsed_ms_precise();
-	ev.frame = frame;
-	ev.type  = InputEvent::Type::MouseMove;
-	ev.x_rel = x_rel;
-	ev.y_rel = y_rel;
-	ev.x_abs = x_abs;
-	ev.y_abs = y_abs;
-	rec_buffer.push_back(std::move(ev));
+	rec_buffer.push_back(MakeRecordedMove(move, t_ms, frame));
 }
 
 void InputRecording::OnMouseButton(const std::string& button, bool pressed)
 {
 	std::lock_guard<std::mutex> lock(rec_mutex);
-	if (!rec_active || rec_paused || !RecordingHasRoom()) {
+	if (!rec_active || rec_paused) {
 		return;
 	}
 	InputEvent ev;
@@ -1183,6 +1456,13 @@ void InputRecording::OnMouseButton(const std::string& button, bool pressed)
 	ev.type    = InputEvent::Type::MouseButton;
 	ev.button  = button;
 	ev.pressed = pressed;
+
+	// A click lands where the cursor is, moved or not
+	maybe_record_cursor_anchor(ev.t_ms, ev.frame);
+
+	if (!RecordingHasRoom()) {
+		return;
+	}
 	rec_buffer.push_back(std::move(ev));
 }
 
@@ -1205,15 +1485,22 @@ static void hook_keyboard(int key, bool pressed)
 	if (in_replay_dispatch) {
 		return;
 	}
+	if (!pressed) {
+		// The user, or a script, let go of a key a sequence left held
+		InputEvent release;
+		release.type = InputEvent::Type::Key;
+		release.key  = key;
+		forget_left_held(release);
+	}
 	InputRecording::OnKeyEvent(key, pressed);
 }
 
-static void hook_mouse_move(float x_rel, float y_rel, float x_abs, float y_abs)
+static void hook_mouse_move(const MouseMoveHookEvent& move)
 {
 	if (in_replay_dispatch) {
 		return;
 	}
-	InputRecording::OnMouseMove(x_rel, y_rel, x_abs, y_abs);
+	InputRecording::OnMouseMove(move);
 }
 
 static void hook_mouse_button(int button_id, bool pressed)
@@ -1223,6 +1510,12 @@ static void hook_mouse_button(int button_id, bool pressed)
 	}
 	auto it = button_id_to_name.find(button_id);
 	if (it != button_id_to_name.end()) {
+		if (!pressed) {
+			InputEvent release;
+			release.type   = InputEvent::Type::MouseButton;
+			release.button = it->second;
+			forget_left_held(release);
+		}
 		InputRecording::OnMouseButton(it->second, pressed);
 	}
 }
@@ -1261,16 +1554,26 @@ json EventToJson(const InputEvent& ev)
 		j["type"]  = "mouse_move";
 		j["x_rel"] = ev.x_rel;
 		j["y_rel"] = ev.y_rel;
+		if (ev.has_abs) {
+			// The cursor anchor: guest DOS screen pixels, the
+			// same thing the request field of that name means
+			j["x_abs"] = ev.x_abs;
+			j["y_abs"] = ev.y_abs;
+			break;
+		}
 		// Host window pixel coordinates at record time, for
 		// inspection only - a different coordinate space from
 		// mouse_move's own 'x_abs'/'y_abs' request field (guest DOS
 		// screen pixels, see dispatch_input_event), and deliberately
-		// named apart from it: reposting this dump verbatim as a
-		// /input/sequence body must fail loudly on the unrecognized
-		// field name rather than silently warping the cursor with a
-		// value from the wrong coordinate space.
+		// named apart from it: /input/sequence ignores these, so a
+		// dump posted back cannot warp the cursor with a value from
+		// the wrong coordinate space.
 		j["host_x_abs"] = ev.x_abs;
 		j["host_y_abs"] = ev.y_abs;
+		if (ev.has_norm) {
+			j["x_norm"] = ev.x_norm;
+			j["y_norm"] = ev.y_norm;
+		}
 		break;
 	case InputEvent::Type::MouseButton:
 		j["type"]    = "mouse_button";
@@ -1532,6 +1835,39 @@ void RecordingStoreHandlers::Delete(const httplib::Request& req,
 	send_json(res, j);
 }
 
+static std::string key_name(const int key)
+{
+	const auto it = key_id_to_name.find(key);
+	return (it != key_id_to_name.end()) ? it->second : "KBD_NONE";
+}
+
+// Adds the names of what `held` holds, skipping the ones already there.
+static void append_held_names(const HeldInputs& held, std::vector<std::string>& keys,
+                              std::vector<std::string>& buttons)
+{
+	const auto append_new = [](std::vector<std::string>& names,
+	                           const std::string& name) {
+		if (std::find(names.begin(), names.end(), name) == names.end()) {
+			names.push_back(name);
+		}
+	};
+	for (const auto key : held.Keys()) {
+		append_new(keys, key_name(key));
+	}
+	for (const auto& button : held.Buttons()) {
+		append_new(buttons, button);
+	}
+}
+
+static json held_to_json(const std::vector<std::string>& keys,
+                         const std::vector<std::string>& buttons)
+{
+	json j;
+	j["keys"]    = keys;
+	j["buttons"] = buttons;
+	return j;
+}
+
 void ReplayHandlers::GetStatus(const httplib::Request&, httplib::Response& res)
 {
 	const auto status = InputReplay::GetStatus();
@@ -1545,6 +1881,7 @@ void ReplayHandlers::GetStatus(const httplib::Request&, httplib::Response& res)
 	j["elapsed_ms"]    = status.elapsed_ms;
 	j["drift_ms"]      = status.drift_ms;
 	j["current_frame"] = status.current_frame;
+	j["held"] = held_to_json(status.held_keys, status.held_buttons);
 	send_json(res, j);
 }
 
@@ -1564,10 +1901,12 @@ void ReplayCancelCommand::Execute()
 			                             std::chrono::steady_clock::now() -
 			                             replay_start_wall)
 			                             .count();
+			append_held_names(pending_held, released_keys, released_buttons);
 			release_held(pending_held);
 			mark_last_engine("pic");
 		}
 		pending_backpressure_since_ms.reset();
+		pending_wait_left_ms = 0;
 	}
 	// Cancels any still-scheduled pic_input_handler invocation (the
 	// delayed dispatch of the next event, or a pending backpressure
@@ -1586,10 +1925,28 @@ void ReplayCancelCommand::Execute()
 			                           std::chrono::steady_clock::now() -
 			                           frame_replay_start_wall)
 			                           .count();
+			append_held_names(frame_held, released_keys, released_buttons);
 			release_held(frame_held);
 			mark_last_engine("frame");
 		}
 		frame_backpressure_since_ms.reset();
+	}
+
+	// What finished sequences left down goes too, chain or no chain:
+	// this is the one call a client has to get back to nothing held.
+	std::vector<InputEvent> left_releases;
+	{
+		std::lock_guard<std::mutex> lock(left_held_mutex);
+		append_held_names(left_held, released_keys, released_buttons);
+		left_releases = left_held.TakeReleaseEvents();
+	}
+	for (const auto& ev : left_releases) {
+		inject_input_event(ev);
+	}
+	if (!left_releases.empty()) {
+		LOG_MSG("REPLAY: released %zu input(s) left held by finished "
+		        "sequences",
+		        left_releases.size());
 	}
 
 	if (cancelled_pic || cancelled_frame) {
@@ -1617,6 +1974,7 @@ void ReplayCancelCommand::Delete(const httplib::Request&, httplib::Response& res
 
 	json j;
 	j["cancelled"] = cmd.cancelled_pic || cmd.cancelled_frame;
+	j["released"]  = held_to_json(cmd.released_keys, cmd.released_buttons);
 	send_json(res, j);
 }
 
@@ -1718,6 +2076,13 @@ ReplayStatus InputReplay::GetStatus()
 			status.elapsed_ms = pic_elapsed_ms;
 			status.drift_ms   = pic_drift_ms;
 		}
+	}
+
+	append_held_names(pending_held, status.held_keys, status.held_buttons);
+	append_held_names(frame_held, status.held_keys, status.held_buttons);
+	{
+		std::lock_guard<std::mutex> lock(left_held_mutex);
+		append_held_names(left_held, status.held_keys, status.held_buttons);
 	}
 
 	status.current_frame = GFX_GetRenderedFrameCount();
@@ -1862,7 +2227,7 @@ void ReplayDispatchFrame(uint64_t current_frame)
 		frame_replay_active = false;
 		// Same hand-over as the PIC engine: keys the sequence left
 		// down on purpose stay down.
-		frame_held.Clear();
+		keep_held_after_completion(frame_held);
 		TITLEBAR_NotifyApiReplayStatus(false);
 		OSD::OsdManager::Instance().SetIcon(OSD::IconId::ReplayActive, false);
 		const double wall_ms = std::chrono::duration<double, std::milli>(
@@ -2018,7 +2383,8 @@ void InputTypeCommand::Execute()
 {
 	InputSequenceCommand seq(std::move(events), /*has_frame_data=*/false);
 	seq.Execute();
-	error = seq.error;
+	error           = seq.error;
+	schedule_failed = seq.schedule_failed;
 }
 
 void InputTypeCommand::Post(const httplib::Request& req, httplib::Response& res)
@@ -2064,10 +2430,7 @@ void InputTypeCommand::Post(const httplib::Request& req, httplib::Response& res)
 	cmd.WaitForCompletion(5000);
 
 	if (!cmd.error.empty()) {
-		res.status = 409;
-		json err;
-		err["error"] = cmd.error;
-		send_json(res, err);
+		send_replay_start_error(res, cmd.error, cmd.schedule_failed);
 		return;
 	}
 

@@ -43,6 +43,19 @@ void MOUSEDOS_FinalizeInterrupt();
 void MOUSEDOS_NotifyMoved(const float x_rel, const float y_rel,
                           const float x_abs, const float y_abs);
 void MOUSEDOS_InjectRelativeMoved(const float x_rel, const float y_rel);
+void MOUSEDOS_InjectAbsoluteMoved(const float x_rel, const float y_rel,
+                                  const float x_abs, const float y_abs);
+
+// How the driver applies the pending movement to its cursor: from the
+// relative movement (captured mouse) or from the pointer position
+// (seamless mouse). An injected movement forces one or the other for the
+// next update; if both kinds were injected since then, the position
+// wins, as the relative part is still counted in the mickeys.
+// Exposed for testing.
+enum class MouseDosMoveMode { Relative, Absolute };
+MouseDosMoveMode MOUSEDOS_SelectMoveMode(const bool use_relative,
+                                         const bool force_relative,
+                                         const bool force_absolute);
 void MOUSEDOS_NotifyButton(const MouseButtons12S buttons_12S);
 void MOUSEDOS_NotifyWheel(const float w_rel);
 
@@ -126,6 +139,13 @@ public:
 	// bypasses absolute position checks and forces relative mode
 	// in the DOS driver. Default delegates to NotifyMoved.
 	virtual void InjectMoved(const float x_rel, const float y_rel);
+
+	// Inject movement from API replay that carries the pointer
+	// position in the draw area as well. The DOS driver positions its
+	// cursor from it whatever the capture state. Default delegates to
+	// NotifyMoved.
+	virtual void InjectMovedAbsolute(const float x_rel, const float y_rel,
+	                                 const float x_abs, const float y_abs);
 
 	void NotifyInterfaceRate(const uint16_t rate_hz);
 	virtual void NotifyBooting();

@@ -1566,9 +1566,9 @@ def test_sequence_that_ends_with_a_key_down_leaves_it_down(dosbox):
             time.sleep(0.05)
         assert held
 
-        # Nothing is active, so there is nothing for a cancel to release.
-        assert dosbox.replay_cancel().json()["cancelled"] is False
+        # Finishing did not release it, and status says who holds it.
         assert dosbox.mouse_position().json()["buttons"]["right"] is True
+        assert dosbox.replay_status().json()["held"]["buttons"] == ["right"]
     finally:
         dosbox.input_sequence(
             [{"type": "mouse_button", "button": "right", "pressed": False}])
@@ -1640,3 +1640,241 @@ def test_frame_info_hash_is_the_content_hash_not_the_etag(dosbox):
     # stays the plain frame hash; the ETag is specific to this JSON
     # representation.
     assert r.headers["ETag"].strip('"') != frame_hash
+
+
+# ---------------------------------------------------------------------------
+# Inputs a finished sequence left held
+# ---------------------------------------------------------------------------
+
+def test_replay_status_lists_a_key_left_held_until_it_is_released(dosbox):
+    dosbox.replay_cancel()
+    assert dosbox.replay_status().json()["held"] == {"keys": [], "buttons": []}
+
+    r = dosbox.press_key("KBD_leftshift", pressed=True)
+    assert r.status_code == 200
+    data = wait_replay_finished(dosbox)
+    try:
+        assert data["held"]["keys"] == ["KBD_leftshift"]
+        assert data["held"]["buttons"] == []
+    finally:
+        dosbox.press_key("KBD_leftshift", pressed=False)
+        data = wait_replay_finished(dosbox)
+
+    # Released by a later sequence, so it is nobody's to release any more.
+    assert data["held"]["keys"] == []
+
+
+def test_replay_cancel_releases_what_a_finished_sequence_left_held(dosbox):
+    if not dosbox.mouse_position().json()["driver_started"]:
+        pytest.skip("INT 33h driver not started, button state is not readable")
+
+    def wait_right_button(expected, timeout=5):
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if dosbox.mouse_position().json()["buttons"]["right"] is expected:
+                return True
+            time.sleep(0.05)
+        return False
+
+    r = dosbox.input_sequence(
+        [{"type": "mouse_button", "button": "right", "pressed": True}])
+    assert r.status_code == 200
+    wait_replay_finished(dosbox)
+    try:
+        assert wait_right_button(True), "press never reached the driver"
+
+        r = dosbox.replay_cancel()
+        assert r.status_code == 200
+        data = r.json()
+        # No chain was running, so nothing was cancelled, but the button
+        # the finished sequence left down is let go.
+        assert data["cancelled"] is False
+        assert data["released"] == {"keys": [], "buttons": ["right"]}
+        assert wait_right_button(False), "button still held after DELETE"
+        assert dosbox.replay_status().json()["held"]["buttons"] == []
+
+        # Nothing left: a second call has nothing to release.
+        assert dosbox.replay_cancel().json()["released"] == {
+            "keys": [], "buttons": []}
+    finally:
+        dosbox.input_sequence(
+            [{"type": "mouse_button", "button": "right", "pressed": False}])
+        wait_replay_finished(dosbox)
+
+
+def test_replay_cancel_reports_what_the_cancelled_chain_held(dosbox):
+    r = dosbox.input_sequence([
+        {"type": "key", "key": "KBD_leftctrl", "pressed": True, "delay_ms": 0},
+        {"type": "key", "key": "KBD_leftctrl", "pressed": False,
+         "delay_ms": 60000},
+    ])
+    assert r.status_code == 200
+    try:
+        deadline = time.monotonic() + 5
+        held = []
+        while time.monotonic() < deadline and not held:
+            held = dosbox.replay_status().json()["held"]["keys"]
+            time.sleep(0.05)
+        assert held == ["KBD_leftctrl"]
+    finally:
+        r = dosbox.replay_cancel()
+    data = r.json()
+    assert data["cancelled"] is True
+    assert data["released"]["keys"] == ["KBD_leftctrl"]
+    assert dosbox.replay_status().json()["held"]["keys"] == []
+
+
+# ---------------------------------------------------------------------------
+# Sequence timing: frame on some events only, delays past one PIC hop
+# ---------------------------------------------------------------------------
+
+def test_input_sequence_rejects_frame_on_only_some_events(dosbox):
+    r = dosbox.input_sequence([
+        {"type": "key", "key": "KBD_a", "pressed": True, "frame": 0},
+        {"type": "key", "key": "KBD_a", "pressed": False, "t": 500},
+    ])
+    assert r.status_code == 400
+    assert "'frame'" in r.json()["error"]
+    assert "1 of 2" in r.json()["error"]
+    assert dosbox.replay_status().json()["active"] is False
+
+
+def test_pic_sequence_waits_out_a_delay_longer_than_one_hop(dosbox):
+    # 2.5 s is more than the PIC takes in one event at high cycle counts,
+    # so the engine gets there in several hops. The release must come
+    # neither early nor never.
+    dosbox.replay_cancel()
+    r = dosbox.input_sequence([
+        {"type": "key", "key": "KBD_leftalt", "pressed": True, "delay_ms": 0},
+        {"type": "key", "key": "KBD_leftalt", "pressed": False,
+         "delay_ms": 2500},
+    ])
+    assert r.status_code == 200
+    try:
+        time.sleep(0.5)
+        data = dosbox.replay_status().json()
+        assert data["active"] is True
+        assert data["dispatched"] == 1
+        assert data["held"]["keys"] == ["KBD_leftalt"]
+
+        data = wait_replay_finished(dosbox, timeout=30)
+        assert data["dispatched"] == 2
+        assert data["held"]["keys"] == []
+    finally:
+        dosbox.replay_cancel()
+
+
+# ---------------------------------------------------------------------------
+# Recorded mouse movement: position fields, cursor anchor
+# ---------------------------------------------------------------------------
+
+def _wait_mouse_position(dosbox, predicate, timeout=5):
+    deadline = time.monotonic() + timeout
+    position = dosbox.mouse_position().json()
+    while time.monotonic() < deadline and not predicate(position):
+        time.sleep(0.05)
+        position = dosbox.mouse_position().json()
+    return position
+
+
+def test_mouse_move_with_normalised_position_places_the_cursor(dosbox):
+    if not dosbox.mouse_position().json()["driver_started"]:
+        pytest.skip("INT 33h driver not started, cursor position is not readable")
+
+    def move_to(x_norm, y_norm):
+        r = dosbox.input_sequence([{
+            "type": "mouse_move", "x_rel": 0, "y_rel": 0,
+            "x_norm": x_norm, "y_norm": y_norm,
+            # As found in a recording dump; taken and not used.
+            "host_x_abs": 12345.0, "host_y_abs": 54321.0,
+        }])
+        assert r.status_code == 200, r.text
+        wait_replay_finished(dosbox)
+
+    def at_origin(position):
+        return position["x"] == 0 and position["y"] == 0
+
+    def off_origin(position):
+        return position["x"] > 0 and position["y"] > 0
+
+    # Each move starts from the origin, so a position off it can only be
+    # the move that was just sent, not one still waiting for its IRQ.
+    move_to(0.0, 0.0)
+    assert at_origin(_wait_mouse_position(dosbox, at_origin))
+
+    move_to(1.0, 1.0)
+    far = _wait_mouse_position(dosbox, off_origin)
+    assert off_origin(far)
+
+    move_to(0.0, 0.0)
+    assert at_origin(_wait_mouse_position(dosbox, at_origin))
+
+    # Half way, whatever the window size or capture state of this
+    # instance: within a couple of text cells of the middle of the range.
+    move_to(0.5, 0.5)
+    middle = _wait_mouse_position(dosbox, off_origin)
+    assert abs(middle["x"] - far["x"] / 2) <= 16
+    assert abs(middle["y"] - far["y"] / 2) <= 16
+
+
+@pytest.mark.parametrize("event", [
+    {"type": "mouse_move", "x_norm": 0.5},
+    {"type": "mouse_move", "x_norm": 1.5, "y_norm": 0.5},
+    {"type": "mouse_move", "x_norm": "0.5", "y_norm": 0.5},
+    {"type": "mouse_move", "x_norm": 0.5, "y_norm": 0.5, "x_abs": 1, "y_abs": 1},
+    {"type": "mouse_move", "host_x_abs": "left"},
+    {"type": "key", "key": "KBD_a", "x_norm": 0.5, "y_norm": 0.5},
+])
+def test_mouse_move_position_fields_are_validated(dosbox, event):
+    r = dosbox.input_sequence([event])
+    assert r.status_code == 400
+    assert dosbox.replay_status().json()["active"] is False
+
+
+def test_recording_anchors_the_cursor_ahead_of_the_first_mouse_event(dosbox):
+    if not dosbox.mouse_position().json()["driver_started"]:
+        pytest.skip("INT 33h driver not started, there is no cursor to anchor")
+
+    assert dosbox.mouse_set_position(64, 48).status_code == 200
+    start = dosbox.mouse_position().json()
+
+    dosbox.recording_start()
+    try:
+        # A script's mouse_move is recorded like a host mouse move; moves
+        # sent through /input/sequence are not.
+        r = dosbox.script_load("dosbox.mouse_move(8, 0)", name="anchor-move")
+        assert r.status_code == 200, r.text
+        assert dosbox.script_start().status_code == 200
+        dosbox.wait_script_done()
+    finally:
+        r = dosbox.recording_stop(name="it-anchor-1")
+    try:
+        assert r.status_code == 200
+        moves = [e for e in r.json()["events"] if e["type"] == "mouse_move"]
+        assert len(moves) >= 2
+
+        anchor = moves[0]
+        assert (anchor["x_abs"], anchor["y_abs"]) == (start["x"], start["y"])
+        assert "host_x_abs" not in anchor
+        assert moves[1]["x_rel"] == 8
+        assert "x_abs" not in moves[1]
+        # Timed with the event it anchors, so replay still strips the
+        # dead time before the first input.
+        assert anchor["frame"] == moves[1]["frame"]
+
+        # Somewhere else entirely: replay starts from the anchor, not here.
+        assert dosbox.mouse_set_position(320, 160).status_code == 200
+        r = dosbox.input_sequence_from_recording("it-anchor-1")
+        assert r.status_code == 200
+        wait_replay_finished(dosbox)
+        replayed = _wait_mouse_position(
+            dosbox, lambda p: p["x"] != 320 and p["y"] == start["y"])
+        assert replayed["y"] == start["y"]
+        assert start["x"] <= replayed["x"] < 320
+
+        # The dump is a valid /input/sequence body as it is.
+        r = dosbox.input_sequence(moves)
+        assert r.status_code == 200, r.text
+        wait_replay_finished(dosbox)
+    finally:
+        dosbox.recording_delete("it-anchor-1")

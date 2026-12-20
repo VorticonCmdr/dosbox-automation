@@ -106,6 +106,8 @@ static bool delay_finished = true;
 static bool use_relative = true;
 // true = force relative mode for the next move_cursor() call (API inject)
 static bool force_relative_next = false;
+// true = force absolute mode for the next move_cursor() call (API inject)
+static bool force_absolute_next = false;
 // true = no host mouse acceleration pre-applied
 static bool is_input_raw = true;
 
@@ -1364,8 +1366,13 @@ static uint8_t move_cursor()
 	const auto old_mickey_x = state.GetMickeyCounterX();
 	const auto old_mickey_y = state.GetMickeyCounterY();
 
-	if (use_relative || force_relative_next) {
-		force_relative_next = false;
+	const auto mode     = MOUSEDOS_SelectMoveMode(use_relative,
+	                                              force_relative_next,
+	                                              force_absolute_next);
+	force_relative_next = false;
+	force_absolute_next = false;
+
+	if (mode == MouseDosMoveMode::Relative) {
 		move_cursor_captured(MOUSE_ClampRelativeMovement(pending.x_rel),
 		                     MOUSE_ClampRelativeMovement(pending.y_rel));
 
@@ -1404,6 +1411,17 @@ static uint8_t update_moved()
 		// move_cursor() would see nothing left to do and report no
 		// event. Report it here instead, once.
 		pending.force_moved_event = false;
+
+		// A movement injected right behind the warp (a replayed
+		// recording starts that way) shares this event. Skipping it
+		// would leave it pending until the next mouse event, which
+		// for the last movement of a replay never comes. Host
+		// movement is left out on purpose: in seamless mode it
+		// would put the cursor straight back under the host pointer.
+		if ((force_relative_next || force_absolute_next) &&
+		    !is_immediate_mode()) {
+			move_cursor();
+		}
 		return enum_val(MouseEventId::MouseHasMoved);
 	}
 	if (is_immediate_mode()) {
@@ -1571,14 +1589,60 @@ void MOUSEDOS_NotifyMoved(const float x_rel, const float y_rel,
 	}
 }
 
+MouseDosMoveMode MOUSEDOS_SelectMoveMode(const bool use_relative,
+                                         const bool force_relative,
+                                         const bool force_absolute)
+{
+	if (force_absolute) {
+		return MouseDosMoveMode::Absolute;
+	}
+	if (force_relative || use_relative) {
+		return MouseDosMoveMode::Relative;
+	}
+	return MouseDosMoveMode::Absolute;
+}
+
+// In immediate mode update_moved() does not call move_cursor(), so an
+// injected movement has to be applied here, like MOUSEDOS_NotifyMoved
+// does. Otherwise it would sit in 'pending' until the next host event.
+static void trigger_injected_move()
+{
+	bool event_needed = true;
+	if (is_immediate_mode()) {
+		event_needed = (move_cursor() != 0);
+	}
+
+	if (event_needed) {
+		pending.has_mouse_moved = true;
+		maybe_trigger_event();
+	}
+}
+
 void MOUSEDOS_InjectRelativeMoved(const float x_rel, const float y_rel)
 {
+	// Do not access 'state' here in Windows 386 Enhanced mode,
+	// it might lead to crashes as the VM context is unspecified here!
+
 	pending.x_rel = MOUSE_ClampRelativeMovement(pending.x_rel + x_rel);
 	pending.y_rel = MOUSE_ClampRelativeMovement(pending.y_rel + y_rel);
 
-	force_relative_next     = true;
-	pending.has_mouse_moved = true;
-	maybe_trigger_event();
+	force_relative_next = true;
+	trigger_injected_move();
+}
+
+void MOUSEDOS_InjectAbsoluteMoved(const float x_rel, const float y_rel,
+                                  const float x_abs, const float y_abs)
+{
+	// Do not access 'state' here in Windows 386 Enhanced mode,
+	// it might lead to crashes as the VM context is unspecified here!
+
+	pending.x_rel = MOUSE_ClampRelativeMovement(pending.x_rel + x_rel);
+	pending.y_rel = MOUSE_ClampRelativeMovement(pending.y_rel + y_rel);
+	pending.x_abs = x_abs;
+	pending.y_abs = y_abs;
+
+	force_absolute_next = true;
+	trigger_injected_move();
 }
 
 // MOUSEDOS_GetPosition/GetButtons/SetPosition are reachable only from the
@@ -1652,6 +1716,11 @@ bool MOUSEDOS_SetPosition(const uint16_t x, const uint16_t y)
 	// was just reported as applied.
 	pending.x_rel = 0.0f;
 	pending.y_rel = 0.0f;
+
+	// The same goes for an injected movement that has not been applied
+	// yet: its position would undo the warp.
+	force_relative_next = false;
+	force_absolute_next = false;
 
 	// Report the change as a genuine mouse-moved event too, so a guest
 	// callback registered via function 0x0C sees it (see update_moved's

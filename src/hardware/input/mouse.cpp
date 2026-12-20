@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -590,6 +591,24 @@ void MOUSE_EventMoved(const float x_rel, const float y_rel, const float x_abs,
 	// act both ways (seamless and non-seamless mouse pointer),
 	// so it needs data in both formats.
 
+	// The hook goes first: it may want to look at the guest side cursor
+	// before this movement is applied to it
+	if (mouse_move_hook) {
+		MouseMoveHookEvent event = {};
+
+		event.x_rel       = x_rel;
+		event.y_rel       = y_rel;
+		event.x_abs       = x_abs;
+		event.y_abs       = y_abs;
+		event.is_absolute = !state.is_captured;
+
+		event.x_norm = MOUSE_NormalizePosition(state.cursor_x_abs,
+		                                       mouse_shared.resolution_x);
+		event.y_norm = MOUSE_NormalizePosition(state.cursor_y_abs,
+		                                       mouse_shared.resolution_y);
+		mouse_move_hook(event);
+	}
+
 	// Notify mouse interfaces
 	const float x_scaled = x_rel * mouse_config.sensitivity_coeff_x;
 	const float y_scaled = y_rel * mouse_config.sensitivity_coeff_y;
@@ -601,10 +620,6 @@ void MOUSE_EventMoved(const float x_rel, const float y_rel, const float x_abs,
 			                      state.cursor_x_abs,
 			                      state.cursor_y_abs);
 		}
-	}
-
-	if (mouse_move_hook) {
-		mouse_move_hook(x_rel, y_rel, x_abs, y_abs);
 	}
 }
 
@@ -752,6 +767,15 @@ void MOUSE_InjectMoved(const float x_rel, const float y_rel)
 	// interfaces delegate to NotifyMoved which works fine with
 	// relative-only data.
 
+	// Hook first, same as in MOUSE_EventMoved
+	if (mouse_move_hook) {
+		MouseMoveHookEvent event = {};
+
+		event.x_rel = x_rel;
+		event.y_rel = y_rel;
+		mouse_move_hook(event);
+	}
+
 	const float x_scaled = x_rel * mouse_config.sensitivity_coeff_x;
 	const float y_scaled = y_rel * mouse_config.sensitivity_coeff_y;
 
@@ -761,9 +785,58 @@ void MOUSE_InjectMoved(const float x_rel, const float y_rel)
 			interface.InjectMoved(x_scaled, y_scaled);
 		}
 	}
+}
+
+float MOUSE_NormalizePosition(const float position, const uint32_t resolution)
+{
+	if (resolution < 2 || !std::isfinite(position)) {
+		return 0.0f;
+	}
+	return std::clamp(position / static_cast<float>(resolution - 1), 0.0f, 1.0f);
+}
+
+float MOUSE_DenormalizePosition(const float normalized, const uint32_t resolution)
+{
+	if (resolution < 2 || !std::isfinite(normalized)) {
+		return 0.0f;
+	}
+	return std::clamp(normalized, 0.0f, 1.0f) *
+	       static_cast<float>(resolution - 1);
+}
+
+void MOUSE_InjectMovedAbsolute(const float x_rel, const float y_rel,
+                               const float x_norm, const float y_norm)
+{
+	if (!std::isfinite(x_norm) || !std::isfinite(y_norm)) {
+		return;
+	}
 
 	if (mouse_move_hook) {
-		mouse_move_hook(x_rel, y_rel, 0.0f, 0.0f);
+		MouseMoveHookEvent event = {};
+
+		event.x_rel       = x_rel;
+		event.y_rel       = y_rel;
+		event.is_absolute = true;
+		event.x_norm      = std::clamp(x_norm, 0.0f, 1.0f);
+		event.y_norm      = std::clamp(y_norm, 0.0f, 1.0f);
+		mouse_move_hook(event);
+	}
+
+	// Back to this instance's draw area. The host cursor state is left
+	// alone, the real pointer has not moved.
+	const float x_abs = MOUSE_DenormalizePosition(x_norm,
+	                                              mouse_shared.resolution_x);
+	const float y_abs = MOUSE_DenormalizePosition(y_norm,
+	                                              mouse_shared.resolution_y);
+
+	const float x_scaled = x_rel * mouse_config.sensitivity_coeff_x;
+	const float y_scaled = y_rel * mouse_config.sensitivity_coeff_y;
+
+	for (const auto interface_id : AllMouseInterfaceIds) {
+		auto& interface = MouseInterface::GetInstance(interface_id);
+		if (interface.IsUsingEvents()) {
+			interface.InjectMovedAbsolute(x_scaled, y_scaled, x_abs, y_abs);
+		}
 	}
 }
 

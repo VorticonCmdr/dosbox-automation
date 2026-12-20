@@ -98,7 +98,44 @@ void MOUSE_InjectMoved(const float x_rel, const float y_rel);
 void MOUSE_InjectButton(const MouseButtonId button_id, const bool pressed);
 void MOUSE_InjectWheel(const float w_rel);
 
-using MouseMoveHookFn = void (*)(float x_rel, float y_rel, float x_abs, float y_abs);
+// Injects a movement that also carries the pointer position, the way a
+// host pointer move does while the mouse is not captured. x_norm/y_norm
+// place the pointer inside the draw area, 0.0 (left/top edge) to 1.0
+// (right/bottom edge), so the position does not depend on the window
+// size of the instance it was recorded on. The INT 33h driver positions
+// its cursor from it even if this instance has the mouse captured.
+// Non-finite positions are ignored.
+void MOUSE_InjectMovedAbsolute(const float x_rel, const float y_rel,
+                               const float x_norm, const float y_norm);
+
+// Conversion between a position in the draw area (0 to resolution - 1,
+// what the interfaces get as x_abs/y_abs) and its 0.0 to 1.0 form.
+// Out of range input is clamped. Exposed for testing.
+float MOUSE_NormalizePosition(const float position, const uint32_t resolution);
+float MOUSE_DenormalizePosition(const float normalized, const uint32_t resolution);
+
+// What the move hook is told about one pointer movement
+struct MouseMoveHookEvent {
+	// Movement before any sensitivity scaling
+	float x_rel = 0.0f;
+	float y_rel = 0.0f;
+
+	// Host window position in logical units, 0 for injected moves
+	float x_abs = 0.0f;
+	float y_abs = 0.0f;
+
+	// The interfaces that can (INT 33h driver, VM guest pointer
+	// integration) took the pointer position from the host instead of
+	// applying the relative movement: the mouse was not captured.
+	bool is_absolute = false;
+
+	// Position inside the draw area, see MOUSE_InjectMovedAbsolute.
+	// Only meaningful if is_absolute.
+	float x_norm = 0.0f;
+	float y_norm = 0.0f;
+};
+
+using MouseMoveHookFn   = void (*)(const MouseMoveHookEvent& event);
 using MouseButtonHookFn = void (*)(int button_id, bool pressed);
 using MouseWheelHookFn  = void (*)(float delta);
 extern MouseMoveHookFn mouse_move_hook;

@@ -138,6 +138,8 @@ public:
 	void NotifyMoved(const float x_rel, const float y_rel,
 	                 const float x_abs, const float y_abs) override;
 	void InjectMoved(const float x_rel, const float y_rel) override;
+	void InjectMovedAbsolute(const float x_rel, const float y_rel,
+	                         const float x_abs, const float y_abs) override;
 	void NotifyButton(const MouseButtonId id, const bool pressed) override;
 	void NotifyWheel(const float w_rel) override;
 	void NotifyBooting() override;
@@ -348,6 +350,12 @@ void MouseInterface::NotifyMoved(const float, const float, const float, const fl
 void MouseInterface::InjectMoved(const float x_rel, const float y_rel)
 {
 	NotifyMoved(x_rel, y_rel, 0, 0);
+}
+
+void MouseInterface::InjectMovedAbsolute(const float x_rel, const float y_rel,
+                                         const float x_abs, const float y_abs)
+{
+	NotifyMoved(x_rel, y_rel, x_abs, y_abs);
 }
 
 void MouseInterface::NotifyButton(const MouseButtonId, const bool) {}
@@ -623,6 +631,15 @@ void InterfaceDos::InjectMoved(const float x_rel, const float y_rel)
 {
 	MOUSEDOS_InjectRelativeMoved(x_rel * sensitivity_coeff_x,
 	                             y_rel * sensitivity_coeff_y);
+}
+
+void InterfaceDos::InjectMovedAbsolute(const float x_rel, const float y_rel,
+                                       const float x_abs, const float y_abs)
+{
+	MOUSEDOS_InjectAbsoluteMoved(x_rel * sensitivity_coeff_x,
+	                             y_rel * sensitivity_coeff_y,
+	                             x_abs,
+	                             y_abs);
 }
 
 void InterfaceDos::NotifyButton(const MouseButtonId button_id, const bool pressed)
