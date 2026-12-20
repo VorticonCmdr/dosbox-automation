@@ -6,6 +6,7 @@
 
 #include "private/auth.h"
 
+#include <algorithm>
 #include <cstdio>
 #include <memory>
 #include <system_error>
@@ -116,6 +117,27 @@ bool RemoveTokenFileIfOwned(const std::filesystem::path& path, const std::string
 	}
 	std::error_code ec;
 	return std::filesystem::remove(path, ec) && !ec;
+}
+
+bool StaticDirExposesTokenDir(const std::filesystem::path& static_dir,
+                              const std::filesystem::path& token_dir)
+{
+	std::error_code ec;
+	auto served = std::filesystem::weakly_canonical(static_dir, ec);
+	if (ec) {
+		return true;
+	}
+	// "dir/" normalizes with an empty last element that no component of
+	// the other path would match.
+	if (!served.has_filename()) {
+		served = served.parent_path();
+	}
+	const auto guarded = std::filesystem::weakly_canonical(token_dir, ec);
+	if (ec) {
+		return true;
+	}
+	return std::mismatch(served.begin(), served.end(), guarded.begin(), guarded.end())
+	               .first == served.end();
 }
 
 void ExclusiveListenSocketOptions(socket_t sock)

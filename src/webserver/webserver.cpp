@@ -924,7 +924,17 @@ static void run(const std::string addr, const int port,
 	if (require_auth) {
 		server.set_mount_point("/", config_home);
 	}
-	server.set_mount_point("/", resource_home);
+	if (resource_home.empty()) {
+		LOG_WARNING("WEBSERVER: No bundled webserver resources found, "
+		            "serving the API only");
+	} else if (!require_auth &&
+	           StaticDirExposesTokenDir(resource_home, config_home)) {
+		LOG_WARNING("WEBSERVER: Not serving static files from '%s', "
+		            "it holds the token file and auth is off",
+		            resource_home.c_str());
+	} else {
+		server.set_mount_point("/", resource_home);
+	}
 
 	setup_api_handlers();
 	setup_security(addr, port, api_token, granted_scopes, require_auth);

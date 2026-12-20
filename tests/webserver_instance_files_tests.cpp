@@ -17,6 +17,7 @@
 
 using Webserver::ExclusiveListenSocketOptions;
 using Webserver::RemoveTokenFileIfOwned;
+using Webserver::StaticDirExposesTokenDir;
 using Webserver::WriteTokenFile;
 
 namespace fs = std::filesystem;
@@ -220,3 +221,30 @@ TEST(WebserverListenSocket, PortIsFreeAgainOnceTheListenerStops)
 }
 
 } // namespace
+
+TEST(StaticDirExposesTokenDir, SameDirectoryIsExposed)
+{
+	const auto dir = fs::temp_directory_path() / "webserver";
+	EXPECT_TRUE(StaticDirExposesTokenDir(dir, dir));
+	EXPECT_TRUE(StaticDirExposesTokenDir(dir / "." / "", dir));
+}
+
+TEST(StaticDirExposesTokenDir, ParentOfTheTokenDirIsExposed)
+{
+	const auto conf = fs::temp_directory_path() / "conf";
+	EXPECT_TRUE(StaticDirExposesTokenDir(conf, conf / "webserver"));
+	EXPECT_TRUE(StaticDirExposesTokenDir(conf / "webserver" / "..",
+	                                     conf / "webserver"));
+}
+
+TEST(StaticDirExposesTokenDir, UnrelatedOrNestedDirectoryIsNot)
+{
+	const auto base = fs::temp_directory_path();
+	EXPECT_FALSE(StaticDirExposesTokenDir(base / "resources" / "webserver",
+	                                      base / "conf" / "webserver"));
+	EXPECT_FALSE(StaticDirExposesTokenDir(base / "conf" / "webserver" / "docs",
+	                                      base / "conf" / "webserver"));
+	// A shared name prefix is not a shared directory.
+	EXPECT_FALSE(StaticDirExposesTokenDir(base / "conf" / "web",
+	                                      base / "conf" / "webserver"));
+}

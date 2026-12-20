@@ -28,6 +28,14 @@ std::optional<std::filesystem::path> WriteTokenFile(const std::filesystem::path&
 bool RemoveTokenFileIfOwned(const std::filesystem::path& path,
                             const std::string& token);
 
+// True when serving static_dir over HTTP would also serve token_dir: they
+// are the same directory, or token_dir sits somewhere below static_dir.
+// The resource lookup falls back to the config directory when no bundled
+// webserver folder is found, and that is where the token file lives.
+// Paths that cannot be resolved count as overlapping.
+bool StaticDirExposesTokenDir(const std::filesystem::path& static_dir,
+                              const std::filesystem::path& token_dir);
+
 // Socket options for the API listener. httplib's default sets
 // SO_REUSEPORT, which lets a second process bind a port another one is
 // already listening on; connections then go to either process, each
