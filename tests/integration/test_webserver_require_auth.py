@@ -5,7 +5,8 @@
 """webserver_require_auth integration tests.
 
 Covers: an unauthenticated request succeeds once auth is disabled (and
-still fails by default); the token file is not exposed over HTTP while
+still fails by default); a request a browser would send on behalf of
+another website is refused even then; the token file is not exposed over HTTP while
 auth is disabled; and the server refuses to disable auth unless bound
 to a loopback address with webserver_allow_remote=false.
 """
@@ -39,6 +40,73 @@ def test_auth_required_by_default_rejects_unauthenticated_requests(dosbox_e2e):
     instance = dosbox_e2e()
     r = instance.client.get_without_token("/api/v1/status")
     assert r.status_code == 401
+
+
+# -----------------------------------------------------------------------
+# With auth disabled, a foreign web page still cannot drive the API
+# -----------------------------------------------------------------------
+
+def cross_origin_mouse_post(client, extra_headers):
+    """The request a foreign page can send without a preflight: a
+    text/plain POST. Only the headers a browser adds on its own vary."""
+    return requests.post(
+        f"{client.base_url}/api/v1/input/mouse",
+        data='{"x": 10, "y": 10}',
+        headers={"Host": "127.0.0.1", "Content-Type": "text/plain",
+                 **extra_headers},
+        timeout=client.timeout,
+    )
+
+
+def test_no_auth_rejects_foreign_origin(dosbox_e2e):
+    instance = dosbox_e2e(extra_sets=["webserver_require_auth=false"])
+    client = instance.client
+
+    for origin in ("http://evil.example", "null",
+                   "http://127.0.0.1:1", f"{client.base_url}@evil.example"):
+        r = cross_origin_mouse_post(client, {"Origin": origin})
+        assert r.status_code == 403, origin
+        assert r.json()["error_code"] == "forbidden_origin", origin
+
+    r = cross_origin_mouse_post(client, {})
+    assert r.status_code == 200, r.text
+
+    r = cross_origin_mouse_post(client, {"Origin": client.base_url,
+                                         "Sec-Fetch-Site": "same-origin"})
+    assert r.status_code == 200, r.text
+
+
+def test_no_auth_rejects_cross_site_fetch(dosbox_e2e):
+    instance = dosbox_e2e(extra_sets=["webserver_require_auth=false"])
+    client = instance.client
+
+    for fetch_site in ("cross-site", "same-site"):
+        r = requests.get(
+            f"{client.base_url}/api/v1/status",
+            headers={"Host": "127.0.0.1", "Sec-Fetch-Site": fetch_site},
+            timeout=client.timeout,
+        )
+        assert r.status_code == 403, fetch_site
+        assert r.json()["error_code"] == "forbidden_fetch_site", fetch_site
+
+    # A link on another site may still open the landing page.
+    r = requests.get(
+        f"{client.base_url}/index.html",
+        headers={"Host": "127.0.0.1", "Sec-Fetch-Site": "cross-site"},
+        timeout=client.timeout,
+    )
+    assert r.status_code == 200
+
+
+def test_foreign_origin_rejected_with_valid_token(dosbox_e2e):
+    instance = dosbox_e2e()
+    r = instance.client.session.get(
+        f"{instance.client.base_url}/api/v1/status",
+        headers={"Origin": "http://evil.example"},
+        timeout=instance.client.timeout,
+    )
+    assert r.status_code == 403
+    assert r.json()["error_code"] == "forbidden_origin"
 
 
 # -----------------------------------------------------------------------

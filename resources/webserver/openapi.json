@@ -4430,7 +4430,7 @@
       "bearerAuth": {
         "type": "http",
         "scheme": "bearer",
-        "description": "The API token, written to the token file at startup by default (see webserver_token_file), or supplied via DOSBOX_API_TOKEN. The log only ever gets a short preview. Send it as `Authorization: Bearer <token>`. The server can be configured to skip this check entirely (webserver_require_auth=false, loopback binds only) - if so, every route behaves like /api/v1/hello and this header is ignored."
+        "description": "The API token, written to the token file at startup by default (see webserver_token_file), or supplied via DOSBOX_API_TOKEN. The log only ever gets a short preview. Send it as `Authorization: Bearer <token>`. The server can be configured to skip this check entirely (webserver_require_auth=false, loopback binds only) - if so, every route behaves like /api/v1/hello and this header is ignored. Independent of the token, a request that a browser marks as coming from another origin (an Origin header other than this server's own http origin, or Sec-Fetch-Site other than same-origin/none) is refused with 403."
       }
     },
     "parameters": {

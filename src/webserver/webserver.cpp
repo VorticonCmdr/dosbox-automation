@@ -702,6 +702,22 @@ static std::string extract_bearer_token(const std::string& auth_header)
 	return {};
 }
 
+// A header sent more than once is ambiguous, and which copy a browser
+// or proxy would honor is not ours to guess. Report it as present with
+// an empty value, which no origin check accepts.
+static std::optional<std::string> single_header(const httplib::Request& req,
+                                                const std::string& name)
+{
+	const auto count = req.get_header_value_count(name);
+	if (count == 0) {
+		return std::nullopt;
+	}
+	if (count > 1) {
+		return std::string();
+	}
+	return req.get_header_value(name);
+}
+
 static void setup_security(const std::string& addr, int port,
                            const std::string& api_token,
                            const std::optional<std::set<TokenScope>>& granted_scopes,
@@ -711,7 +727,10 @@ static void setup_security(const std::string& addr, int port,
 
 	const auto port_str = ":" + std::to_string(port);
 
+	std::set<std::string> hostnames;
+
 	auto add = [&](const std::string& hostname) {
+		hostnames.emplace(hostname);
 		allowed_hosts.emplace(hostname);
 		allowed_hosts.emplace(hostname + port_str);
 	};
@@ -734,6 +753,7 @@ static void setup_security(const std::string& addr, int port,
 	}
 
 	server.set_pre_routing_handler([allowed_hosts = std::move(allowed_hosts),
+	                                allowed_origins = AllowedOrigins(hostnames, port),
 	                                api_token,
 	                                granted_scopes,
 	                                require_auth](const httplib::Request& req,
@@ -750,9 +770,31 @@ static void setup_security(const std::string& addr, int port,
 			return httplib::Server::HandlerResponse::Handled;
 		}
 
+		// Runs whether or not a token is required: with auth off it is
+		// the only thing between a foreign web page and the API, with
+		// auth on it is a second layer. See CheckRequestOrigin.
+		const auto verdict =
+		        CheckRequestOrigin(single_header(req, "Origin"),
+			                   single_header(req, "Sec-Fetch-Site"),
+			                   allowed_origins,
+			                   IsPublicDocPath(req.method, req.path));
+
+		if (verdict != OriginVerdict::Allowed) {
+			LOG_WARNING("WEBSERVER: Rejected cross-origin %s %s",
+			            req.method.c_str(),
+			            req.path.c_str());
+			send_error(res,
+			           httplib::StatusCode::Forbidden_403,
+			           "Forbidden",
+			           verdict == OriginVerdict::ForbiddenOrigin
+			                   ? "forbidden_origin"
+			                   : "forbidden_fetch_site");
+			return httplib::Server::HandlerResponse::Handled;
+		}
+
 		// Documentation assets and the GET /api/v1/hello handshake are
-		// browsable/callable without a token (Host check still
-		// applies). Every other /api/v1 endpoint is not, unless
+		// browsable/callable without a token (Host and origin checks
+		// still apply). Every other /api/v1 endpoint is not, unless
 		// webserver_require_auth turned the token check off entirely.
 		if (IsPublicDocPath(req.method, req.path) ||
 		    IsPublicApiPath(req.method, req.path)) {
@@ -804,8 +846,18 @@ static void setup_security(const std::string& addr, int port,
 		return httplib::Server::HandlerResponse::Unhandled;
 	});
 
+	// The bundled pages use inline scripts and styles, and the vendored
+	// Swagger UI has needs of its own, so script-src/style-src/connect-src
+	// are left alone rather than risk breaking a page. These directives
+	// cost nothing: no page is meant to be framed (clickjacking), uses
+	// <base> or plugins, or submits a form elsewhere. X-Frame-Options
+	// repeats frame-ancestors for browsers that predate it.
 	server.set_default_headers({
 	        {"X-Content-Type-Options", "nosniff"},
+	        {"X-Frame-Options", "DENY"},
+	        {"Content-Security-Policy",
+	         "frame-ancestors 'none'; base-uri 'none'; object-src 'none'; "
+	         "form-action 'self'"},
 	});
 
 	server.Options(".*", [](const httplib::Request&, httplib::Response& res) {
