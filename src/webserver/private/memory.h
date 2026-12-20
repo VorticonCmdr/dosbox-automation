@@ -34,6 +34,16 @@ Segment StrToBaseSegment(std::string_view str);
 // offset instead - see StrToBaseSegment's comment).
 uint32_t BaseSegmentToOffset(Segment segment);
 
+// A Content-Type header value without its parameters and surrounding
+// blanks: "application/json; charset=utf-8" gives "application/json".
+// Case is left alone. Exposed for testing.
+std::string_view MediaType(std::string_view content_type);
+
+// "<what> 0x<addr> + <len> exceeds emulated memory size (<n> bytes)".
+// Exposed for testing.
+std::string OutOfMemoryRangeMessage(std::string_view what, uint64_t addr,
+                                    uint64_t len, uint64_t mem_total);
+
 // Shared by ReadMemoryCommand::Get's 'len' bound and
 // WriteMemoryCommand::Put's body-size check, so the two directions can't
 // silently drift apart, and by the capability descriptor

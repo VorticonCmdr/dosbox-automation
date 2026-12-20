@@ -119,4 +119,52 @@ TEST(IoPortHandlers, PutRejectsMissingRequiredFields)
 	EXPECT_THROW(PortWriteCommand::Put(req, res), std::exception);
 }
 
+void ExpectPortWriteRejected(const char* body)
+{
+	httplib::Request req;
+	req.body = body;
+	httplib::Response res;
+	EXPECT_THROW(PortWriteCommand::Put(req, res), std::invalid_argument) << body;
+}
+
+TEST(IoPortHandlers, PutRejectsPortsThatWouldWrapIntoRange)
+{
+	// 65632 == 0x10060 used to become port 0x60 and pass validation.
+	ExpectPortWriteRejected(R"({"port": 65632, "value": 1})");
+	ExpectPortWriteRejected(R"({"port": 4294967392, "value": 1})");
+	ExpectPortWriteRejected(R"({"port": 18446744073709551615, "value": 1})");
+	ExpectPortWriteRejected(R"({"port": -1, "value": 1})");
+}
+
+TEST(IoPortHandlers, PutRejectsNonIntegerNumbers)
+{
+	ExpectPortWriteRejected(R"({"port": 96.5, "value": 1})");
+	ExpectPortWriteRejected(R"({"port": true, "value": 1})");
+	ExpectPortWriteRejected(R"({"port": "96", "value": 1})");
+	ExpectPortWriteRejected(R"({"port": 96, "value": 1.5})");
+	ExpectPortWriteRejected(R"({"port": 96, "value": false})");
+	ExpectPortWriteRejected(R"({"port": 96, "value": 1e300})");
+	ExpectPortWriteRejected(R"({"port": 96, "value": 1, "width": 2.9})");
+	ExpectPortWriteRejected(R"({"port": 96, "value": 1, "width": true})");
+	ExpectPortWriteRejected(R"({"port": 96, "value": 1, "width": 4294967297})");
+}
+
+TEST(IoPortHandlers, PutRejectsAValueWiderThanTheWidth)
+{
+	// Only the low byte or word would be written while the response
+	// echoed the full value back.
+	ExpectPortWriteRejected(R"({"port": 96, "value": 256})");
+	ExpectPortWriteRejected(R"({"port": 96, "value": 4660, "width": 1})");
+	ExpectPortWriteRejected(R"({"port": 96, "value": 65536, "width": 2})");
+	ExpectPortWriteRejected(R"({"port": 96, "value": 4294967297, "width": 2})");
+	ExpectPortWriteRejected(R"({"port": 96, "value": -1})");
+}
+
+TEST(IoPortHandlers, PutRejectsNonObjectBodies)
+{
+	ExpectPortWriteRejected("[]");
+	ExpectPortWriteRejected("5");
+	ExpectPortWriteRejected("null");
+}
+
 } // namespace

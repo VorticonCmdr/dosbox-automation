@@ -100,4 +100,43 @@ TEST(WriteRegisterHandler, RejectsMalformedJson)
 	EXPECT_THROW(WriteRegisterCommand::Put(req, res), std::exception);
 }
 
+void ExpectRegisterWriteRejected(const char* body)
+{
+	httplib::Request req;
+	req.body = body;
+	httplib::Response res;
+	EXPECT_THROW(WriteRegisterCommand::Put(req, res), std::invalid_argument)
+	        << body;
+}
+
+TEST(WriteRegisterHandler, RejectsValuesThatWouldBeCutDownTo32Bits)
+{
+	// The register got the low 32 bits while the response echoed the
+	// value as it was understood after the cut.
+	ExpectRegisterWriteRejected(R"({"register": "eax", "value": 4294967296})");
+	ExpectRegisterWriteRejected(
+	        R"({"register": "eax", "value": 18446744073709551615})");
+	ExpectRegisterWriteRejected(
+	        R"({"register": "eax", "value": 18446744073709551616})");
+	ExpectRegisterWriteRejected(R"({"register": "eax", "value": -1})");
+	// 2^32 + 0x10 used to pass the segment range check as 0x10.
+	ExpectRegisterWriteRejected(R"({"register": "ds", "value": 4294967312})");
+}
+
+TEST(WriteRegisterHandler, RejectsNonIntegerValues)
+{
+	ExpectRegisterWriteRejected(R"({"register": "eax", "value": 1.5})");
+	ExpectRegisterWriteRejected(R"({"register": "eax", "value": 1e300})");
+	ExpectRegisterWriteRejected(R"({"register": "eax", "value": true})");
+	ExpectRegisterWriteRejected(R"({"register": "eax", "value": "1"})");
+	ExpectRegisterWriteRejected(R"({"register": "eax", "value": null})");
+	ExpectRegisterWriteRejected(R"({"register": 5, "value": 1})");
+}
+
+TEST(WriteRegisterHandler, RejectsNonObjectBodies)
+{
+	ExpectRegisterWriteRejected("[]");
+	ExpectRegisterWriteRejected("5");
+}
+
 } // namespace

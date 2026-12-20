@@ -4,6 +4,7 @@
 
 #include "private/cpu.h"
 #include "bridge.h"
+#include "private/json_int.h"
 #include "webserver.h"
 
 #include "base64/base64.h"
@@ -142,8 +143,10 @@ void WriteRegisterCommand::Put(const httplib::Request& req, httplib::Response& r
 {
 	auto j = json::parse(req.body);
 
-	const auto name  = j.at("register").get<std::string>();
-	const auto value = j.at("value").get<uint32_t>();
+	RequireJsonObject(j);
+
+	const auto name  = RequireJsonString(j, "register");
+	const auto value = RequireJsonInt<uint32_t>(j, "value");
 
 	auto ref = RegisterKind(name);
 	if (ref.reg_class == RegClass::Unknown) {

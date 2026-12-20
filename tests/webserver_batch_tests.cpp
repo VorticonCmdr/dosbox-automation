@@ -429,4 +429,151 @@ TEST(ParseBatchOps, ErrorMessageNamesTheFailingOpIndex)
 	}
 }
 
+// ---------------------------------------------------------------------
+// Numbers that nlohmann's get<T>() would quietly turn into another value
+// ---------------------------------------------------------------------
+
+void ExpectOpRejected(const char* op_text)
+{
+	const auto body = json::parse(std::string(R"({"ops": [)") + op_text + "]}");
+	EXPECT_THROW(ParseBatchOps(body), std::invalid_argument) << op_text;
+}
+
+TEST(ParseBatchOpsStrictNumbers, MemOffsetMustBeAnInRangeInteger)
+{
+	// 2^32 + 0x400 used to write at 0x400 and report ok.
+	ExpectOpRejected(R"({"op": "mem_write", "offset": 4294968320, "data": "AA=="})");
+	ExpectOpRejected(R"({"op": "mem_write", "offset": -1, "data": "AA=="})");
+	ExpectOpRejected(R"({"op": "mem_write", "offset": 16.5, "data": "AA=="})");
+	ExpectOpRejected(R"({"op": "mem_write", "offset": true, "data": "AA=="})");
+	ExpectOpRejected(R"({"op": "mem_write", "offset": "16", "data": "AA=="})");
+	ExpectOpRejected(
+	        R"({"op": "mem_write", "offset": 18446744073709551615, "data": "AA=="})");
+	ExpectOpRejected(
+	        R"({"op": "mem_write", "offset": 18446744073709551616, "data": "AA=="})");
+	ExpectOpRejected(R"({"op": "mem_write", "offset": 1e300, "data": "AA=="})");
+	ExpectOpRejected(
+	        R"({"op": "mem_cas", "offset": 4294968320, "data": "AA==", "expected": "AA=="})");
+}
+
+TEST(ParseBatchOpsStrictNumbers, MemReadLenMustBeAnInRangeInteger)
+{
+	// 2^32 + 1 used to read one byte.
+	ExpectOpRejected(R"({"op": "mem_read", "offset": 0, "len": 4294967297})");
+	ExpectOpRejected(R"({"op": "mem_read", "offset": 0, "len": -1})");
+	ExpectOpRejected(R"({"op": "mem_read", "offset": 0, "len": 0})");
+	ExpectOpRejected(R"({"op": "mem_read", "offset": 0, "len": 1.5})");
+	ExpectOpRejected(R"({"op": "mem_read", "offset": 0, "len": true})");
+	ExpectOpRejected(R"({"op": "mem_read", "offset": 4294967296, "len": 1})");
+}
+
+TEST(ParseBatchOpsStrictNumbers, NumericSegmentMustBeAnInRangeInteger)
+{
+	ExpectOpRejected(
+	        R"({"op": "mem_read", "segment": 65536, "offset": 0, "len": 1})");
+	ExpectOpRejected(R"({"op": "mem_read", "segment": -1, "offset": 0, "len": 1})");
+	ExpectOpRejected(R"({"op": "mem_read", "segment": 1.5, "offset": 0, "len": 1})");
+	ExpectOpRejected(
+	        R"({"op": "mem_read", "segment": true, "offset": 0, "len": 1})");
+	ExpectOpRejected(
+	        R"({"op": "mem_read", "segment": 18446744073709551615, "offset": 0, "len": 1})");
+}
+
+TEST(ParseBatchOpsStrictNumbers, PortMustBeAnInRangeInteger)
+{
+	// 65632 used to become port 0x60 and pass validation.
+	ExpectOpRejected(R"({"op": "port_read", "port": 65632})");
+	ExpectOpRejected(R"({"op": "port_read", "port": 4294967392})");
+	ExpectOpRejected(R"({"op": "port_read", "port": -1})");
+	ExpectOpRejected(R"({"op": "port_read", "port": 96.5})");
+	ExpectOpRejected(R"({"op": "port_read", "port": true})");
+	ExpectOpRejected(R"({"op": "port_write", "port": 65632, "value": 1})");
+}
+
+TEST(ParseBatchOpsStrictNumbers, WidthMustBeAnInteger)
+{
+	// 2.9 used to become 2, true used to become 1.
+	ExpectOpRejected(R"({"op": "port_read", "port": 96, "width": 2.9})");
+	ExpectOpRejected(R"({"op": "port_read", "port": 96, "width": true})");
+	ExpectOpRejected(R"({"op": "port_read", "port": 96, "width": 4294967297})");
+	ExpectOpRejected(
+	        R"({"op": "freeze_set", "address": 16, "value": 1, "width": 2.9})");
+	ExpectOpRejected(
+	        R"({"op": "freeze_set", "address": 16, "value": 1, "width": 4294967297})");
+}
+
+TEST(ParseBatchOpsStrictNumbers, PortWriteValueMustFitTheWidth)
+{
+	ExpectOpRejected(R"({"op": "port_write", "port": 96, "value": 256})");
+	ExpectOpRejected(
+	        R"({"op": "port_write", "port": 96, "width": 2, "value": 65536})");
+	ExpectOpRejected(R"({"op": "port_write", "port": 96, "value": -1})");
+	ExpectOpRejected(R"({"op": "port_write", "port": 96, "value": 1.5})");
+	ExpectOpRejected(R"({"op": "port_write", "port": 96, "value": 4294967297})");
+
+	const auto ops = ParseBatchOps(json::parse(
+	        R"({"ops": [{"op": "port_write", "port": 96, "width": 2, "value": 65535}]})"));
+	ASSERT_EQ(ops.size(), 1u);
+	EXPECT_EQ(ops[0].port, 96u);
+	EXPECT_EQ(ops[0].port_width, 2);
+	EXPECT_EQ(ops[0].port_value, 65535u);
+}
+
+TEST(ParseBatchOpsStrictNumbers, CpuWriteValueMustBeAnInRangeInteger)
+{
+	ExpectOpRejected(
+	        R"({"op": "cpu_write", "register": "eax", "value": 4294967296})");
+	ExpectOpRejected(R"({"op": "cpu_write", "register": "eax", "value": -1})");
+	ExpectOpRejected(R"({"op": "cpu_write", "register": "eax", "value": 1.5})");
+	ExpectOpRejected(R"({"op": "cpu_write", "register": "eax", "value": false})");
+	// 2^32 + 0x10 used to pass the segment check as 0x10.
+	ExpectOpRejected(
+	        R"({"op": "cpu_write", "register": "ds", "value": 4294967312})");
+	ExpectOpRejected(R"({"op": "cpu_write", "register": "ds", "value": 65536})");
+	ExpectOpRejected(R"({"op": "cpu_write", "register": 5, "value": 1})");
+
+	const auto ops = ParseBatchOps(json::parse(
+	        R"({"ops": [{"op": "cpu_write", "register": "eax", "value": 4294967295}]})"));
+	ASSERT_EQ(ops.size(), 1u);
+	EXPECT_EQ(ops[0].cpu_value, 0xFFFFFFFFu);
+}
+
+TEST(ParseBatchOpsStrictNumbers, FreezeFieldsMustBeInRangeIntegers)
+{
+	// -1 used to become address 0xFFFFFFFF.
+	ExpectOpRejected(R"({"op": "freeze_set", "address": -1, "value": 1})");
+	ExpectOpRejected(R"({"op": "freeze_set", "address": 4294967312, "value": 1})");
+	ExpectOpRejected(R"({"op": "freeze_set", "address": 16.5, "value": 1})");
+	ExpectOpRejected(R"({"op": "freeze_set", "address": 16, "value": 256})");
+	ExpectOpRejected(
+	        R"({"op": "freeze_set", "address": 16, "value": 65536, "width": 2})");
+	ExpectOpRejected(R"({"op": "freeze_set", "address": 16, "value": -1})");
+	ExpectOpRejected(R"({"op": "freeze_clear", "address": -1})");
+	ExpectOpRejected(R"({"op": "freeze_clear", "address": 4294967312})");
+	ExpectOpRejected(R"({"op": "freeze_clear", "address": 16.5})");
+	ExpectOpRejected(R"({"op": "freeze_clear", "address": true})");
+}
+
+TEST(ParseBatchOpsStrictNumbers, BadBase64IsABadRequest)
+{
+	ExpectOpRejected(R"({"op": "mem_write", "offset": 0, "data": "not base64!!"})");
+	ExpectOpRejected(R"({"op": "mem_write", "offset": 0, "data": 5})");
+	ExpectOpRejected(
+	        R"({"op": "mem_cas", "offset": 0, "data": "AA==", "expected": "!!"})");
+}
+
+TEST(ParseBatchOpsStrictNumbers, ErrorNamesTheOpAndTheField)
+{
+	try {
+		ParseBatchOps(json::parse(
+		        R"({"ops": [{"op": "mem_write", "offset": 4294968320, "data": "AA=="}]})"));
+		FAIL() << "expected std::invalid_argument";
+	} catch (const std::invalid_argument& e) {
+		const std::string what = e.what();
+		EXPECT_NE(what.find("ops[0 (mem_write)]"), std::string::npos) << what;
+		EXPECT_NE(what.find("offset must be 0..4294967295"), std::string::npos)
+		        << what;
+	}
+}
+
 } // namespace

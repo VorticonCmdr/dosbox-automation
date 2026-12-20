@@ -5,6 +5,7 @@
 #include "private/memory.h"
 #include "bridge.h"
 #include "guest_memory.h"
+#include "private/json_int.h"
 #include "webserver.h"
 
 #include "base64/base64.h"
@@ -89,6 +90,30 @@ static void parse_mem_addr(const httplib::Request& req, Segment& segment,
 	}
 }
 
+std::string OutOfMemoryRangeMessage(const std::string_view what, const uint64_t addr,
+                                    const uint64_t len, const uint64_t mem_total)
+{
+	return std::string(what) +
+	       format_str(" 0x%llx + %llu exceeds emulated memory size (%llu bytes)",
+	                  static_cast<unsigned long long>(addr),
+	                  static_cast<unsigned long long>(len),
+	                  static_cast<unsigned long long>(mem_total));
+}
+
+std::string_view MediaType(std::string_view content_type)
+{
+	constexpr std::string_view Blanks = " \t";
+
+	content_type = content_type.substr(0, content_type.find(';'));
+
+	const auto first = content_type.find_first_not_of(Blanks);
+	if (first == std::string_view::npos) {
+		return {};
+	}
+	const auto last = content_type.find_last_not_of(Blanks);
+	return content_type.substr(first, last - first + 1);
+}
+
 void SendPageNotPresent(Response& res, const std::string& message)
 {
 	res.status = httplib::StatusCode::Conflict_409;
@@ -121,9 +146,7 @@ void ReadMemoryCommand::Execute()
 	const uint64_t end_addr = addr64 + len;
 
 	if (end_addr > mem_total) {
-		error = "Address range 0x" + std::to_string(addr64) + " + " +
-		        std::to_string(len) + " exceeds emulated memory size (" +
-		        std::to_string(mem_total) + " bytes)";
+		error = OutOfMemoryRangeMessage("Address range", addr64, len, mem_total);
 		return;
 	}
 
@@ -200,10 +223,10 @@ void WriteMemoryCommand::Execute()
 	const uint64_t end_addr = addr64 + data.size();
 
 	if (end_addr > mem_total) {
-		error = "Address range 0x" + std::to_string(addr64) + " + " +
-		        std::to_string(data.size()) +
-		        " exceeds emulated memory size (" +
-		        std::to_string(mem_total) + " bytes)";
+		error = OutOfMemoryRangeMessage("Address range",
+		                                addr64,
+		                                data.size(),
+		                                mem_total);
 		return;
 	}
 
@@ -228,10 +251,10 @@ void WriteMemoryCommand::Execute()
 		// failing with the same clear error.
 		const uint64_t expected_end_addr = addr64 + expected_data.size();
 		if (expected_end_addr > mem_total) {
-			error = "If-Match range 0x" + std::to_string(addr64) +
-			        " + " + std::to_string(expected_data.size()) +
-			        " exceeds emulated memory size (" +
-			        std::to_string(mem_total) + " bytes)";
+			error = OutOfMemoryRangeMessage("If-Match range",
+			                                addr64,
+			                                expected_data.size(),
+			                                mem_total);
 			return;
 		}
 
@@ -267,11 +290,16 @@ void WriteMemoryCommand::Put(const httplib::Request& req, httplib::Response& res
 
 	std::string data;
 
-	if (req.get_header_value("Content-Type") == TypeJson) {
-		auto j = json::parse(req.body);
-		data   = base64::from_base64(j.at("data").get<std::string>());
+	// Media types compare case-insensitively and may carry parameters,
+	// as in "application/json; charset=utf-8" (RFC 9110, section 8.3.1).
+	const auto media_type = lowcase(
+	        MediaType(req.get_header_value("Content-Type")));
 
-	} else if (req.get_header_value("Content-Type") == TypeBinary) {
+	if (media_type == TypeJson) {
+		const auto j = json::parse(req.body);
+		data = DecodeBase64Field(RequireJsonString(j, "data"), "data");
+
+	} else if (media_type == TypeBinary) {
 		data = req.body;
 
 	} else {
@@ -296,7 +324,7 @@ void WriteMemoryCommand::Put(const httplib::Request& req, httplib::Response& res
 			etag.remove_prefix(1);
 			etag.remove_suffix(1);
 		}
-		expected_data = base64::from_base64(etag);
+		expected_data = DecodeBase64Field(etag, "If-Match");
 	}
 
 	WriteMemoryCommand cmd(segment, offset, std::move(data), std::move(expected_data));
@@ -381,15 +409,18 @@ void SearchMemoryCommand::Post(const Request& req, Response& res)
 {
 	auto j = json::parse(req.body);
 
-	const uint32_t value = j.at("value").get<uint32_t>();
-	const int width      = j.value("width", 1);
-	const uint32_t start = j.at("start").get<uint32_t>();
-	const uint32_t end   = j.at("end").get<uint32_t>();
-	const uint32_t limit = j.value("limit", DefaultSearchLimit);
+	RequireJsonObject(j);
 
+	const auto width = OptionalJsonInt<int>(j, "width", 1);
 	if (width != 1 && width != 2 && width != 4) {
 		throw std::invalid_argument("width must be 1, 2, or 4");
 	}
+
+	// A value wider than the cells being compared can never match.
+	const auto value = RequireJsonValueOfWidth(j, "value", width);
+	const auto start = RequireJsonInt<uint32_t>(j, "start");
+	const auto end   = RequireJsonInt<uint32_t>(j, "end");
+	const auto limit = OptionalJsonInt<uint32_t>(j, "limit", DefaultSearchLimit);
 
 	if (end <= start || end - start > MaxSearchSpanBytes) {
 		throw std::invalid_argument("search span must be 1.." +
@@ -583,10 +614,12 @@ void ScanMemoryCommand::Post(const Request& req, Response& res)
 {
 	auto j = json::parse(req.body);
 
-	const std::string pattern_text = j.at("pattern").get<std::string>();
-	const uint32_t start           = j.at("start").get<uint32_t>();
-	const uint32_t end             = j.at("end").get<uint32_t>();
-	const uint32_t limit           = j.value("limit", DefaultSearchLimit);
+	RequireJsonObject(j);
+
+	const auto pattern_text = RequireJsonString(j, "pattern");
+	const auto start        = RequireJsonInt<uint32_t>(j, "start");
+	const auto end          = RequireJsonInt<uint32_t>(j, "end");
+	const auto limit = OptionalJsonInt<uint32_t>(j, "limit", DefaultSearchLimit);
 
 	auto pattern = ParseScanPattern(pattern_text);
 

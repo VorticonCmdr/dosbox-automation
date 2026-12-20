@@ -6,6 +6,7 @@
 #include "guest_memory.h"
 #include "private/freeze.h"
 #include "private/io_port.h"
+#include "private/json_int.h"
 #include "webserver.h"
 
 #include "base64/base64.h"
@@ -37,7 +38,7 @@ bool ParseOnError(const json& body)
 	if (!body.contains("on_error")) {
 		return true; // "abort", the default
 	}
-	const auto value = body.at("on_error").get<std::string>();
+	const auto value = RequireJsonString(body, "on_error");
 	if (value == "abort") {
 		return true;
 	}
@@ -56,7 +57,7 @@ bool ParseOnError(const json& body)
 // needed, unlike the URL-path form both single-op routes parse.
 static void ResolveBatchMemAddr(const json& op_json, Segment& segment, uint32_t& offset)
 {
-	offset  = op_json.at("offset").get<uint32_t>();
+	offset  = RequireJsonInt<uint32_t>(op_json, "offset");
 	segment = Segment::None;
 
 	if (!op_json.contains("segment")) {
@@ -75,19 +76,10 @@ static void ResolveBatchMemAddr(const json& op_json, Segment& segment, uint32_t&
 		        "(cs/ds/es/fs/gs/ss); use a JSON number for a fixed "
 		        "paragraph value");
 	}
-	// A non-negative integer literal parses as number_unsigned from
-	// JSON text but as the signed number_integer when a C++ caller
-	// (tests) constructs one directly - accept both, then reject
-	// negative and out-of-range values by the actual value, not the
-	// json library's internal type tag.
-	if (!seg_field.is_number_integer() && !seg_field.is_number_unsigned()) {
+	if (!seg_field.is_number()) {
 		throw std::invalid_argument("'segment' must be a string or an integer");
 	}
-	const auto seg_signed = seg_field.get<int64_t>();
-	if (seg_signed < 0 || seg_signed > 0xFFFF) {
-		throw std::invalid_argument("numeric segment must be 0x0000..0xFFFF");
-	}
-	const auto seg_value = static_cast<uint64_t>(seg_signed);
+	const auto seg_value = JsonIntInRange(seg_field, "numeric segment", 0, 0xFFFF);
 
 	const auto seg_addr = PhysicalMake(static_cast<uint16_t>(seg_value), 0);
 	// 64-bit arithmetic deliberately - see ReadMemoryCommand::Execute's
@@ -137,20 +129,15 @@ std::vector<BatchOp> ParseBatchOps(const json& body)
 				throw std::invalid_argument(
 				        "missing or invalid 'op' field");
 			}
-			op_name = op_json.at("op").get<std::string>();
+			op_name = RequireJsonString(op_json, "op");
 
 			BatchOp op;
 
 			if (op_name == "mem_read") {
 				op.type = BatchOpType::MemRead;
 				ResolveBatchMemAddr(op_json, op.segment, op.offset);
-				op.length = op_json.at("len").get<uint32_t>();
-				if (op.length < 1 ||
-				    op.length > MaxMemoryTransferBytes) {
-					throw std::invalid_argument(
-					        "len must be 1.." +
-					        std::to_string(MaxMemoryTransferBytes));
-				}
+				op.length = RequireJsonInt<uint32_t>(
+				        op_json, "len", 1, MaxMemoryTransferBytes);
 				total_read_bytes += op.length;
 				if (total_read_bytes > MaxBatchReadBytes) {
 					throw std::invalid_argument(
@@ -163,8 +150,8 @@ std::vector<BatchOp> ParseBatchOps(const json& body)
 				                ? BatchOpType::MemWrite
 				                : BatchOpType::MemCas;
 				ResolveBatchMemAddr(op_json, op.segment, op.offset);
-				op.data = base64::from_base64(
-				        op_json.at("data").get<std::string>());
+				op.data = DecodeBase64Field(
+				        RequireJsonString(op_json, "data"), "data");
 
 				const bool has_expected = op_json.contains("expected");
 				if (op.type == BatchOpType::MemCas && !has_expected) {
@@ -177,8 +164,9 @@ std::vector<BatchOp> ParseBatchOps(const json& body)
 					        "- use mem_cas");
 				}
 				if (has_expected) {
-					op.expected = base64::from_base64(
-					        op_json.at("expected").get<std::string>());
+					op.expected = DecodeBase64Field(
+					        RequireJsonString(op_json, "expected"),
+					        "expected");
 				}
 
 				if (op.data.size() > MaxMemoryTransferBytes ||
@@ -199,15 +187,16 @@ std::vector<BatchOp> ParseBatchOps(const json& body)
 				op.type = BatchOpType::CpuRead;
 			} else if (op_name == "cpu_write") {
 				op.type = BatchOpType::CpuWrite;
-				op.register_name =
-				        op_json.at("register").get<std::string>();
+				op.register_name = RequireJsonString(op_json,
+				                                     "register");
 				op.register_ref = RegisterKind(op.register_name);
 				if (op.register_ref.reg_class == RegClass::Unknown) {
 					throw std::invalid_argument(
 					        "unknown register: " +
 					        op.register_name);
 				}
-				op.cpu_value = op_json.at("value").get<uint32_t>();
+				op.cpu_value = RequireJsonInt<uint32_t>(op_json,
+				                                        "value");
 				if (op.register_ref.reg_class == RegClass::Segment &&
 				    op.cpu_value > 0xFFFF) {
 					throw std::invalid_argument(
@@ -218,22 +207,29 @@ std::vector<BatchOp> ParseBatchOps(const json& body)
 				op.type = (op_name == "port_read")
 				                ? BatchOpType::PortRead
 				                : BatchOpType::PortWrite;
-				op.port = op_json.at("port").get<uint32_t>();
-				op.port_width = op_json.value("width", 1);
+				op.port = RequireJsonInt<uint32_t>(op_json, "port");
+				op.port_width = OptionalJsonInt<int>(op_json,
+				                                     "width",
+				                                     1);
 				ValidatePortRequest(op.port, op.port_width);
 				if (op.type == BatchOpType::PortWrite) {
-					op.port_value = op_json.at("value").get<uint32_t>();
+					op.port_value = RequireJsonValueOfWidth(
+					        op_json, "value", op.port_width);
 				}
 			} else if (op_name == "freeze_set") {
 				op.type = BatchOpType::FreezeSet;
-				op.freeze_address = op_json.at("address").get<uint32_t>();
-				op.freeze_value = op_json.at("value").get<uint32_t>();
-				op.freeze_width = op_json.value("width", 1);
+				op.freeze_address = RequireJsonInt<uint32_t>(op_json,
+				                                             "address");
+				op.freeze_width = OptionalJsonInt<int>(op_json,
+				                                       "width",
+				                                       1);
 				if (op.freeze_width != 1 && op.freeze_width != 2 &&
 				    op.freeze_width != 4) {
 					throw std::invalid_argument(
 					        "width must be 1, 2, or 4");
 				}
+				op.freeze_value = RequireJsonValueOfWidth(
+				        op_json, "value", op.freeze_width);
 				if (!ValidateFreezeRange(op.freeze_address,
 				                         op.freeze_width,
 				                         mem_total)) {
@@ -242,7 +238,8 @@ std::vector<BatchOp> ParseBatchOps(const json& body)
 				}
 			} else if (op_name == "freeze_clear") {
 				op.type = BatchOpType::FreezeClear;
-				op.freeze_address = op_json.at("address").get<uint32_t>();
+				op.freeze_address = RequireJsonInt<uint32_t>(op_json,
+				                                             "address");
 			} else {
 				throw std::invalid_argument("unknown op: '" +
 				                            op_name + "'");
@@ -573,6 +570,7 @@ static json ResultToJson(const BatchOpResult& r)
 void BatchCommand::Post(const Request& req, Response& res)
 {
 	const auto body = json::parse(req.body);
+	RequireJsonObject(body);
 
 	auto ops            = ParseBatchOps(body);
 	const bool on_abort = ParseOnError(body);

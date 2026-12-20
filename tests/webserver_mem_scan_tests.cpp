@@ -14,6 +14,7 @@ using Webserver::ParseScanPattern;
 using Webserver::PatternSelectiveEnoughForSpan;
 using Webserver::PatternWithinScanCpuBudget;
 using Webserver::ScanBufferForPattern;
+using Webserver::ScanMemoryCommand;
 using Webserver::ScanPattern;
 
 namespace {
@@ -240,6 +241,41 @@ TEST(MemScanCpuBudget, BoundaryIsInclusive)
 	// 500,000,000 with fixed_count = 2.
 	EXPECT_TRUE(PatternWithinScanCpuBudget(2, 500'000'000ull));
 	EXPECT_FALSE(PatternWithinScanCpuBudget(2, 500'000'001ull));
+}
+
+void ExpectScanRejected(const char* body)
+{
+	httplib::Request req;
+	req.body = body;
+	httplib::Response res;
+	EXPECT_THROW(ScanMemoryCommand::Post(req, res), std::invalid_argument)
+	        << body;
+}
+
+TEST(MemScanHandler, RejectsRangesThatWouldWrapInto32Bits)
+{
+	// 2^32 + 0x100 .. 2^32 + 0x200 used to scan 0x100..0x200.
+	ExpectScanRejected(
+	        R"({"pattern": "CD 21", "start": 4294967552, "end": 4294967808})");
+	ExpectScanRejected(R"({"pattern": "CD 21", "start": 0, "end": 4294967312})");
+	ExpectScanRejected(R"({"pattern": "CD 21", "start": -16, "end": 16})");
+	ExpectScanRejected(
+	        R"({"pattern": "CD 21", "start": 0, "end": 18446744073709551615})");
+}
+
+TEST(MemScanHandler, RejectsNonIntegerNumbersAndWrongTypes)
+{
+	ExpectScanRejected(R"({"pattern": "CD 21", "start": 0.5, "end": 16})");
+	ExpectScanRejected(R"({"pattern": "CD 21", "start": 0, "end": 16.5})");
+	ExpectScanRejected(R"({"pattern": "CD 21", "start": true, "end": 16})");
+	ExpectScanRejected(R"({"pattern": "CD 21", "start": 0, "end": "16"})");
+	ExpectScanRejected(R"({"pattern": "CD 21", "start": 0, "end": 1e300})");
+	ExpectScanRejected(
+	        R"({"pattern": "CD 21", "start": 0, "end": 16, "limit": 2.5})");
+	ExpectScanRejected(
+	        R"({"pattern": "CD 21", "start": 0, "end": 16, "limit": 4294967297})");
+	ExpectScanRejected(R"({"pattern": 5, "start": 0, "end": 16})");
+	ExpectScanRejected("[]");
 }
 
 } // namespace

@@ -57,6 +57,7 @@ add_executable(dosbox_tests
     webserver_alloc_tests.cpp
     webserver_batch_tests.cpp
     webserver_input_validation_tests.cpp
+    webserver_json_int_tests.cpp
     webserver_input_sequence_tests.cpp
     webserver_error_tests.cpp
     webserver_debug_call_tests.cpp

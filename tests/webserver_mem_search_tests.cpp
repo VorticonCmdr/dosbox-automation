@@ -167,4 +167,51 @@ TEST(WebserverMemSearchHandler, RejectsMalformedJson)
 	EXPECT_THROW(SearchMemoryCommand::Post(req, res), std::exception);
 }
 
+void ExpectSearchRejected(const char* body)
+{
+	httplib::Request req;
+	req.body = body;
+	httplib::Response res;
+	EXPECT_THROW(SearchMemoryCommand::Post(req, res), std::invalid_argument)
+	        << body;
+}
+
+TEST(WebserverMemSearchHandler, RejectsRangesThatWouldWrapInto32Bits)
+{
+	// 2^32 + 0x100 .. 2^32 + 0x200 used to search 0x100..0x200.
+	ExpectSearchRejected(R"({"value": 1, "start": 4294967552, "end": 4294967808})");
+	ExpectSearchRejected(R"({"value": 1, "start": 0, "end": 4294967312})");
+	ExpectSearchRejected(R"({"value": 1, "start": -16, "end": 16})");
+	ExpectSearchRejected(R"({"value": 1, "start": 0, "end": -1})");
+	ExpectSearchRejected(R"({"value": 1, "start": 0, "end": 18446744073709551615})");
+}
+
+TEST(WebserverMemSearchHandler, RejectsNonIntegerNumbers)
+{
+	ExpectSearchRejected(R"({"value": 1.5, "start": 0, "end": 16})");
+	ExpectSearchRejected(R"({"value": true, "start": 0, "end": 16})");
+	ExpectSearchRejected(R"({"value": "1", "start": 0, "end": 16})");
+	ExpectSearchRejected(R"({"value": 1, "start": 0.5, "end": 16})");
+	ExpectSearchRejected(R"({"value": 1, "start": 0, "end": 16.5})");
+	ExpectSearchRejected(R"({"value": 1, "start": 0, "end": 1e300})");
+	ExpectSearchRejected(R"({"value": 1, "start": 0, "end": 16, "width": 2.9})");
+	ExpectSearchRejected(R"({"value": 1, "start": 0, "end": 16, "width": true})");
+	ExpectSearchRejected(R"({"value": 1, "start": 0, "end": 16, "limit": 1.5})");
+	ExpectSearchRejected(R"({"value": 1, "start": 0, "end": 16, "limit": -1})");
+	ExpectSearchRejected(
+	        R"({"value": 1, "start": 0, "end": 16, "limit": 4294967297})");
+	ExpectSearchRejected("[]");
+}
+
+TEST(WebserverMemSearchHandler, RejectsAValueThatCannotMatchTheWidth)
+{
+	// 0x1234 at width 1 used to run a search that could never match.
+	ExpectSearchRejected(R"({"value": 4660, "width": 1, "start": 0, "end": 16})");
+	ExpectSearchRejected(R"({"value": 256, "start": 0, "end": 16})");
+	ExpectSearchRejected(R"({"value": 65536, "width": 2, "start": 0, "end": 16})");
+	ExpectSearchRejected(
+	        R"({"value": 4294967296, "width": 4, "start": 0, "end": 16})");
+	ExpectSearchRejected(R"({"value": -1, "width": 4, "start": 0, "end": 16})");
+}
+
 } // namespace

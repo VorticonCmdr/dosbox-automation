@@ -8,6 +8,8 @@
 #include <gtest/gtest.h>
 #include <string>
 
+using Webserver::MediaType;
+using Webserver::OutOfMemoryRangeMessage;
 using Webserver::Segment;
 using Webserver::StrToBaseSegment;
 using Webserver::TypeBinary;
@@ -153,6 +155,95 @@ TEST(WriteMemoryHandler, RejectsMalformedBase64IfMatchHeader)
 	req.body = R"({"data": "AQ=="})";
 	httplib::Response res;
 	EXPECT_THROW(WriteMemoryCommand::Put(req, res), std::exception);
+}
+
+TEST(WriteMemoryHandler, BadBase64IsABadRequestNotAnInternalError)
+{
+	// std::runtime_error from the base64 library would become a 500.
+	{
+		httplib::Request req;
+		req.path_params["offset"] = "100";
+		req.set_header("Content-Type", TypeJson);
+		req.body = R"({"data": "not valid base64!!"})";
+		httplib::Response res;
+		EXPECT_THROW(WriteMemoryCommand::Put(req, res), std::invalid_argument);
+	}
+	{
+		httplib::Request req;
+		req.path_params["offset"] = "100";
+		req.set_header("Content-Type", TypeJson);
+		req.set_header("If-Match", "\"not valid base64!!\"");
+		req.body = R"({"data": "AQ=="})";
+		httplib::Response res;
+		EXPECT_THROW(WriteMemoryCommand::Put(req, res), std::invalid_argument);
+	}
+}
+
+TEST(WriteMemoryHandler, RejectsNonStringData)
+{
+	for (const char* body : {R"({"data": 5})", R"({"data": null})", "[]", "5"}) {
+		httplib::Request req;
+		req.path_params["offset"] = "100";
+		req.set_header("Content-Type", TypeJson);
+		req.body = body;
+		httplib::Response res;
+		EXPECT_THROW(WriteMemoryCommand::Put(req, res), std::invalid_argument)
+		        << body;
+	}
+}
+
+TEST(WriteMemoryHandler, ContentTypeWithParametersIsStillJson)
+{
+	// With the header compared as a whole this was turned away as an
+	// unknown Content-Type. Bad base64 shows the JSON branch was taken
+	// without needing a running emulator.
+	for (const char* content_type : {"application/json; charset=utf-8",
+	                                 "application/json;charset=UTF-8",
+	                                 "Application/JSON",
+	                                 "application/json ; charset=utf-8"}) {
+		httplib::Request req;
+		req.path_params["offset"] = "100";
+		req.set_header("Content-Type", content_type);
+		req.body = R"({"data": "!!"})";
+		httplib::Response res;
+		try {
+			WriteMemoryCommand::Put(req, res);
+			FAIL() << content_type;
+		} catch (const std::invalid_argument& e) {
+			EXPECT_STREQ(e.what(), "data is not valid base64")
+			        << content_type;
+		}
+	}
+}
+
+TEST(MediaTypeTest, DropsParametersAndBlanks)
+{
+	EXPECT_EQ(MediaType("application/json"), "application/json");
+	EXPECT_EQ(MediaType("application/json; charset=utf-8"), "application/json");
+	EXPECT_EQ(MediaType("application/json;charset=utf-8"), "application/json");
+	EXPECT_EQ(MediaType("  application/octet-stream \t; x=y"),
+	          "application/octet-stream");
+	EXPECT_EQ(MediaType(""), "");
+	EXPECT_EQ(MediaType("   "), "");
+	EXPECT_EQ(MediaType("; charset=utf-8"), "");
+}
+
+TEST(MediaTypeTest, DoesNotMatchALongerType)
+{
+	EXPECT_NE(MediaType("application/jsonx"), "application/json");
+	EXPECT_NE(MediaType("application/json-seq; a=b"), "application/json");
+	EXPECT_NE(MediaType("text/plain; application/json"), "application/json");
+}
+
+TEST(OutOfMemoryRangeMessageTest, PrintsTheAddressInHex)
+{
+	// Used to print the decimal number behind a 0x prefix.
+	EXPECT_EQ(OutOfMemoryRangeMessage("Address range", 0x1FFFF0, 32, 0x200000),
+	          "Address range 0x1ffff0 + 32 exceeds emulated memory size "
+	          "(2097152 bytes)");
+	EXPECT_EQ(OutOfMemoryRangeMessage("If-Match range", 0x1'0000'0010ull, 1, 16),
+	          "If-Match range 0x100000010 + 1 exceeds emulated memory size "
+	          "(16 bytes)");
 }
 
 } // namespace

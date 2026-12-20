@@ -3,6 +3,7 @@
 //
 
 #include "private/io_port.h"
+#include "private/json_int.h"
 #include "webserver.h"
 
 #include "hardware/port.h"
@@ -71,11 +72,14 @@ void PortWriteCommand::Put(const Request& req, Response& res)
 {
 	auto j = json::parse(req.body);
 
-	const uint32_t port = j.at("port").get<uint32_t>();
-	const int width     = j.value("width", 1);
-	const uint32_t val  = j.at("value").get<uint32_t>();
+	RequireJsonObject(j);
+
+	const auto port  = RequireJsonInt<uint32_t>(j, "port");
+	const auto width = OptionalJsonInt<int>(j, "width", 1);
 
 	ValidatePortRequest(port, width);
+
+	const auto val = RequireJsonValueOfWidth(j, "value", width);
 
 	PortWriteCommand cmd(port, width, val);
 	cmd.WaitForCompletion();
