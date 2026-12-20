@@ -61,6 +61,9 @@ void ControlHandlers::GetStatus(const httplib::Request&, httplib::Response& res)
 	j["emulation"] = pump_age_ms > StalePumpThresholdMs ? "stalled"
 	               : GFX_IsPaused()                     ? "paused"
 	                                                    : "running";
+	// A long command (debug/call, a big memory search) also stops the
+	// pump. This tells that apart from a pause or a hang.
+	j["busy"] = Bridge::Instance().IsBusy();
 	send_json(res, j);
 }
 

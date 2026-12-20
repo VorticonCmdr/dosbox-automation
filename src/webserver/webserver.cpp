@@ -33,6 +33,7 @@
 #include "gui/osd/osd_port.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdint>
@@ -204,6 +205,34 @@ bool IsLoopbackBindAddress(const std::string& addr)
 }
 
 static httplib::Server server;
+
+// Joined by WEBSERVER_Destroy. httplib's stop() only closes the listen
+// socket; it is the return of listen_after_bind() on this thread that
+// says every worker has finished.
+//
+// An exit path that skips WEBSERVER_Destroy must not reach the
+// destructor of a joinable std::thread, which terminates the process.
+// Detaching there is the best that is left.
+struct ServerThread {
+	std::thread thread = {};
+
+	ServerThread() = default;
+	~ServerThread()
+	{
+		if (thread.joinable()) {
+			thread.detach();
+		}
+	}
+	ServerThread(const ServerThread&)            = delete;
+	ServerThread& operator=(const ServerThread&) = delete;
+};
+static ServerThread server_thread;
+
+// Set when run() has returned, whether or not it ever listened
+static std::atomic<bool> has_server_thread_exited = false;
+
+// Set at the start of WEBSERVER_Destroy and never cleared
+static std::atomic<bool> is_shutting_down = false;
 
 enum class HttpMethod { Get, Post, Put, Delete };
 
@@ -938,6 +967,12 @@ static void run(const std::string addr, const int port,
 		return;
 	}
 
+	// Shutdown began while we were still setting up. Nothing will be
+	// served, so don't publish a token for it either.
+	if (is_shutting_down) {
+		return;
+	}
+
 	// Channel B: write the auto-generated token to a file so launchers
 	// can read it without scraping stderr.
 	if (use_token_file && !token_from_env) {
@@ -1137,30 +1172,82 @@ void WEBSERVER_Init()
 
 		Webserver::InputRecording::InstallHooks();
 
-		std::thread thread(Webserver::run,
-		                   addr,
-		                   port,
-		                   resource_home,
-		                   use_token_file,
-		                   token_scopes,
-		                   require_auth);
+		Webserver::Bridge::Instance().Open();
 
-		thread.detach();
+		Webserver::server_thread.thread = std::thread([=] {
+			try {
+				Webserver::run(addr,
+				               port,
+				               resource_home,
+				               use_token_file,
+				               token_scopes,
+				               require_auth);
+			} catch (const std::exception& e) {
+				LOG_ERR("WEBSERVER: Server thread failed: %s",
+				        e.what());
+			}
+			Webserver::has_server_thread_exited = true;
+		});
 	}
 }
 
+namespace Webserver {
+
+// Closes the listen socket. stop() does nothing unless the server
+// thread is inside listen_after_bind(), so a shutdown that comes right
+// after startup first has to wait for the thread to either get there
+// or give up (bind failure, or it saw is_shutting_down). Once the
+// socket is closed listen_after_bind() cannot be entered again.
+static void stop_listening()
+{
+	while (!server.is_running() && !has_server_thread_exited) {
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	}
+	server.stop();
+}
+
+// Wakes every request that is parked waiting for the emulation thread:
+// POST /api/v1/wait and GET /api/v1/debug/wait block an httplib worker
+// on a condvar that only the frame hook, DEBUG_Loop or an SDL pause
+// loop would otherwise notify, and none of those run once shutdown
+// starts.
+static void wake_blocked_requests()
+{
+	WaitRegistry::Instance().DrainAll();
+	DebugEvents::Instance().DrainAll();
+}
+
+} // namespace Webserver
+
 void WEBSERVER_Destroy()
 {
-	// Wake any in-flight POST /api/v1/wait or GET /api/v1/debug/wait
-	// requests first: they block an httplib worker thread on a condvar
-	// that only the frame hook, DEBUG_Loop or an SDL pause loop would
-	// otherwise notify, none of which run once shutdown starts -
-	// server.stop() would hang waiting for that worker to join.
-	Webserver::WaitRegistry::Instance().DrainAll();
-	Webserver::DebugEvents::Instance().DrainAll();
+	if (Webserver::server_thread.thread.joinable()) {
+		// From here on new requests are refused and Bridge commands
+		// fail instead of waiting for a pump that will not come.
+		Webserver::is_shutting_down = true;
+		Webserver::Bridge::Instance().Close();
+
+		Webserver::stop_listening();
+
+		// httplib joins its workers before listen_after_bind()
+		// returns, so once the server thread is gone no handler is
+		// left running that could touch the modules torn down after
+		// us. A request that got past the shutdown check just before
+		// it was set can still park itself after a drain, hence the
+		// loop. What remains is bounded by httplib's socket read and
+		// write timeouts.
+		while (!Webserver::has_server_thread_exited) {
+			Webserver::wake_blocked_requests();
+			std::this_thread::sleep_for(std::chrono::milliseconds(1));
+		}
+		Webserver::server_thread.thread.join();
+	}
+
 	Webserver::SnapshotRegistry::Instance().Clear();
 	OSDPORT_Destroy();
-	Webserver::server.stop();
+
+	// Only now: the server thread writes the token file, and removing
+	// it earlier could let the thread put it back.
 	Webserver::remove_token_file();
 }
 
