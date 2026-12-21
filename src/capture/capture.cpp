@@ -375,6 +375,7 @@ void CAPTURE_StartVideoCapture(const VideoCaptureMode mode)
 		capture.video_capture_mode        = mode;
 		capture.last_rendered_frame_count = 0;
 
+		capture_video_reset_status();
 		capture.state.video = CaptureState::Pending;
 		TITLEBAR_NotifyVideoCaptureStatus(true);
 		break;

@@ -388,14 +388,18 @@ void capture_video_finalise()
 	AVIOUTd(0); /* InitialFrames */
 	AVIOUTd(4); /* Scale */
 
+	// A recording without sound still gets an audio stream header.
+	// Its rate must not be 0: players divide by it. Decided before
+	// the first field that holds the rate, not after it.
+	const uint32_t sample_rate = video.audio.sample_rate ? video.audio.sample_rate
+	                                                     : 1;
+
 	/* Rate, actual rate is scale/rate */
-	AVIOUTd(video.audio.sample_rate * SampleFrameSize);
+	AVIOUTd(sample_rate * SampleFrameSize);
 	AVIOUTd(0); /* Start */
 
-	if (!video.audio.sample_rate) {
-		video.audio.sample_rate = 1;
-	}
-
+	// In units of SampleSize, so the number of sample frames in all
+	// '01wb' chunks together
 	AVIOUTd(video.audio.bytes_written / SampleFrameSize); /* Length */
 	AVIOUTd(0);               /* SuggestedBufferSize */
 	AVIOUTd(~0);              /* Quality */
@@ -408,8 +412,8 @@ void capture_video_finalise()
 	AVIOUTd(16);                      /* # of bytes to follow */
 	AVIOUTw(1);                       /* Format, WAVE_ZMBV_FORMAT_PCM */
 	AVIOUTw(2);                       /* Number of channels */
-	AVIOUTd(video.audio.sample_rate); /* SamplesPerSec */
-	AVIOUTd(video.audio.sample_rate * SampleFrameSize); /* AvgBytesPerSec*/
+	AVIOUTd(sample_rate);             /* SamplesPerSec */
+	AVIOUTd(sample_rate * SampleFrameSize);             /* AvgBytesPerSec*/
 	AVIOUTw(4);                                         /* BlockAlign */
 	AVIOUTw(16);                                        /* BitsPerSample */
 
@@ -474,6 +478,21 @@ void capture_video_finalise()
 		                detail + "); the file may be truncated",
 		        "REC STOPPED: WRITE ERROR (" + detail + ")");
 	}
+}
+
+void capture_video_reset_status()
+{
+	// A file that is still open belongs to a recording in progress
+	assert(!video.handle);
+	if (video.handle) {
+		return;
+	}
+	video.path.clear();
+	video.frames         = 0;
+	video.written        = 0;
+	video.start_ticks_ms = 0;
+	video.end_ticks_ms   = 0;
+	end_reason           = VideoCaptureEndReason::NotEnded;
 }
 
 std_fs::path capture_video_get_path()
@@ -599,6 +618,7 @@ static void create_avi_file(const uint16_t width, const uint16_t height,
 	video.written               = 0;
 	video.audio.buf_frames_used = 0;
 	video.audio.bytes_written   = 0;
+	video.audio.sample_rate     = 0;
 
 	video.path           = CAPTURE_GetLastCreatedFilePath();
 	video.start_ticks_ms = GetTicks();
@@ -832,8 +852,10 @@ void capture_video_add_frame(const RenderedImage& image, const float frames_per_
 	if (video.audio.buf_frames_used) {
 		add_avi_chunk("01wb", audio_bytes, video.audio.buf, 0);
 
-		video.audio.bytes_written   = video.audio.buf_frames_used *
-		                              SampleFrameSize;
+		// The running total: the stream header's length has to
+		// cover every chunk, not just the last one. Cannot overflow,
+		// the whole file stays within MaxAviFileBytes.
+		video.audio.bytes_written += audio_bytes;
 		video.audio.buf_frames_used = 0;
 	}
 

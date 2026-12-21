@@ -4,13 +4,17 @@
 
 """Integration tests for the ZMBV video capture REST endpoints."""
 
+import struct
 import time
+from pathlib import Path
 
 import pytest
 
 
-def test_capture_status_when_idle(dosbox):
-    r = dosbox.capture_status()
+def test_capture_status_when_idle(dosbox_e2e):
+    # A fresh instance: the status keeps the last capture's numbers past
+    # its stop, so on the shared one this only held when run first.
+    r = dosbox_e2e().client.capture_status()
     assert r.status_code == 200
     body = r.json()
     assert body["capturing"] is False
@@ -130,3 +134,99 @@ def test_capture_from_lua(dosbox):
     data = dosbox.wait_script_done()
     assert data["state"] == "completed"
     assert data["output"]["done"] == "yes"
+
+
+def _wait_capture(client, predicate, timeout=10.0):
+    deadline = time.monotonic() + timeout
+    body = {}
+    while time.monotonic() < deadline:
+        body = client.capture_status().json()
+        if predicate(body):
+            return body
+        time.sleep(0.05)
+    pytest.fail(f"capture status never got there: {body}")
+
+
+# These need a capture that keeps going. The free space guard would
+# stop it on a nearly full disk, which is not what they are about.
+NO_FREE_SPACE_GUARD = ["capture_min_free_space_mb=0"]
+
+
+def test_capture_status_is_reset_when_the_next_capture_starts(dosbox_e2e):
+    # While the next capture waited for its first frame, the status
+    # still gave the path and the counts of the one before.
+    client = dosbox_e2e(extra_sets=NO_FREE_SPACE_GUARD).client
+
+    assert client.capture_start().status_code == 200
+    first = _wait_capture(client, lambda b: b["frames"] > 2 and "path" in b)
+    assert client.capture_stop().status_code == 200
+    stopped = _wait_capture(client, lambda b: b["capturing"] is False)
+    assert stopped["path"] == first["path"]
+    assert stopped["frames"] >= first["frames"]
+
+    assert client.capture_start().status_code == 200
+    try:
+        after = client.capture_status().json()
+        assert after["capturing"] is True
+        assert after.get("path") != first["path"]
+        assert after["frames"] < stopped["frames"]
+        assert after["bytes_written"] < stopped["bytes_written"]
+
+        second = _wait_capture(client, lambda b: "path" in b)
+        assert second["path"] != first["path"]
+    finally:
+        client.capture_stop()
+
+
+def _riff_chunks(data, start, end):
+    pos = start
+    while pos + 8 <= end:
+        tag = data[pos:pos + 4]
+        size = struct.unpack_from("<I", data, pos + 4)[0]
+        yield tag, pos + 8, size
+        pos += 8 + size + (size & 1)
+
+
+def _avi_audio(path):
+    """(rate, length in sample frames, bytes in all 01wb chunks) of an AVI."""
+    data = Path(path).read_bytes()
+    assert data[:4] == b"RIFF" and data[8:12] == b"AVI "
+
+    audio_header = None
+    audio_bytes = 0
+    for tag, body, size in _riff_chunks(data, 12, len(data)):
+        if tag != b"LIST":
+            continue
+        kind = data[body:body + 4]
+        if kind == b"hdrl":
+            for tag2, body2, size2 in _riff_chunks(data, body + 4, body + size):
+                if tag2 != b"LIST" or data[body2:body2 + 4] != b"strl":
+                    continue
+                for tag3, body3, _ in _riff_chunks(data, body2 + 4, body2 + size2):
+                    if tag3 == b"strh" and data[body3:body3 + 4] == b"auds":
+                        # AVISTREAMHEADER: dwScale, dwRate, dwStart, dwLength
+                        audio_header = struct.unpack_from("<IIII", data, body3 + 20)
+        elif kind == b"movi":
+            for tag2, _, size2 in _riff_chunks(data, body + 4, body + size):
+                if tag2 == b"01wb":
+                    audio_bytes += size2
+    assert audio_header is not None, "no audio stream header"
+    scale, rate, _, length = audio_header
+    return scale, rate, length, audio_bytes
+
+
+def test_avi_audio_stream_length_matches_the_audio_written(dosbox_e2e):
+    # The header gave the size of the last audio chunk, not of all of them.
+    client = dosbox_e2e(extra_sets=NO_FREE_SPACE_GUARD).client
+
+    assert client.capture_start().status_code == 200
+    running = _wait_capture(client, lambda b: b["frames"] > 20 and "path" in b)
+    assert client.capture_stop().status_code == 200
+    _wait_capture(client, lambda b: b["capturing"] is False)
+
+    scale, rate, length, audio_bytes = _avi_audio(running["path"])
+    # Players divide by the rate, with or without sound in the file
+    assert scale > 0
+    assert rate > 0
+    # 16-bit stereo: four bytes to the sample frame
+    assert length * 4 == audio_bytes

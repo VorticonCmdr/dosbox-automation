@@ -27,6 +27,12 @@ void capture_video_add_audio_data(const uint32_t sample_rate,
 
 void capture_video_finalise();
 
+// Forgets the previous recording's path, counters and end reason. For
+// the moment a new capture is asked for: its file is only created when
+// the first frame arrives, and until then the status would describe the
+// recording before it as if it were this one.
+void capture_video_reset_status();
+
 // Backs CAPTURE_GetVideoPath/FrameCount/BytesWritten/ElapsedMs - see their
 // doc comments in capture.h for the retained-past-stop semantics.
 std_fs::path capture_video_get_path();

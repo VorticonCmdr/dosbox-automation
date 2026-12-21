@@ -87,8 +87,9 @@ void CAPTURE_AddRenderedVideoFrame(const RenderedImage& image,
                                    const uint64_t rendered_frame_count);
 
 // Why the most recent video capture ended. NotEnded means no capture has
-// ended yet (never captured, or one is still running). WriteError covers
-// failed writes and a failed final flush; DiskSpaceLow means the capture
+// ended yet (never captured, or one is pending or still running), or the
+// last one was stopped before its first frame and left no file. WriteError
+// covers failed writes and a failed final flush; DiskSpaceLow means the capture
 // was stopped cleanly before free space ran out; SizeLimit means it was
 // stopped cleanly because the AVI file cannot grow past 4 GB.
 enum class VideoCaptureEndReason : uint8_t {
@@ -104,9 +105,10 @@ VideoCaptureEndReason CAPTURE_GetVideoCaptureEndReason();
 // most recently finished) recording landed on disk and how far it got.
 // All of these keep reporting the last capture's final values after it
 // stops - checking status right after stopping is the normal sequence -
-// and are only reset when the next recording actually starts writing its
-// file. An empty path / zero frames means no video capture has run yet
-// this session.
+// and are reset when the next capture is started, which is before its
+// file exists (see CAPTURE_GetVideoElapsedMs). An empty path / zero
+// frames means no video capture has run yet this session, or one was
+// started and has not written its first frame.
 std_fs::path CAPTURE_GetVideoPath();
 uint32_t CAPTURE_GetVideoFrameCount();
 uint64_t CAPTURE_GetVideoBytesWritten();
