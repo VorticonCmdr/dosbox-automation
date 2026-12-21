@@ -11,6 +11,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -64,6 +65,9 @@ bool DEBUG_Resume(void);
 // instruction it sits on not yet executed. Everything else is published
 // as "step". The burst also ends early after a callback that ends a nested
 // machine loop. Callers wait for the stop like for any other.
+//
+// An instruction is one instruction on every core: the dynamic cores step
+// through the normal core.
 bool DEBUG_SingleStep(int32_t count = 1);
 constexpr int32_t DEBUG_MaxStepCount = 64;
 
@@ -81,7 +85,18 @@ bool DEBUG_StepOver();
 //
 // The breakpoints these three plant are transient: whatever stops the guest
 // next, the target or something else, takes them out again.
+//
+// False as well when no breakpoint can ever be armed at the target, see
+// DEBUG_CanBreakAt: the guest would run on with nothing to stop it.
 bool DEBUG_RunToAddress(uint16_t seg, uint32_t off);
+
+// Whether an execute breakpoint at seg:off can stop the guest. Always for
+// an address that resolves, except in ROM in a build without the heavy
+// debugger: its breakpoints are a 0xCC written over the instruction, and
+// ROM does not take one. An address whose page is not present counts as
+// possible, since arming is retried while the guest runs.
+// Emulation thread only.
+bool DEBUG_CanBreakAt(uint16_t seg, uint32_t off);
 
 // Runs until the current frame returns, by backtracing (debugger_backtrace.h)
 // to the caller's return address and delegating to DEBUG_RunToAddress.
@@ -117,6 +132,25 @@ constexpr int DEBUG_MaxWatches     = 256;
 std::optional<uint32_t> DEBUG_ResolveAddress(uint16_t seg, uint32_t off);
 
 enum class DebugBreakpointType { Execute, Interrupt, Memory };
+
+// Why a breakpoint is not armed. Only execute breakpoints in a build
+// without the heavy debugger know the last two: they are armed by writing
+// a 0xCC over the instruction.
+enum class DebugUnarmedReason {
+	// It is armed
+	None,
+	// Nothing is armed while the guest is stopped. The resume arms it.
+	Disarmed,
+	// The page is not present, or takes no write at the guest's
+	// privilege level. Retried while the guest runs.
+	PageNotPresent,
+	// ROM, or an address with no memory behind it: the 0xCC does not
+	// stay. Cannot fire in this build.
+	ReadOnlyMemory,
+	// The guest has written over the 0xCC. Armed again when a program
+	// is loaded or the guest is next resumed.
+	Overwritten,
+};
 
 // Only meaningful when type == Memory: which access the breakpoint fires
 // on. Write matches the interactive console's BPM command (the long-
@@ -204,7 +238,10 @@ struct DebugBreakpointInfo {
 	uint16_t ah               = 0;
 	uint16_t al               = 0;
 	bool once                 = false;
-	bool active               = false;
+	// For an execute breakpoint without the heavy debugger: its 0xCC is
+	// in guest memory right now.
+	bool active                       = false;
+	DebugUnarmedReason unarmed_reason = DebugUnarmedReason::Disarmed;
 	// Counts every genuine match at this breakpoint's location, whether
 	// or not a condition/ignore_count went on to silently skip it.
 	uint32_t hit_count = 0;
@@ -240,6 +277,7 @@ std::optional<DebugBreakpointInfo> DEBUG_AddMemBreakpoint(
 // identifier across calls that mutate the breakpoint list. Prefer
 // DEBUG_DeleteBreakpointById where the caller has an id.
 bool DEBUG_DeleteBreakpointByIndex(uint32_t index);
+// Never one of the debugger's own breakpoints, which have ids as well.
 bool DEBUG_DeleteBreakpointById(uint64_t id);
 void DEBUG_DeleteAllBreakpoints(void);
 std::vector<DebugBreakpointInfo> DEBUG_ListBreakpoints(void);
@@ -338,9 +376,26 @@ constexpr int DEBUG_MaxOrphanedRestores = 64;
 std::unordered_map<PhysPt, uint8_t> DEBUG_GetOriginalBytesInRange(PhysPt start,
                                                                   PhysPt end);
 
+// For a host write of `data` to guest memory at `start`. Where a
+// breakpoint's 0xCC stands in that range, the byte meant for the address
+// becomes the byte the debugger puts back later, and the 0xCC stays: the
+// breakpoint keeps firing, and reads (which swap the saved byte in) show
+// what was written. Returns those addresses in ascending order. The
+// caller writes every other byte of the range itself and leaves these
+// alone.
+// Like DEBUG_GetOriginalBytesInRange this stays away from GuestMemory.
+std::vector<PhysPt> DEBUG_StoreUnderBreakpoints(PhysPt start,
+                                                std::span<const uint8_t> data);
+
 #else
 
 inline std::unordered_map<PhysPt, uint8_t> DEBUG_GetOriginalBytesInRange(PhysPt, PhysPt)
+{
+	return {};
+}
+
+inline std::vector<PhysPt> DEBUG_StoreUnderBreakpoints(PhysPt,
+                                                       std::span<const uint8_t>)
 {
 	return {};
 }

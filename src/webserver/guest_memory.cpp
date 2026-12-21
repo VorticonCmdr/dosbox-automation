@@ -176,7 +176,21 @@ bool Write(const uint32_t addr, const std::span<const uint8_t> data)
 		return false;
 	}
 	const AccessScope scope(addr, data.size());
-	MEM_BlockWrite(static_cast<PhysPt>(addr), data.data(), data.size());
+
+	// Sorted, and empty unless a breakpoint is armed inside the range
+	const auto trapped = DEBUG_StoreUnderBreakpoints(static_cast<PhysPt>(addr),
+	                                                 data);
+	size_t done = 0;
+	for (const auto trap : trapped) {
+		const size_t trap_offset = trap - addr;
+		MEM_BlockWrite(static_cast<PhysPt>(addr + done),
+		               data.data() + done,
+		               trap_offset - done);
+		done = trap_offset + 1;
+	}
+	MEM_BlockWrite(static_cast<PhysPt>(addr + done),
+	               data.data() + done,
+	               data.size() - done);
 	return true;
 }
 

@@ -165,9 +165,44 @@ struct RunState {
 	int decoder_switches                           = 0;
 	bool timers                                    = false;
 	std::string error                              = {};
+	// The handler the call was taken out of, see HandlerAbandoned
+	std::string abandoned_handler                  = {};
 	std::vector<Overwrite> overwrites              = {};
 	std::chrono::steady_clock::time_point deadline = {};
 };
+
+// What the innermost call_loop on the stack is in the middle of. A
+// call_loop that starts while this says Handler was started by that
+// handler, through DOSBOX_RunMachine().
+enum class Activity { None, Core, Handler };
+Activity innermost_activity = Activity::None;
+
+class ActivityScope {
+public:
+	explicit ActivityScope(const Activity activity)
+	        : previous(std::exchange(innermost_activity, activity))
+	{}
+	~ActivityScope()
+	{
+		innermost_activity = previous;
+	}
+
+	ActivityScope(const ActivityScope&)            = delete;
+	ActivityScope& operator=(const ActivityScope&) = delete;
+
+private:
+	const Activity previous;
+};
+
+// Takes the call out of a host handler that will not return by itself.
+// DOS and BIOS handlers that wait (INT 21h AH=0Ah for a line of input,
+// anything built on CALLBACK_Idle) run guest code in a nested machine loop
+// and start the next one when it returns, until what they wait for is
+// there. With the call over, that never comes: the nested loop has nothing
+// left to run. Thrown by call_loop through the handler's frames and caught
+// by run_case. The handler's host-side state stays as it was at that
+// point, which the result reports.
+struct HandlerAbandoned {};
 
 RunState state                = {};
 callback_number_t sentinel_cb = 0;
@@ -234,10 +269,22 @@ bool force_normal_core()
 	return false;
 }
 
+std::string handler_name(const callback_number_t cb)
+{
+	const char* d = CALLBACK_GetDescription(cb);
+	return d ? d : "callback " + std::to_string(cb);
+}
+
+std::string describe_handler(const callback_number_t cb, const uint8_t ah)
+{
+	std::array<char, 8> ah_hex = {};
+	std::snprintf(ah_hex.data(), ah_hex.size(), "%02Xh", ah);
+	return "'" + handler_name(cb) + "' (AH=" + ah_hex.data() + ")";
+}
+
 void note_handler(const callback_number_t cb)
 {
-	const char* d           = CALLBACK_GetDescription(cb);
-	std::string description = d ? d : "callback " + std::to_string(cb);
+	std::string description = handler_name(cb);
 	auto& use               = observed.handlers[{description, reg_ah}];
 	use.description         = std::move(description);
 	use.ah                  = reg_ah;
@@ -253,6 +300,15 @@ void note_handler(const callback_number_t cb)
 // ProcessRequests() sees a command executing and returns at once.
 Bitu call_loop()
 {
+	const bool is_over = !state.error.empty() || state.sentinel_hit;
+	// A handler that gets 1 from its nested loop and returns is left to
+	// do so. One that asks for another round is stuck. Only thrown with
+	// nothing but that handler's frames in between: a loop started from
+	// inside a CPU core (I/O and page fault emulation) sits under
+	// noexcept code and ends by returning.
+	if (is_over && innermost_activity == Activity::Handler) {
+		throw HandlerAbandoned{};
+	}
 	while (true) {
 		if (!state.error.empty() || state.sentinel_hit) {
 			return 1;
@@ -271,7 +327,11 @@ Bitu call_loop()
 			++state.decoder_switches;
 		}
 		const int start_cycles = CPU_Cycles;
-		const auto ret         = (*cpudecoder)();
+		Bits ret               = 0;
+		{
+			const ActivityScope scope(Activity::Core);
+			ret = (*cpudecoder)();
+		}
 		state.cycles += std::max(0, start_cycles - std::max(0, CPU_Cycles));
 
 		if (state.cycles >= state.max_cycles) {
@@ -299,7 +359,19 @@ Bitu call_loop()
 			if (cb != sentinel_cb) {
 				note_handler(cb);
 			}
-			const Bitu result = (*Callback_Handlers[ret])();
+			const uint8_t ah = reg_ah;
+			Bitu result      = 0;
+			try {
+				const ActivityScope scope(Activity::Handler);
+				result = (*Callback_Handlers[ret])();
+			} catch (const HandlerAbandoned&) {
+				// The innermost one is the one that was stuck
+				if (state.abandoned_handler.empty()) {
+					state.abandoned_handler =
+					        describe_handler(cb, ah);
+				}
+				throw;
+			}
 			if (result) {
 				return result;
 			}
@@ -592,6 +664,7 @@ CaseResult run_case(const Request& req, const Case& c)
 	state.decoder_switches = 0;
 	state.overwrites.clear();
 	state.error.clear();
+	state.abandoned_handler.clear();
 
 	for (const auto& w : c.registers) {
 		if (!apply_register(w, result.error)) {
@@ -623,10 +696,18 @@ CaseResult run_case(const Request& req, const Case& c)
 	cpudecoder = &CPU_Core_Normal_Run;
 	DOSBOX_SetLoop(&call_loop);
 	active = true;
-	while (state.error.empty() && !state.sentinel_hit) {
-		if (call_loop() != 0 && !state.sentinel_hit && state.error.empty()) {
-			fail("an unexpected callback stop ended the call");
+	try {
+		while (state.error.empty() && !state.sentinel_hit) {
+			if (call_loop() != 0 && !state.sentinel_hit &&
+			    state.error.empty()) {
+				fail("an unexpected callback stop ended the call");
+			}
 		}
+	} catch (const HandlerAbandoned&) {
+		// Reaching the return address from inside a handler is not
+		// a return either
+		fail("the routine returned while a DOS or BIOS handler it "
+		     "had called was still running");
 	}
 	active = false;
 
@@ -669,6 +750,13 @@ CaseResult run_case(const Request& req, const Case& c)
 	                                       result.interrupts,
 	                                       result.handlers,
 	                                       result.timer_ticks);
+	if (!state.abandoned_handler.empty()) {
+		result.unrestored.push_back(
+		        "emulator-side handler " + state.abandoned_handler +
+		        " was waiting when the call ended and was abandoned "
+		        "halfway: its state outside the snapshot stays as it was "
+		        "at that point");
+	}
 	if (state.decoder_switches > 0) {
 		result.unrestored.emplace_back(
 		        "the CPU switched to a dynamic core during the call; it ran on "

@@ -521,6 +521,9 @@ TEST_F(ArmedBreakpointTest, AWriteOverTheTrapIsReadBackAndSurvivesDisarming)
 
 	// Not the byte the breakpoint saved: that one is history now.
 	EXPECT_EQ(GuestMemory::ReadByte(Address), uint8_t{0x42});
+	// And the breakpoint is still there to fire
+	EXPECT_EQ(mem_readb(Address), Trap);
+	EXPECT_TRUE(DEBUG_ListBreakpoints().front().active);
 
 	const auto armed = DEBUG_DisarmBreakpoints();
 	EXPECT_EQ(mem_readb(Address), 0x42);
@@ -531,6 +534,56 @@ TEST_F(ArmedBreakpointTest, AWriteOverTheTrapIsReadBackAndSurvivesDisarming)
 
 	DEBUG_DeleteAllBreakpoints();
 	EXPECT_EQ(mem_readb(Address), 0x42);
+}
+
+// Reads hide the trap, so a client that writes back what it read used to
+// take the breakpoint out without knowing.
+TEST_F(ArmedBreakpointTest, WritingBackWhatWasReadKeepsTheBreakpoint)
+{
+	std::array<uint8_t, Code.size()> read = {};
+	ASSERT_TRUE(GuestMemory::Read(Address, read));
+	ASSERT_TRUE(GuestMemory::Write(Address, read));
+
+	EXPECT_EQ(mem_readb(Address), Trap);
+	for (uint32_t i = 1; i < Code.size(); ++i) {
+		EXPECT_EQ(mem_readb(Address + i), Code[i]) << i;
+	}
+	DEBUG_DeleteAllBreakpoints();
+	EXPECT_EQ(mem_readb(Address), Code[0]);
+}
+
+// Traps at the first, a middle and the last byte of one write
+TEST_F(ArmedBreakpointTest, AWriteSpanningSeveralTrapsWritesEverythingElse)
+{
+	ASSERT_TRUE(DEBUG_AddExecuteBreakpoint(Segment, Offset + 2).has_value());
+	ASSERT_TRUE(DEBUG_AddExecuteBreakpoint(Segment, Offset + 3).has_value());
+
+	const std::array<uint8_t, 4> data = {0x11, 0x22, 0x33, 0x44};
+	ASSERT_TRUE(GuestMemory::Write(Address, data));
+
+	EXPECT_EQ(mem_readb(Address), Trap);
+	EXPECT_EQ(mem_readb(Address + 1), 0x22);
+	EXPECT_EQ(mem_readb(Address + 2), Trap);
+	EXPECT_EQ(mem_readb(Address + 3), Trap);
+
+	std::array<uint8_t, 4> read = {};
+	ASSERT_TRUE(GuestMemory::Read(Address, read));
+	EXPECT_EQ(read, data);
+
+	DEBUG_DeleteAllBreakpoints();
+	for (uint32_t i = 0; i < data.size(); ++i) {
+		EXPECT_EQ(mem_readb(Address + i), data[i]) << i;
+	}
+}
+
+// The one value that could not be told from the trap used to be dropped
+// at disarm
+TEST_F(ArmedBreakpointTest, WritingATrapByteUnderTheTrapIsKept)
+{
+	const std::array<uint8_t, 1> int3 = {Trap};
+	ASSERT_TRUE(GuestMemory::Write(Address, int3));
+	DEBUG_DeleteAllBreakpoints();
+	EXPECT_EQ(mem_readb(Address), Trap);
 }
 
 TEST_F(ArmedBreakpointTest, ATrapByteWithoutABreakpointIsLeftAlone)

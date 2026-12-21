@@ -90,11 +90,10 @@ bool Read(uint32_t addr, std::string& out);
 // before the first byte goes out, so a false return means nothing was
 // written.
 //
-// A write over an armed breakpoint's trap byte replaces the trap: the new
-// byte is what reads return from then on and what stays when the
-// breakpoint is disarmed, but the breakpoint does not fire again until it
-// is next armed. Writing 0xCC itself there is the one value that cannot be
-// told from the trap and is dropped at disarm.
+// A write over an armed breakpoint's trap byte leaves the trap in place
+// and goes to the debugger instead (DEBUG_StoreUnderBreakpoints): the new
+// byte is what reads return from then on and what is in memory once the
+// breakpoint is disarmed, and the breakpoint keeps firing.
 bool Write(uint32_t addr, std::span<const uint8_t> data);
 bool Write(uint32_t addr, std::string_view data);
 

@@ -251,6 +251,19 @@ TEST(DebugCallParse, RejectsMalformedInput)
 	bad(j);
 }
 
+// The base64 library throws std::runtime_error, which the route layer
+// answers with a 500. Bad input is a 400.
+TEST(DebugCallParse, BadBase64IsTheClientsMistake)
+{
+	for (const auto* data : {"not base64!", "AQI", "A=I="}) {
+		auto j      = minimal();
+		j["memory"] = json::array({
+		        {{"address", 0x1000}, {"data", data}}
+                });
+		EXPECT_THROW(ParseDebugCallRequest(j), std::invalid_argument) << data;
+	}
+}
+
 TEST(DebugCallParse, ReturnMode)
 {
 	EXPECT_EQ(ParseDebugCallRequest(minimal()).return_mode,

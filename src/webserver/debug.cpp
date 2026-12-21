@@ -134,6 +134,19 @@ std::string_view ConditionOpName(ConditionOp op)
 	return "unknown";
 }
 
+// Empty for an armed breakpoint
+std::string_view UnarmedReasonName(const DebugUnarmedReason reason)
+{
+	switch (reason) {
+	case DebugUnarmedReason::None: break;
+	case DebugUnarmedReason::Disarmed: return "paused";
+	case DebugUnarmedReason::PageNotPresent: return "page_not_present";
+	case DebugUnarmedReason::ReadOnlyMemory: return "read_only_memory";
+	case DebugUnarmedReason::Overwritten: return "overwritten";
+	}
+	return {};
+}
+
 json BreakpointToJson(const DebugBreakpointInfo& bp)
 {
 	json j;
@@ -141,6 +154,12 @@ json BreakpointToJson(const DebugBreakpointInfo& bp)
 	j["index"]        = bp.index;
 	j["once"]         = bp.once;
 	j["active"]       = bp.active;
+	if (const auto reason = UnarmedReasonName(bp.unarmed_reason);
+	    reason.empty()) {
+		j["unarmed_reason"] = nullptr;
+	} else {
+		j["unarmed_reason"] = std::string(reason);
+	}
 	j["hit_count"]    = bp.hit_count;
 	j["ignore_count"] = bp.ignore_count;
 	if (bp.condition.kind == DebugBreakpointCondition::Kind::None) {
@@ -236,6 +255,11 @@ uint64_t RequireU64(const json& j, const char* key)
 // mode under a memory manager has cpu.pmode set and still resolves
 // seg * 16 + off, where 1000:FFFF0010 wraps to linear 0x10 in 32 bits.
 constexpr const char* UnresolvableAddress = "segment:offset is outside emulated memory";
+
+// A run-to whose target cannot hold a breakpoint would be a plain continue.
+constexpr const char* UnbreakableAddress =
+        "segment:offset is in read-only memory, where this build cannot "
+        "place a breakpoint (it needs the heavy debugger)";
 
 // For commands whose Execute() reports no errors of its own: anything in
 // `error` is then an exception the Bridge caught on the emulation thread.
@@ -470,6 +494,7 @@ void DebugStepCommand::Post(const Request& req, Response& res)
 	int32_t count = 1;
 	if (!req.body.empty()) {
 		auto j = json::parse(req.body);
+		RequireJsonObject(j);
 		if (j.contains("count")) {
 			const int64_t v = RequireJsonInt<int64_t>(j, "count");
 			if (v < 1 || v > DEBUG_MaxStepCount) {
@@ -570,6 +595,10 @@ void DebugRunToCommand::Execute()
 {
 	if (!DEBUG_ResolveAddress(segment, offset)) {
 		error = UnresolvableAddress;
+		return;
+	}
+	if (DEBUG_IsDebugging() && !DEBUG_CanBreakAt(segment, offset)) {
+		error = UnbreakableAddress;
 		return;
 	}
 	resumed_from_stop_id = DebugEvents::Instance().Current().stop_id;

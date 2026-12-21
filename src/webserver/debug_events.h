@@ -46,7 +46,10 @@ struct DebugStopInfo {
 	// "never_stopped" is this struct's own default (before Publish() has
 	// ever run, e.g. a freshly started server the debugger hasn't
 	// touched yet) - never published by PublishDebugStop, which always
-	// sets one of "paused" | "breakpoint" | "step".
+	// sets one of "paused" | "breakpoint" | "step" | "irq_handler". The
+	// last is a stop inside an interrupt handler that the debugger let
+	// run while the guest was stopped and that did not return in time
+	// (IrqDetour in debugger.cpp).
 	std::string reason  = "never_stopped";
 	Registers registers = {};
 	uint32_t linear_eip = 0;

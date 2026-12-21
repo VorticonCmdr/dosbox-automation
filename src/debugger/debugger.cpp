@@ -580,6 +580,7 @@ public:
 		return active;
 	}
 	void Activate(bool _active);
+	DebugUnarmedReason GetUnarmedReason() const;
 
 	EBreakpoint GetType() const noexcept
 	{
@@ -693,6 +694,8 @@ public:
 	static void ActivateBreakpoints();
 	static void ActivateBreakpointsExceptAt(PhysPt adr);
 	static void RetryRestores();
+	enum class Rearm { MissingPagesOnly, AlsoOverwritten };
+	static void RefreshArming(Rearm which);
 	static bool CheckBreakpoint(PhysPt adr);
 	static bool CheckBreakpoint(Bitu seg, Bitu off);
 	static bool CheckIntBreakpoint(PhysPt adr, uint8_t intNr,
@@ -727,6 +730,10 @@ private:
 	bool once      = 0;
 	bool transient = false;
 	bool internal  = false;
+	// Armed as far as the debugger is concerned. An execute breakpoint
+	// can be wanted and still not active, see DebugUnarmedReason.
+	bool is_wanted                    = false;
+	DebugUnarmedReason unarmed_reason = DebugUnarmedReason::Disarmed;
 	// Monotonic, assigned once at construction (see next_breakpoint_id) -
 	// unlike list position (DEBUG_ListBreakpoints' index), this never
 	// changes as other breakpoints are added or removed.
@@ -780,39 +787,98 @@ static bool has_pending_restores                          = false;
 
 constexpr uint8_t Int3Opcode = 0xCC;
 
-// Through the page handlers like a guest write, which is what makes a
-// dynamic core drop its translation of patched code.
-static bool WriteRawByte(const PhysPt address, const uint8_t value)
+enum class RawWrite {
+	Done,
+	// The page is not present, or takes no write at the privilege level
+	// the guest is at
+	NoAccess,
+	// ROM, or nothing behind the address: a byte written does not stay
+	NotKept,
+};
+
+// For an address that was just read: the read has linked its page, so the
+// read handler is the handler of its memory.
+static bool IsRomPage(const PhysPt address)
 {
-	const FaultStateKeeper keeper;
-	return !mem_writeb_checked(address, value);
+	return (get_tlb_readhandler(address)->flags & PFLAG_HASROM) != 0;
 }
 
-// Never the plain accessors: this runs from Bridge commands and from the
-// debugger loop, where a guest page fault would start a nested machine
-// loop instead of failing.
+// Through the page handlers like a guest write, which is what makes a
+// dynamic core drop its translation of patched code.
 //
-// False when nothing can be armed here now: the page is not present, or
-// not accessible at the privilege level the guest is stopped at.
-static bool PatchCode(const PhysPt location)
+// The byte itself does not go through the checked accessor. A dynamic
+// core's handler refuses a checked write into the translated block that
+// CS:EIP is in, and wants the block left first: that is for an instruction
+// that modifies the code it runs in. The debugger writes between
+// instructions, also into the block the guest is stopped in, and the plain
+// accessor drops the translation and stores the byte.
+//
+// Never the plain accessor alone: this runs from Bridge commands and from
+// the debugger loop, where a guest page fault would start a nested machine
+// loop instead of failing.
+static RawWrite WriteRawByte(const PhysPt address, const uint8_t value)
+{
+	const auto current = ReadRawByte(address);
+	if (!current) {
+		return RawWrite::NoAccess;
+	}
+	if (*current == value) {
+		return RawWrite::Done;
+	}
+	// Known without the write, which ROM would log
+	if (IsRomPage(address)) {
+		return RawWrite::NotKept;
+	}
+	{
+		// Putting back the byte that is there tells whether the
+		// page takes a write, without the fault the plain accessor
+		// would raise.
+		const FaultStateKeeper keeper;
+		if (mem_writeb_checked(address, *current)) {
+			return RawWrite::NoAccess;
+		}
+	}
+	mem_writeb(address, value);
+	return ReadRawByte(address) == value ? RawWrite::Done : RawWrite::NotKept;
+}
+
+static DebugUnarmedReason ToUnarmedReason(const RawWrite result)
+{
+	switch (result) {
+	case RawWrite::NoAccess: return DebugUnarmedReason::PageNotPresent;
+	case RawWrite::NotKept: return DebugUnarmedReason::ReadOnlyMemory;
+	case RawWrite::Done: break;
+	}
+	return DebugUnarmedReason::None;
+}
+
+// Puts the 0xCC in place. Anything but None says why there is none now.
+static DebugUnarmedReason PatchCode(const PhysPt location)
 {
 	const auto current = ReadRawByte(location);
 	if (!current) {
-		return false;
+		return DebugUnarmedReason::PageNotPresent;
 	}
 	// Ours from an earlier arming, or an INT3 of the program's own.
 	// Either way it traps as it is.
 	if (*current == Int3Opcode) {
-		return true;
+		return DebugUnarmedReason::None;
 	}
 	// A record that is here already is out of date: the guest has put
 	// other code in this place since (the page was loaded again, or the
 	// program modifies itself).
-	if (!WriteRawByte(location, Int3Opcode)) {
-		return false;
+	const auto result = WriteRawByte(location, Int3Opcode);
+	if (result == RawWrite::Done) {
+		code_patches[location] = {*current, ++next_patch_sequence};
 	}
-	code_patches[location] = {*current, ++next_patch_sequence};
-	return true;
+	return ToUnarmedReason(result);
+}
+
+// True when PatchCode could not put a 0xCC here, now or later
+static bool IsUnpatchableCode(const PhysPt location)
+{
+	const auto current = ReadRawByte(location);
+	return current && *current != Int3Opcode && IsRomPage(location);
 }
 
 static void RestoreCode(const PhysPt location)
@@ -829,7 +895,7 @@ static void RestoreCode(const PhysPt location)
 	// Only over the 0xCC itself. Anything else is code the guest wrote
 	// there in the meantime, and the saved byte is history.
 	if (*current == Int3Opcode &&
-	    !WriteRawByte(location, patch->second.original)) {
+	    WriteRawByte(location, patch->second.original) != RawWrite::Done) {
 		has_pending_restores = true;
 		return;
 	}
@@ -900,14 +966,43 @@ std::unordered_map<PhysPt, uint8_t> DEBUG_GetOriginalBytesInRange(const PhysPt s
 	}
 	return result;
 }
+
+// Reads the byte under each patch raw, never through GuestMemory, which
+// calls this from its write.
+std::vector<PhysPt> DEBUG_StoreUnderBreakpoints(const PhysPt start,
+                                                const std::span<const uint8_t> data)
+{
+	std::vector<PhysPt> kept = {};
+	if (code_patches.empty()) {
+		return kept;
+	}
+	for (auto& [location, patch] : code_patches) {
+		if (location < start || location - start >= data.size()) {
+			continue;
+		}
+		// Without the 0xCC the record is history, see RestoreCode,
+		// and the write is an ordinary one.
+		if (ReadRawByte(location) != Int3Opcode) {
+			continue;
+		}
+		patch.original = data[location - start];
+		kept.push_back(location);
+	}
+	std::sort(kept.begin(), kept.end());
+	return kept;
+}
 #endif // !C_HEAVY_DEBUGGER
 
 void CBreakpoint::Activate(bool _active)
 {
+	is_wanted      = _active;
+	unarmed_reason = _active ? DebugUnarmedReason::None
+	                         : DebugUnarmedReason::Disarmed;
 #if !C_HEAVY_DEBUGGER
 	if (GetType() == BKPNT_PHYSICAL) {
 		if (_active) {
-			active = PatchCode(location);
+			unarmed_reason = PatchCode(location);
+			active = unarmed_reason == DebugUnarmedReason::None;
 			return;
 		}
 		active = false;
@@ -926,6 +1021,19 @@ void CBreakpoint::Activate(bool _active)
 		memory_was_read = false;
 	}
 #endif
+}
+
+// For a disarmed execute breakpoint this looks ahead: one that cannot be
+// armed at all says so while the guest is stopped, not only once it runs.
+DebugUnarmedReason CBreakpoint::GetUnarmedReason() const
+{
+#if !C_HEAVY_DEBUGGER
+	if (type == BKPNT_PHYSICAL && unarmed_reason == DebugUnarmedReason::Disarmed &&
+	    IsUnpatchableCode(location)) {
+		return DebugUnarmedReason::ReadOnlyMemory;
+	}
+#endif
+	return unarmed_reason;
 }
 
 #if C_HEAVY_DEBUGGER
@@ -1077,6 +1185,44 @@ void CBreakpoint::RetryRestores()
 #endif
 }
 
+// A 0xCC does not stay put by itself while the guest runs: loading a
+// program over the address, unpacking code or a host write replaces it,
+// and a page that was not present when the breakpoint was armed has no
+// 0xCC yet.
+//
+// Between time slices only the second kind is armed. A byte the guest has
+// written over is left alone there and reported as such: the memory may
+// hold data now (a file buffer, say), and patching it again every slice
+// would corrupt whatever passes through. Those are armed again where code
+// is known to be in place: when DOS has loaded a program, and at a resume.
+//
+// Not for memory that does not keep the byte: the answer stays the same,
+// and every try costs a write to ROM.
+void CBreakpoint::RefreshArming(const Rearm which)
+{
+#if !C_HEAVY_DEBUGGER
+	for (auto* bp : BPoints) {
+		if (bp->type != BKPNT_PHYSICAL || !bp->is_wanted) {
+			continue;
+		}
+		if (bp->active && ReadRawByte(bp->location) != Int3Opcode) {
+			bp->active         = false;
+			bp->unarmed_reason = DebugUnarmedReason::Overwritten;
+		}
+		const bool is_due = bp->unarmed_reason ==
+		                            DebugUnarmedReason::PageNotPresent ||
+		                    (which == Rearm::AlsoOverwritten &&
+		                     bp->unarmed_reason ==
+		                             DebugUnarmedReason::Overwritten);
+		if (is_due) {
+			bp->Activate(true);
+		}
+	}
+#else
+	(void)which;
+#endif
+}
+
 void CBreakpoint::ActivateBreakpointsExceptAt(PhysPt adr)
 {
 	// activate all breakpoints, except those at adr
@@ -1105,6 +1251,8 @@ static DebugBreakpointInfo ToDebugBreakpointInfo(CBreakpoint* bp, uint32_t index
 	info.index        = index;
 	info.once         = bp->GetOnce();
 	info.active       = bp->IsActive();
+	info.unarmed_reason = bp->IsActive() ? DebugUnarmedReason::None
+	                                     : bp->GetUnarmedReason();
 	info.hit_count    = bp->GetHitCount();
 	info.ignore_count = bp->GetIgnoreCount();
 	info.condition    = bp->GetCondition();
@@ -1174,7 +1322,7 @@ static Webserver::DebugStopBreakpoint ToDebugStopBreakpoint(const DebugBreakpoin
 static std::optional<Webserver::DebugStopBreakpoint> pending_breakpoint_hit;
 
 // Set instead when the match was the debugger's own breakpoint at the
-// address a serviced interrupt returns to (see StartIrqDetour).
+// address a serviced interrupt returns to (see IrqDetour).
 static bool irq_return_reached = false;
 
 // Checks if breakpoint is valid and should stop execution
@@ -1413,7 +1561,9 @@ bool CBreakpoint::DeleteByIndex(uint32_t index)
 bool CBreakpoint::DeleteById(uint64_t id)
 {
 	for (auto it = BPoints.begin(); it != BPoints.end(); ++it) {
-		if ((*it)->GetId() == id) {
+		// The debugger's own are not a client's to delete, whatever id
+		// it sends
+		if ((*it)->GetId() == id && !(*it)->IsInternal()) {
 			auto bp = *it;
 			BPoints.erase(it);
 			bp->Activate(false);
@@ -1686,6 +1836,11 @@ static bool StepOver()
 
 	if (strstr(dline, "call") || strstr(dline, "int") ||
 	    strstr(dline, "loop") || strstr(dline, "rep")) {
+		// In ROM this build has nothing to stop the guest with past
+		// the instruction. The caller steps into it instead.
+		if (!DEBUG_CanBreakAt(SegValue(cs), reg_eip + size)) {
+			return false;
+		}
 		PlantTransientBreakpoint(SegValue(cs), reg_eip + size);
 		debugging = false;
 		return true;
@@ -1693,8 +1848,11 @@ static bool StepOver()
 	return false;
 }
 
+// The loops call this between two time slices of the guest, which is also
+// the place to look after the breakpoints' patches.
 bool DEBUG_ExitLoop(void)
 {
+	CBreakpoint::RefreshArming(CBreakpoint::Rearm::MissingPagesOnly);
 	if (exitLoop) {
 		exitLoop = false;
 		return true;
@@ -1702,8 +1860,8 @@ bool DEBUG_ExitLoop(void)
 	return false;
 }
 
-// Stays true while a pending interrupt is serviced on the quiet (see
-// StartIrqDetour): for everyone outside this is one unbroken pause.
+// Stays true while a pending interrupt is serviced on the side (see
+// IrqDetour): for everyone outside this is one unbroken pause.
 bool DEBUG_IsDebugging()
 {
 	return debugging;
@@ -3300,11 +3458,33 @@ char* AnalyzeInstruction(char* inst, bool saveSelector)
 	return result;
 }
 
+// Runs the instruction at CS:EIP and nothing else, whatever core is
+// configured. For one cycle a dynamic core still runs the whole translated
+// block CS:EIP is in: a step would go too far, and the instruction a resume
+// runs with every breakpoint disarmed would take the rest of its block
+// along, past the breakpoints in it. The dynamic cores hand the single
+// instructions they cannot translate to the normal core the same way.
+static Bits RunOneInstruction()
+{
+	CPU_Cycles = 1;
+#if C_DYNAMIC_X86
+	if (cpudecoder == &CPU_Core_Dyn_X86_Run) {
+		return CPU_Core_Normal_Run();
+	}
+#endif
+#if C_DYNREC
+	if (cpudecoder == &CPU_Core_Dynrec_Run) {
+		return CPU_Core_Normal_Run();
+	}
+#endif
+	return (*cpudecoder)();
+}
+
 int32_t DEBUG_Run(int32_t amount, bool quickexit)
 {
 	skipFirstInstruction = true;
 	CPU_Cycles           = amount;
-	int32_t ret          = (*cpudecoder)();
+	int32_t ret = (amount == 1) ? RunOneInstruction() : (*cpudecoder)();
 	if (quickexit) {
 		SetCodeWinStart();
 	} else {
@@ -3381,9 +3561,19 @@ bool DEBUG_StepOver()
 	return true;
 }
 
+bool DEBUG_CanBreakAt(const uint16_t seg, const uint32_t off)
+{
+	const auto address = DEBUG_ResolveAddress(seg, off);
+#if C_HEAVY_DEBUGGER
+	return address.has_value();
+#else
+	return address && !IsUnpatchableCode(*address);
+#endif
+}
+
 bool DEBUG_RunToAddress(const uint16_t seg, const uint32_t off)
 {
-	if (!CanAcceptRunRequest() || !DEBUG_ResolveAddress(seg, off)) {
+	if (!CanAcceptRunRequest() || !DEBUG_CanBreakAt(seg, off)) {
 		return false;
 	}
 	PlantTransientBreakpoint(seg, off);
@@ -3485,6 +3675,9 @@ void DEBUG_DeleteAllBreakpoints(void)
 
 std::vector<DebugBreakpointInfo> DEBUG_ListBreakpoints(void)
 {
+	// So that `active` is what is in guest memory at this moment
+	CBreakpoint::RefreshArming(CBreakpoint::Rearm::MissingPagesOnly);
+
 	std::vector<DebugBreakpointInfo> result;
 	uint32_t idx = 0;
 	for (auto& bp : BPoints) {
@@ -3832,8 +4025,7 @@ static Bits RunCurrentInstruction()
 	// A skipped breakpoint hit gets here in the middle of a time slice;
 	// the rest of it goes back to the tick instead of being dropped.
 	CPU_CycleLeft += CPU_Cycles;
-	CPU_Cycles = 1;
-	return (*cpudecoder)();
+	return RunOneInstruction();
 }
 
 // Acts on a core's return value the way normal_loop (dosbox.cpp) does: a
@@ -3885,6 +4077,17 @@ static Bitu ResumeGuest()
 // nested DEBUG_Loop reports the step and clears this.
 static bool step_in_handler = false;
 
+// Set by a step that ended the machine loop it ran in, which is a nested
+// one: a host handler started it (CALLBACK_RunRealInt and the like), puts
+// CS:EIP back when the loop returns and carries on from there. Where the
+// guest is after the step is only known once that handler is done or stops
+// in another nested loop, and the DEBUG_Loop that runs then reports it.
+static bool is_step_stop_owed = false;
+
+// No interrupt is serviced on the side at a stop that an interrupt handler
+// running out of its budget has caused (see IrqDetour).
+static bool are_irq_detours_suspended = false;
+
 // An interrupt that is pending when the debugger stops still gets serviced:
 // a guest whose timer or keyboard handler never runs sees a stuck clock and
 // loses keys. DEBUG_Loop lets the PIC dispatch it, plants a breakpoint of
@@ -3894,14 +4097,19 @@ static bool step_in_handler = false;
 // For the automation API this is still the same stop. The handler runs
 // from IrqDetourLoop, which does not pump the Bridge: no request sees the
 // machine halfway through the handler, no tick is added, and nothing is
-// published when it returns. That is the quiet phase, and an ordinary
-// handler is done well within its budget. One that is not (it waits for
-// another interrupt, or a multitasker switched tasks in it) must not keep
-// the API waiting. The guest is then let go as after a continue and reads
-// as running; reaching the breakpoint later publishes a new "paused" stop.
+// published when it returns. An ordinary handler is done well within its
+// budget. One that is not (it waits for another interrupt, or a
+// multitasker switched tasks in it) must not keep the API waiting, and the
+// guest is not let go either: it stays stopped where the handler has got
+// to, as a new stop with the reason "irq_handler". At that stop no further
+// interrupt is serviced on the side. What is pending waits for the guest
+// to be stepped or resumed.
+//
+// The detour needs its breakpoint at the interrupted address. Where none
+// can be armed (ROM, in a build that arms by patching code) the interrupt
+// is not dispatched and waits for the resume as well.
 struct IrqDetour {
 	bool is_active                                 = false;
-	bool is_quiet                                  = false;
 	int64_t cycles_left                            = 0;
 	std::chrono::steady_clock::time_point deadline = {};
 };
@@ -3920,8 +4128,10 @@ static void PublishStop(const char* reason,
 	CBreakpoint::DeleteIf([](const CBreakpoint& bp) {
 		return bp.IsTransient() || bp.IsInternal();
 	});
-	irq_detour         = {};
-	irq_return_reached = false;
+	irq_detour                = {};
+	irq_return_reached        = false;
+	is_step_stop_owed         = false;
+	are_irq_detours_suspended = false;
 
 	// Guest memory holds no 0xCC while stopped, so code read, patched or
 	// disassembled by a client is the real code.
@@ -3951,8 +4161,7 @@ static Bitu StepGuest(const int32_t count)
 		} else {
 			CBreakpoint::ActivateBreakpoints();
 			skipFirstInstruction = false;
-			CPU_Cycles           = 1;
-			ret                  = (*cpudecoder)();
+			ret                  = RunOneInstruction();
 
 			// Set by a match, which leaves the instruction
 			// unexecuted. Only filled in with the webserver on,
@@ -3990,7 +4199,12 @@ static Bitu StepGuest(const int32_t count)
 	if (result) {
 		LeaveOuterLoop();
 	}
-	if (is_reporting && debugging) {
+	if (!debugging) {
+		return result;
+	}
+	if (result) {
+		is_step_stop_owed = true;
+	} else if (is_reporting) {
 		PublishStop("step", std::nullopt);
 	}
 	return result;
@@ -4009,13 +4223,16 @@ static Bitu PerformRunRequest()
 	return 0;
 }
 
+static void EnterDebuggerFor(const char* reason,
+                             const std::optional<Webserver::DebugStopBreakpoint>& breakpoint);
+
 static Bitu IrqDetourLoop()
 {
 	if (irq_detour.cycles_left <= 0 ||
 	    std::chrono::steady_clock::now() > irq_detour.deadline) {
-		irq_detour.is_quiet = false;
-		debugging           = false;
-		DOSBOX_SetNormalLoop();
+		// Ends the detour and takes its breakpoint out
+		EnterDebuggerFor("irq_handler", std::nullopt);
+		are_irq_detours_suspended = true;
 		return 0;
 	}
 
@@ -4042,22 +4259,68 @@ static Bitu IrqDetourLoop()
 	return result;
 }
 
-static void StartIrqDetour(const uint16_t seg, const uint32_t off,
-                           const PhysPt return_address)
+// Lets the PIC dispatch a pending interrupt and sets the detour up for its
+// handler. False when the guest is where it was.
+static bool TryStartIrqDetour()
 {
-	CBreakpoint::AddInternalBreakpoint(seg, off, return_address);
+	// The rest is what PIC_runIRQs itself asks before it dispatches.
+	// Asked here first because the preparation below is not free, and
+	// this runs on every pass of the loop.
+	if (are_irq_detours_suspended || !GETFLAG(IF) || !PIC_IRQCheck ||
+	    cpudecoder == &CPU_Core_Normal_Trap_Run) {
+		return false;
+	}
+	const uint16_t seg   = SegValue(cs);
+	const uint32_t off   = reg_eip;
+	const PhysPt address = SegPhys(cs) + reg_eip;
+#if !C_HEAVY_DEBUGGER
+	// Asked first: this runs once per pass of the loop for as long as
+	// the interrupt waits, and a breakpoint made only to be thrown away
+	// still uses up an id.
+	if (IsUnpatchableCode(address)) {
+		return false;
+	}
+#endif
+	// The way back has to be armed before the interrupt is dispatched.
+	// There is no undoing a dispatch, and a handler that returns past a
+	// breakpoint that is not there runs the guest on from a pause.
+	auto* way_back = CBreakpoint::AddInternalBreakpoint(seg, off, address);
+	way_back->Activate(true);
+	if (way_back->IsActive()) {
+		PIC_runIRQs();
+	}
+	if (SegValue(cs) == seg && reg_eip == off) {
+		CBreakpoint::DeleteIf(
+		        [](const CBreakpoint& bp) { return bp.IsInternal(); });
+		return false;
+	}
 	CBreakpoint::ActivateBreakpointsExceptAt(SegPhys(cs) + reg_eip);
 
 	irq_detour.is_active   = true;
-	irq_detour.is_quiet    = true;
 	irq_detour.cycles_left = IrqDetourMaxCycles;
 	irq_detour.deadline = std::chrono::steady_clock::now() + IrqDetourMaxDuration;
 	DOSBOX_SetLoop(&IrqDetourLoop);
+	return true;
+}
+
+// A breakpoint in the handler whose condition or ignore count says to pass
+// over it: the trapped instruction runs and the detour goes on, with the
+// way back armed again. The match had everything disarmed.
+static Bitu ContinueIrqDetour()
+{
+	const Bits ret = RunCurrentInstruction();
+	CBreakpoint::ActivateBreakpoints();
+
+	const Bitu result = DispatchCoreReturn(ret);
+	if (result) {
+		LeaveOuterLoop();
+	}
+	return result;
 }
 
 Bitu DEBUG_Loop(void)
 {
-	if (step_in_handler) {
+	if (step_in_handler || is_step_stop_owed) {
 		step_in_handler = false;
 		PublishStop("step", std::nullopt);
 	}
@@ -4090,13 +4353,9 @@ Bitu DEBUG_Loop(void)
 	DBGUI_Render();
 
 	// Interrupt started ? - then skip it
-	uint16_t oldCS  = SegValue(cs);
-	uint32_t oldEIP = reg_eip;
-	const PhysPt old_address = SegPhys(cs) + reg_eip;
-	PIC_runIRQs();
+	const bool is_irq_started = TryStartIrqDetour();
 	Delay(1);
-	if ((oldCS != SegValue(cs)) || (oldEIP != reg_eip)) {
-		StartIrqDetour(oldCS, oldEIP, old_address);
+	if (is_irq_started) {
 		return 0;
 	}
 	return DEBUG_CheckKeys();
@@ -4106,9 +4365,11 @@ static bool debugger_window_enabled = true;
 
 // Every way into the debugger ends up here: a manual pause (DEBUG_Pause
 // from the webserver's DebugPauseCommand, DEBUG_Enable from the Pause
-// hotkey) with no breakpoint, and a breakpoint hit (DEBUG_EnableDebugger)
-// with the one that matched.
-static void EnterDebugger(const std::optional<Webserver::DebugStopBreakpoint>& breakpoint)
+// hotkey) with no breakpoint, a breakpoint hit (DEBUG_EnableDebugger)
+// with the one that matched, and an interrupt handler that did not come
+// back from its detour.
+static void EnterDebuggerFor(const char* reason,
+                             const std::optional<Webserver::DebugStopBreakpoint>& breakpoint)
 {
 	// A run request that has not been carried out yet is void: whoever
 	// pauses now expects the guest to stay where it is.
@@ -4120,8 +4381,12 @@ static void EnterDebugger(const std::optional<Webserver::DebugStopBreakpoint>& b
 	// debugger's state machine and breakpoint engine below don't depend
 	// on the UI, only on-screen interaction does. Every Draw*/DBGUI_*
 	// call already no-ops when !DBGUI_IsInitialized().
+	// Tried once. What keeps the window from opening (no GPU device,
+	// say) does not change from one stop to the next.
+	static bool was_ui_tried   = false;
 	static bool was_ui_started = false;
-	if (debugger_window_enabled && !was_ui_started) {
+	if (debugger_window_enabled && !was_ui_tried) {
+		was_ui_tried = true;
 		DBGUI_StartUp();
 		was_ui_started = DBGUI_IsInitialized();
 		if (!was_ui_started) {
@@ -4149,7 +4414,12 @@ static void EnterDebugger(const std::optional<Webserver::DebugStopBreakpoint>& b
 	debugging = true;
 	DOSBOX_SetLoop(&DEBUG_Loop);
 
-	PublishStop(breakpoint ? "breakpoint" : "paused", breakpoint);
+	PublishStop(reason, breakpoint);
+}
+
+static void EnterDebugger(const std::optional<Webserver::DebugStopBreakpoint>& breakpoint)
+{
+	EnterDebuggerFor(breakpoint ? "breakpoint" : "paused", breakpoint);
 }
 
 static void PauseGuest(const bool is_from_hotkey)
@@ -4203,14 +4473,7 @@ void DEBUG_Pause()
 // address the guest was stopped at.
 static void ReturnFromIrqDetour()
 {
-	const bool is_quiet = irq_detour.is_active && irq_detour.is_quiet;
-	irq_detour          = {};
-	if (!is_quiet) {
-		// The guest was let go in the meantime, so this is a stop of
-		// its own.
-		EnterDebugger(std::nullopt);
-		return;
-	}
+	irq_detour = {};
 	// Still the stop every client knows about: nothing to publish.
 	CBreakpoint::DeactivateBreakpoints();
 	DOSBOX_SetLoop(&DEBUG_Loop);
@@ -4676,6 +4939,10 @@ private:
 
 void DEBUG_CheckExecuteBreakpoint(uint16_t seg, uint32_t off)
 {
+	// The program DOS has just loaded may lie over armed breakpoints
+	if (!debugging) {
+		CBreakpoint::RefreshArming(CBreakpoint::Rearm::AlsoOverwritten);
+	}
 	if (pDebugcom && pDebugcom->IsActive()) {
 		CBreakpoint::AddBreakpoint(seg, off, true);
 		CBreakpoint::ActivateBreakpointsExceptAt(SegPhys(cs) + reg_eip);
@@ -4700,6 +4967,11 @@ Bitu DEBUG_EnableDebugger()
 		// No recursion from here: the instruction runs with everything
 		// disarmed and cannot match again.
 		pending_breakpoint_hit = std::nullopt;
+		// In an interrupt handler serviced while stopped the guest
+		// is not running: the stop stands, and so does the detour.
+		if (irq_detour.is_active) {
+			return ContinueIrqDetour();
+		}
 		return ResumeGuest();
 	}
 	exitLoop = true;

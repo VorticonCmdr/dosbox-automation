@@ -88,11 +88,31 @@ CapabilityInfo ComputeDebuggerCapability(const bool built, const bool heavy,
 		return info;
 	}
 
+	// The heavy debugger compares addresses ahead of every instruction
+	// an interpreting core runs. A dynamic core only asks between
+	// translated blocks. Without the heavy debugger a breakpoint is a
+	// 0xCC in the code, which every core runs into.
+	const bool is_exact = !heavy || core != CoreKind::Dynamic;
+	info.limits["exact_execute_breakpoints"] = is_exact;
+
 	if (heavy) {
-		info.state = CapabilityState::On;
+		if (is_exact) {
+			info.state = CapabilityState::On;
+			info.reason =
+			        "heavy debugger built: execute, interrupt and "
+			        "memory breakpoints are checked before every "
+			        "instruction";
+			return info;
+		}
+		info.state = CapabilityState::Degraded;
 		info.reason =
-		        "heavy debugger built: execute, interrupt and memory "
-		        "breakpoints all fire on every core";
+		        "heavy debugger built, but the dynamic core checks "
+		        "breakpoints only between translated blocks: an "
+		        "execute breakpoint on an instruction inside a "
+		        "block does not fire, and a memory breakpoint is "
+		        "reported when the block ends. Interrupt "
+		        "breakpoints and single steps are exact. Run with "
+		        "core=normal for exact breakpoints";
 		return info;
 	}
 
@@ -102,7 +122,8 @@ CapabilityInfo ComputeDebuggerCapability(const bool built, const bool heavy,
 		        "memory breakpoints unavailable (needs a heavy-debugger "
 		        "build); execute/interrupt breakpoints fire indirectly on "
 		        "the dynamic core via a per-instruction interpreter "
-		        "fallback, not a native JIT check";
+		        "fallback, not a native JIT check; single steps run one "
+		        "instruction on the normal core";
 	} else {
 		info.reason =
 		        "memory breakpoints unavailable (needs a heavy-debugger "

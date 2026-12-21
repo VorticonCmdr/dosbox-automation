@@ -11,7 +11,11 @@
 
 #include "json/json.h"
 
+#include "webserver/capabilities.h"
+
 #if C_DEBUGGER
+#include <array>
+
 #include "cpu/cpu.h"
 #include "cpu/paging.h"
 #include "cpu/registers.h"
@@ -46,6 +50,28 @@ namespace {
 // once plain and once with -DOPT_DEBUGGER=ON. Splitting on the real
 // preprocessor macro (not if constexpr) is required so each leg only
 // compiles against what that build actually declares.
+
+// The heavy debugger compares addresses, which a dynamic core only does
+// between translated blocks. Saying "on" for that pairing was wrong.
+TEST(WebserverDebugCapability, HeavyDebuggerOnTheDynamicCoreIsDegraded)
+{
+	using Webserver::CapabilityState;
+	using Webserver::ComputeDebuggerCapability;
+
+	const auto dynamic = ComputeDebuggerCapability(true, true, CoreKind::Dynamic);
+	EXPECT_EQ(dynamic.state, CapabilityState::Degraded);
+	EXPECT_EQ(dynamic.limits["exact_execute_breakpoints"], false);
+	EXPECT_NE(dynamic.reason.find("between translated blocks"),
+	          std::string::npos);
+
+	const auto normal = ComputeDebuggerCapability(true, true, CoreKind::Normal);
+	EXPECT_EQ(normal.state, CapabilityState::On);
+	EXPECT_EQ(normal.limits["exact_execute_breakpoints"], true);
+
+	// A patched 0xCC is hit by every core
+	const auto light = ComputeDebuggerCapability(true, false, CoreKind::Dynamic);
+	EXPECT_EQ(light.limits["exact_execute_breakpoints"], true);
+}
 
 #if !C_DEBUGGER
 
@@ -538,6 +564,18 @@ TEST(WebserverDebugValidation, StepRejectsCountAboveMax)
 	EXPECT_THROW(DebugStepCommand::Post(req, res), std::invalid_argument);
 }
 
+// A body that parses but is no object used to count as "no count given"
+TEST(WebserverDebugValidation, StepRejectsABodyThatIsNotAnObject)
+{
+	for (const auto* body : {"[]", "[3]", "3", R"("count")", "null"}) {
+		httplib::Request req;
+		req.body = body;
+		httplib::Response res;
+		EXPECT_THROW(DebugStepCommand::Post(req, res), std::invalid_argument)
+		        << body;
+	}
+}
+
 // -- Breakpoint arming against real guest memory. The run entry points
 // themselves (continue, step, the skip of a conditional hit) need the
 // debugger loop and a CPU executing guest code; tests/integration/
@@ -827,6 +865,204 @@ TEST_F(DebugBreakpointArmingTest, ArmingOnAnUnmappedPageLeavesCr2Alone)
 	paging.cr2 = Cr2Sentinel;
 	DEBUG_RearmBreakpoints({id});
 	EXPECT_EQ(paging.cr2, Cr2Sentinel);
+}
+
+TEST_F(DebugBreakpointArmingTest, ListSaysWhyABreakpointIsNotArmed)
+{
+	const auto added = DEBUG_AddExecuteBreakpoint(Segment, Offset);
+	ASSERT_TRUE(added.has_value());
+	EXPECT_EQ(added->unarmed_reason, DebugUnarmedReason::None);
+	EXPECT_EQ(DEBUG_ListBreakpoints().front().unarmed_reason,
+	          DebugUnarmedReason::None);
+
+	DEBUG_DisarmBreakpoints();
+	EXPECT_EQ(DEBUG_ListBreakpoints().front().unarmed_reason,
+	          DebugUnarmedReason::Disarmed);
+
+	UnmapEverything();
+	DEBUG_RearmBreakpoints({added->id});
+	const auto unmapped = DEBUG_ListBreakpoints().front();
+	EXPECT_FALSE(unmapped.active);
+	EXPECT_EQ(unmapped.unarmed_reason, DebugUnarmedReason::PageNotPresent);
+}
+
+// The loops call DEBUG_ExitLoop between two time slices of the guest
+TEST_F(DebugBreakpointArmingTest, ArmingIsRetriedOnceThePageIsThere)
+{
+	const auto id = AddBreakpoint();
+	DEBUG_DisarmBreakpoints();
+	UnmapEverything();
+	DEBUG_RearmBreakpoints({id});
+	DEBUG_ExitLoop();
+	ASSERT_FALSE(DEBUG_ListBreakpoints().front().active);
+
+	PAGING_Enable(false);
+	ASSERT_EQ(mem_readb(Address), Nop);
+	DEBUG_ExitLoop();
+	EXPECT_EQ(mem_readb(Address), Int3);
+	EXPECT_TRUE(DEBUG_ListBreakpoints().front().active);
+}
+
+// The memory under a breakpoint may hold data by now, so a time slice
+// boundary only notes that the trap is gone
+TEST_F(DebugBreakpointArmingTest, OverwrittenTrapIsLeftAloneBetweenTimeSlices)
+{
+	constexpr uint8_t IncAx = 0x40;
+	AddBreakpoint();
+	ASSERT_EQ(mem_readb(Address), Int3);
+
+	mem_writeb(Address, IncAx);
+	DEBUG_ExitLoop();
+	EXPECT_EQ(mem_readb(Address), IncAx);
+
+	const auto listed = DEBUG_ListBreakpoints().front();
+	EXPECT_FALSE(listed.active);
+	EXPECT_EQ(listed.unarmed_reason, DebugUnarmedReason::Overwritten);
+	EXPECT_EQ(mem_readb(Address), IncAx);
+}
+
+// What loading a program over the address does to an armed breakpoint
+TEST_F(DebugBreakpointArmingTest, OverwrittenTrapIsPutBackWhenAProgramIsLoaded)
+{
+	constexpr uint8_t IncAx = 0x40;
+	const auto id           = AddBreakpoint();
+	ASSERT_EQ(mem_readb(Address), Int3);
+
+	mem_writeb(Address, IncAx);
+	DEBUG_CheckExecuteBreakpoint(0, 0);
+	EXPECT_EQ(mem_readb(Address), Int3);
+	EXPECT_TRUE(DEBUG_ListBreakpoints().front().active);
+
+	const auto original = DEBUG_GetOriginalBytesInRange(Address, Address + 1);
+	ASSERT_EQ(original.count(Address), 1u);
+	EXPECT_EQ(original.at(Address), IncAx);
+
+	EXPECT_TRUE(DEBUG_DeleteBreakpointById(id));
+	EXPECT_EQ(mem_readb(Address), IncAx);
+}
+
+TEST_F(DebugBreakpointArmingTest, DisarmedBreakpointIsNotPutBack)
+{
+	AddBreakpoint();
+	DEBUG_DisarmBreakpoints();
+	DEBUG_ExitLoop();
+	EXPECT_EQ(mem_readb(Address), Nop);
+	EXPECT_FALSE(DEBUG_ListBreakpoints().front().active);
+	EXPECT_EQ(mem_readb(Address), Nop);
+}
+
+class DebugRomBreakpointTest : public DebugBreakpointArmingTest {
+protected:
+	static constexpr uint16_t RomSegment = 0xF000;
+
+	// Somewhere in the BIOS that is not an INT3 already
+	static uint32_t RomOffset()
+	{
+		for (uint32_t offset = 0x100; offset < 0x200; ++offset) {
+			if (mem_readb((RomSegment << 4) + offset) != Int3) {
+				return offset;
+			}
+		}
+		ADD_FAILURE() << "no ROM byte to test with";
+		return 0;
+	}
+};
+
+// ROM swallows the 0xCC. The breakpoint used to count as armed and never
+// fired.
+TEST_F(DebugRomBreakpointTest, BreakpointInRomIsNotArmedAndSaysSo)
+{
+	const auto offset    = RomOffset();
+	const PhysPt address = (RomSegment << 4) + offset;
+	const auto before    = mem_readb(address);
+
+	EXPECT_FALSE(DEBUG_CanBreakAt(RomSegment, offset));
+	EXPECT_TRUE(DEBUG_CanBreakAt(Segment, Offset));
+
+	const auto added = DEBUG_AddExecuteBreakpoint(RomSegment, offset);
+	ASSERT_TRUE(added.has_value());
+	EXPECT_FALSE(added->active);
+	EXPECT_EQ(added->unarmed_reason, DebugUnarmedReason::ReadOnlyMemory);
+	EXPECT_EQ(mem_readb(address), before);
+	EXPECT_TRUE(DEBUG_GetOriginalBytesInRange(address, address + 1).empty());
+
+	// Known ahead of the resume as well
+	DEBUG_DisarmBreakpoints();
+	EXPECT_EQ(DEBUG_ListBreakpoints().front().unarmed_reason,
+	          DebugUnarmedReason::ReadOnlyMemory);
+
+	DEBUG_RearmBreakpoints({added->id});
+	DEBUG_ExitLoop();
+	const auto listed = DEBUG_ListBreakpoints().front();
+	EXPECT_FALSE(listed.active);
+	EXPECT_EQ(listed.unarmed_reason, DebugUnarmedReason::ReadOnlyMemory);
+	EXPECT_TRUE(DEBUG_DisarmBreakpoints().empty());
+	EXPECT_EQ(mem_readb(address), before);
+}
+
+TEST_F(DebugRomBreakpointTest, AddressThatDoesNotResolveCannotBreak)
+{
+	EXPECT_FALSE(DEBUG_CanBreakAt(0xFFFF, 0xFFFFFFF0));
+}
+
+// -- A host write over an armed breakpoint
+
+TEST_F(DebugBreakpointArmingTest, WriteUnderATrapGoesToTheSavedByte)
+{
+	constexpr uint8_t IncAx = 0x40;
+	const auto id           = AddBreakpoint();
+	mem_writeb(Address + 1, Nop);
+
+	const std::array<uint8_t, 3> data = {0x11, IncAx, 0x33};
+	const auto kept = DEBUG_StoreUnderBreakpoints(Address - 1, data);
+	EXPECT_EQ(kept, std::vector<PhysPt>{Address});
+
+	// The trap stays, and what goes back in its place is the new byte
+	EXPECT_EQ(mem_readb(Address), Int3);
+	EXPECT_EQ(DEBUG_GetOriginalBytesInRange(Address, Address + 1).at(Address),
+	          IncAx);
+	EXPECT_TRUE(DEBUG_DeleteBreakpointById(id));
+	EXPECT_EQ(mem_readb(Address), IncAx);
+}
+
+TEST_F(DebugBreakpointArmingTest, WriteNextToATrapIsNotTheDebuggersBusiness)
+{
+	AddBreakpoint();
+	const std::array<uint8_t, 2> data = {0x11, 0x22};
+	EXPECT_TRUE(DEBUG_StoreUnderBreakpoints(Address + 1, data).empty());
+	EXPECT_TRUE(DEBUG_StoreUnderBreakpoints(Address - 2, data).empty());
+	EXPECT_TRUE(DEBUG_StoreUnderBreakpoints(Address, {}).empty());
+	EXPECT_EQ(DEBUG_GetOriginalBytesInRange(Address, Address + 1).at(Address),
+	          Nop);
+}
+
+// The record of a trap the guest wrote over is history. A write there is
+// an ordinary write.
+TEST_F(DebugBreakpointArmingTest, WriteOverALostTrapIsAnOrdinaryWrite)
+{
+	AddBreakpoint();
+	mem_writeb(Address, 0x40);
+	const std::array<uint8_t, 1> data = {0x41};
+	EXPECT_TRUE(DEBUG_StoreUnderBreakpoints(Address, data).empty());
+}
+
+// The last byte of the address space must not wrap the range check
+TEST_F(DebugBreakpointArmingTest, WriteRangeAtTheTopOfTheAddressSpace)
+{
+	AddBreakpoint();
+	const std::array<uint8_t, 4> data = {1, 2, 3, 4};
+	EXPECT_TRUE(DEBUG_StoreUnderBreakpoints(0xFFFFFFFC, data).empty());
+}
+
+// A client may send any id. The debugger's own breakpoints are never in
+// the list, and an id that is not there deletes nothing.
+TEST_F(DebugBreakpointArmingTest, DeletingAnUnknownIdLeavesTheListAlone)
+{
+	const auto id = AddBreakpoint();
+	EXPECT_FALSE(DEBUG_DeleteBreakpointById(id + 1));
+	EXPECT_FALSE(DEBUG_DeleteBreakpointById(0));
+	EXPECT_EQ(DEBUG_ListBreakpoints().size(), 1u);
+	EXPECT_EQ(mem_readb(Address), Int3);
 }
 
 #endif // !C_HEAVY_DEBUGGER

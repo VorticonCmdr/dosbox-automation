@@ -5,7 +5,7 @@ the debugger is paused, and each routine is called through the route. Checks
 the result registers and memory diffs, that the machine is exactly as before
 afterwards (DOS's last error code included), that DOS answers the routine's
 INT 21h, that port I/O is reported as unrestored, and that a routine that
-never returns fails cleanly.
+never returns fails cleanly, also when it is a DOS call waiting for a key.
 Needs a binary built with the debugger (build-debugger/).
 """
 import base64
@@ -40,6 +40,9 @@ OPEN_MISSING_RETF = bytes.fromhex("B8003DBA000DCD21CB")
 OFF_BOX_RETF, OFF_BOX_RET, OFF_GETTIME, OFF_OUT, OFF_SPIN = 0x100, 0x200, 0x300, 0x400, 0x500
 OFF_STACK_ARG, OFF_CHDIR, OFF_PATH, OFF_WAIT_TICK = 0x600, 0x700, 0x800, 0x900
 OFF_GET_ERROR, OFF_CLOSE_BAD, OFF_OPEN_MISSING, OFF_MISSING_NAME = 0xA00, 0xB00, 0xC00, 0xD00
+# mov ah,0Ah ; mov dx,0F00h ; int 21h ; retf   (DOS buffered line input into DS:0F00)
+READ_LINE_RETF = bytes.fromhex("B40ABA000FCD21CB")
+OFF_READ_LINE, OFF_LINE_BUFFER = 0xE00, 0xF00
 DOS_FILE_NOT_FOUND, DOS_INVALID_HANDLE = 2, 6
 CARRY_FLAG = 0x1
 COUNTER = 0x2000
@@ -62,7 +65,8 @@ def routines(dosbox):
                       (OFF_OUT, OUT_RETF), (OFF_SPIN, SPIN), (OFF_STACK_ARG, STACK_ARG_RETF),
                       (OFF_CHDIR, CHDIR_RETF), (OFF_PATH, b"\\\0"), (OFF_WAIT_TICK, WAIT_TICK_RETF),
                       (OFF_GET_ERROR, GET_ERROR_RETF), (OFF_CLOSE_BAD, CLOSE_BAD_RETF),
-                      (OFF_OPEN_MISSING, OPEN_MISSING_RETF), (OFF_MISSING_NAME, b"\\NOSUCH.FIL\0")):
+                      (OFF_OPEN_MISSING, OPEN_MISSING_RETF), (OFF_MISSING_NAME, b"\\NOSUCH.FIL\0"),
+                      (OFF_READ_LINE, READ_LINE_RETF), (OFF_LINE_BUFFER, bytes([8, 0]))):
         w = dosbox._put(f"/api/v1/memory/{base + off}", json={"data": b64(code)})
         assert w.status_code == 200, w.text
     zero = dosbox._put(f"/api/v1/memory/{base + COUNTER}", json={"data": b64(b"\0\0")})
@@ -182,6 +186,32 @@ def test_routine_that_never_returns_fails_cleanly(dosbox, routines):
     assert ok["returned"]
 
 
+def test_dos_call_that_waits_for_a_key_ends_with_the_budget(dosbox, routines):
+    seg, base = routines
+    before = dosbox._get("/api/v1/cpu/state").json()
+    memory_before = read_mem(dosbox, base + OFF_LINE_BUFFER, 16)
+    # The DOS handler reads key after key in nested runs and starts the next
+    # one for as long as no Enter arrives. Without a way out of it this
+    # request would never be answered, and no later one either.
+    started = time.monotonic()
+    r = call(dosbox, {"kind": "far16", "segment": seg, "offset": OFF_READ_LINE,
+                      "registers": {"ds": seg}, "max_cycles": 200000, "timeout_ms": 5000},
+             timeout=20)
+    assert r.status_code == 200, r.text
+    assert time.monotonic() - started < 10
+    (res,) = r.json()["results"]
+    assert not res["returned"] and "did not return" in res["error"]
+    assert any("abandoned" in u and "DOS Int 21" in u and "0Ah" in u for u in res["unrestored"])
+
+    assert dosbox._get("/api/v1/cpu/state").json() == before
+    assert read_mem(dosbox, base + OFF_LINE_BUFFER, 16) == memory_before
+    status = dosbox._get("/api/v1/debug/status").json()
+    assert status["debugging"] is True
+    ok = call(dosbox, {"kind": "far16", "segment": seg, "offset": OFF_BOX_RETF,
+                       "registers": {"ds": seg}}).json()["results"][0]
+    assert ok["returned"]
+
+
 def test_return_mode_replace_keeps_stack_arguments_in_place(dosbox, routines):
     # Paused at a routine's first instruction, the caller's far return
     # address is already at SS:SP with the arguments above it. Fake that
@@ -270,6 +300,9 @@ def test_wrong_mode_and_bad_requests(dosbox, routines):
     r = call(dosbox, {"kind": "far16", "segment": seg, "offset": 0,
                       "ranges": [{"start": 0xFFFFFF00, "end": 0xFFFFFFFF}]})
     assert r.status_code == 400 and "outside" in r.json()["error"]
+    r = call(dosbox, {"kind": "far16", "segment": seg, "offset": 0,
+                      "memory": [{"address": 0x1000, "data": "not base64!"}]})
+    assert r.status_code == 400 and "base64" in r.json()["error"], r.text
 
 
 def test_not_paused(dosbox, routines):

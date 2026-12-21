@@ -85,8 +85,9 @@ DebugCall::Case parse_case(const json& c, const std::string& where, size_t& patc
 				throw std::invalid_argument(
 				        where + ".memory[].data must be base64");
 			}
-			const auto bytes = base64::from_base64(
-			        p["data"].get<std::string>());
+			const auto bytes =
+			        DecodeBase64Field(p["data"].get<std::string>(),
+				                  where + ".memory[].data");
 			if (bytes.empty()) {
 				throw std::invalid_argument(
 				        where + ".memory[].data must not be empty");
