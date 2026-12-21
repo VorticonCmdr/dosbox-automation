@@ -728,7 +728,6 @@ void VideoHandlers::GetFrame(const httplib::Request& req, httplib::Response& res
 	}
 
 	FrameGuard guard{acquired->image}; // owns and frees the real allocation
-	res.set_header("ETag", quote_etag(acquired->etag));
 
 	// `view` may alias `acquired->image` directly (no crop) or share
 	// its allocation through a narrower window (CropView, crop given) -
@@ -755,6 +754,11 @@ void VideoHandlers::GetFrame(const httplib::Request& req, httplib::Response& res
 		break;
 	}
 	}
+
+	// Only once there is a body for it to describe. The crop is checked
+	// against the frame above and the encoders can fail; a header set
+	// before that would go out with the error response.
+	res.set_header("ETag", quote_etag(acquired->etag));
 }
 
 void VideoHandlers::GetFrameInfo(const httplib::Request& req, httplib::Response& res)

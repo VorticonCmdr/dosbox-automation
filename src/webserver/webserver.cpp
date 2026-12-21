@@ -214,7 +214,221 @@ bool IsLoopbackBindAddress(const std::string& addr)
 	return addr == "127.0.0.1" || addr == "::1" || addr == "localhost";
 }
 
-static httplib::Server server;
+// How long a client may keep one request coming in, and how long it may
+// take to accept one response, counted as time spent waiting on the
+// socket. httplib only times a single read or write (5 s each): a client
+// that sends a byte every few seconds never trips that and holds a
+// worker for as long as it likes. Generous for a real client, a request
+// body is at most MaxRequestBodyBytes and the largest responses are a
+// few megabytes.
+constexpr auto MaxRequestReadTime   = std::chrono::seconds(30);
+constexpr auto MaxResponseWriteTime = std::chrono::seconds(60);
+
+// How long WEBSERVER_Destroy lets requests in flight finish before it
+// cuts their connections.
+constexpr auto ShutdownGraceTime = std::chrono::milliseconds(500);
+
+// Set at the start of WEBSERVER_Destroy and never cleared
+static std::atomic<bool> is_shutting_down = false;
+
+// The socket stream httplib reads a request from and writes its
+// response to, with the limits above on top of httplib's own per-call
+// timeouts. Reads fail at once during shutdown, writes do not: a
+// response that is already on its way out (the one to POST
+// /dosbox/shutdown, say) should still arrive.
+class BoundedStream final : public httplib::Stream {
+public:
+	explicit BoundedStream(httplib::detail::SocketStream& inner)
+	        : inner(inner)
+	{}
+
+	bool is_readable() const override
+	{
+		return inner.is_readable();
+	}
+	bool wait_readable() const override
+	{
+		return inner.wait_readable();
+	}
+	bool wait_writable() const override
+	{
+		return inner.wait_writable();
+	}
+	bool is_peer_alive() const override
+	{
+		return inner.is_peer_alive();
+	}
+
+	ssize_t read(char* ptr, const size_t size) override
+	{
+		if (is_shutting_down || read_time >= MaxRequestReadTime) {
+			error_ = httplib::Error::Timeout;
+			return -1;
+		}
+		const auto start = std::chrono::steady_clock::now();
+		const auto n     = inner.read(ptr, size);
+		read_time += std::chrono::steady_clock::now() - start;
+		if (n <= 0) {
+			error_ = inner.get_error();
+		}
+		return n;
+	}
+
+	ssize_t write(const char* ptr, const size_t size) override
+	{
+		if (write_time >= MaxResponseWriteTime) {
+			error_ = httplib::Error::Timeout;
+			return -1;
+		}
+		const auto start = std::chrono::steady_clock::now();
+		const auto n     = inner.write(ptr, size);
+		write_time += std::chrono::steady_clock::now() - start;
+		if (n < 0) {
+			error_ = httplib::Error::Write;
+		}
+		return n;
+	}
+
+	void get_remote_ip_and_port(std::string& ip, int& port) const override
+	{
+		inner.get_remote_ip_and_port(ip, port);
+	}
+	void get_local_ip_and_port(std::string& ip, int& port) const override
+	{
+		inner.get_local_ip_and_port(ip, port);
+	}
+	socket_t socket() const override
+	{
+		return inner.socket();
+	}
+	time_t duration() const override
+	{
+		return inner.duration();
+	}
+	void set_read_timeout(const time_t sec, const time_t usec = 0) override
+	{
+		inner.set_read_timeout(sec, usec);
+	}
+
+private:
+	httplib::detail::SocketStream& inner;
+	std::chrono::steady_clock::duration read_time  = {};
+	std::chrono::steady_clock::duration write_time = {};
+};
+
+// The client connections the workers are busy with. httplib keeps no
+// list of them and its stop() only closes the listen socket, so this is
+// what lets shutdown get a worker out of a read or write it is blocked
+// in.
+class ClientSockets {
+public:
+	// False once ShutdownAll has run: the connection is not to be
+	// served any more.
+	bool Add(const socket_t sock)
+	{
+		const std::lock_guard lock(mutex);
+		if (is_closed) {
+			return false;
+		}
+		sockets.push_back(sock);
+		return true;
+	}
+
+	// Has to come before the socket is closed. A closed descriptor
+	// can be handed out again, and ShutdownAll must not hit whatever
+	// got it next.
+	void Remove(const socket_t sock)
+	{
+		const std::lock_guard lock(mutex);
+		std::erase(sockets, sock);
+	}
+
+	// A blocked read or write on these sockets returns at once. They
+	// stay open, closing is the worker's job.
+	void ShutdownAll()
+	{
+		const std::lock_guard lock(mutex);
+		is_closed = true;
+		for (const auto sock : sockets) {
+			httplib::detail::shutdown_socket(sock);
+		}
+	}
+
+private:
+	std::mutex mutex              = {};
+	std::vector<socket_t> sockets = {};
+	bool is_closed                = false;
+};
+
+static ClientSockets client_sockets;
+
+// httplib::Server with the connection handling replaced, to get at the
+// client sockets and the stream. process_and_close_socket() is the hook
+// httplib has for that (its own SSLServer uses it the same way).
+class TrackingServer final : public httplib::Server {
+private:
+	// Same steps as httplib::Server::process_and_close_socket(), which
+	// is private and cannot be called from here.
+	bool process_and_close_socket(const socket_t sock) override
+	{
+		const auto close_socket = [sock] {
+			httplib::detail::shutdown_socket(sock);
+			httplib::detail::close_socket(sock);
+		};
+		if (!client_sockets.Add(sock)) {
+			close_socket();
+			return false;
+		}
+
+		std::string remote_addr = {};
+		int remote_port         = 0;
+		httplib::detail::get_remote_ip_and_port(sock, remote_addr, remote_port);
+
+		std::string local_addr = {};
+		int local_port         = 0;
+		httplib::detail::get_local_ip_and_port(sock, local_addr, local_port);
+
+		bool ret = false;
+		try {
+			ret = httplib::detail::process_server_socket_core(
+			        svr_sock_,
+			        sock,
+			        keep_alive_max_count_,
+			        keep_alive_timeout_sec_,
+			        [&](const bool close_connection,
+				    bool& connection_closed) {
+				        httplib::detail::SocketStream socket_stream(
+				                sock,
+				                read_timeout_sec_,
+				                read_timeout_usec_,
+				                write_timeout_sec_,
+				                write_timeout_usec_);
+				        BoundedStream strm(socket_stream);
+				        return process_request(strm,
+					                       remote_addr,
+					                       remote_port,
+					                       local_addr,
+					                       local_port,
+					                       close_connection,
+					                       connection_closed,
+					                       nullptr);
+			        });
+		} catch (...) {
+			// httplib turns what a handler throws into a response
+			// itself. Should anything get past that, the socket
+			// still has to be given up in the right order.
+			client_sockets.Remove(sock);
+			close_socket();
+			throw;
+		}
+
+		client_sockets.Remove(sock);
+		close_socket();
+		return ret;
+	}
+};
+
+static TrackingServer server;
 
 // Joined by WEBSERVER_Destroy. httplib's stop() only closes the listen
 // socket; it is the return of listen_after_bind() on this thread that
@@ -240,9 +454,6 @@ static ServerThread server_thread;
 
 // Set when run() has returned, whether or not it ever listened
 static std::atomic<bool> has_server_thread_exited = false;
-
-// Set at the start of WEBSERVER_Destroy and never cleared
-static std::atomic<bool> is_shutting_down = false;
 
 enum class HttpMethod { Get, Post, Put, Delete };
 
@@ -705,6 +916,12 @@ static std::filesystem::path get_token_file_dir()
 
 static bool write_token_file(const std::string& token)
 {
+	const auto num_stale = RemoveStaleTokenTempFiles(get_token_file_dir());
+	if (num_stale > 0) {
+		LOG_MSG("WEBSERVER: Removed %d leftover token temp file(s)",
+		        num_stale);
+	}
+
 	const auto path = WriteTokenFile(get_token_file_dir(), token);
 	if (!path) {
 		return false;
@@ -1343,10 +1560,23 @@ void WEBSERVER_Destroy()
 		// left running that could touch the modules torn down after
 		// us. A request that got past the shutdown check just before
 		// it was set can still park itself after a drain, hence the
-		// loop. What remains is bounded by httplib's socket read and
-		// write timeouts.
+		// loop.
+		//
+		// Workers normally finish within milliseconds. One that is
+		// still busy after the grace period is waiting on its
+		// client, to send the rest of a request or to take a
+		// response, and a client can drag that out for as long as it
+		// likes. Shutting the sockets down makes those reads and
+		// writes return. The grace period is there so that a
+		// response on its way out, the one to POST /dosbox/shutdown
+		// above all, is not cut off.
+		const auto grace_ends = std::chrono::steady_clock::now() +
+		                        Webserver::ShutdownGraceTime;
 		while (!Webserver::has_server_thread_exited) {
 			Webserver::wake_blocked_requests();
+			if (std::chrono::steady_clock::now() >= grace_ends) {
+				Webserver::client_sockets.ShutdownAll();
+			}
 			std::this_thread::sleep_for(std::chrono::milliseconds(1));
 		}
 		Webserver::server_thread.thread.join();

@@ -264,7 +264,9 @@ void WriteRegisterCommand::Put(const httplib::Request& req, httplib::Response& r
 	if (ref.reg_class == RegClass::Unknown) {
 		res.status = 400;
 		json err;
-		err["error"] = "Unknown register: " + name;
+		err["error"]      = "Unknown register: " + name;
+		err["error_code"] = "unknown_register";
+		err["retryable"]  = false;
 		send_json(res, err);
 		return;
 	}

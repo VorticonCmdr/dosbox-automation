@@ -12,7 +12,9 @@
 #include <cstdio>
 #include <memory>
 #include <random>
+#include <string_view>
 #include <system_error>
+#include <vector>
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -181,7 +183,86 @@ std::filesystem::path TempTokenPath(const std::filesystem::path& dir)
 	              "." + std::to_string(nonce) + ".tmp");
 }
 
+#if defined(WIN32)
+// No owner check: the file takes its directory's ACL (see
+// OpenNewOwnerOnlyFile), there is no cheap owner id to compare.
+bool IsOwnRegularFile(const std::filesystem::path& path)
+{
+	std::error_code ec;
+	return std::filesystem::is_regular_file(
+	               std::filesystem::symlink_status(path, ec)) &&
+	       !ec;
+}
+#else
+bool IsOwnRegularFile(const std::filesystem::path& path)
+{
+	struct stat info = {};
+	return ::lstat(path.c_str(), &info) == 0 && S_ISREG(info.st_mode) &&
+	       info.st_uid == ::geteuid();
+}
+#endif
+
+bool IsDecimalNumber(const std::string_view text)
+{
+	// A pid or a 64 bit nonce, see TempTokenPath
+	constexpr size_t MaxDigits = 20;
+	return !text.empty() && text.size() <= MaxDigits &&
+	       std::all_of(text.begin(), text.end(), [](const char c) {
+		       return c >= '0' && c <= '9';
+	       });
+}
+
 } // namespace
+
+bool IsTokenTempFileName(const std::string_view name)
+{
+	const auto prefix                 = std::string(TokenFileName) + ".";
+	constexpr std::string_view Suffix = ".tmp";
+	if (name.size() <= prefix.size() + Suffix.size() ||
+	    !name.starts_with(prefix) || !name.ends_with(Suffix)) {
+		return false;
+	}
+	const auto middle = name.substr(prefix.size(),
+	                                name.size() - prefix.size() - Suffix.size());
+	const auto dot = middle.find('.');
+	return dot != std::string_view::npos &&
+	       IsDecimalNumber(middle.substr(0, dot)) &&
+	       IsDecimalNumber(middle.substr(dot + 1));
+}
+
+int RemoveStaleTokenTempFiles(const std::filesystem::path& dir,
+                              const std::chrono::seconds min_age)
+{
+	namespace fs = std::filesystem;
+
+	// Collected first, removing entries while iterating over the
+	// directory is not portable.
+	std::vector<fs::path> stale = {};
+	std::error_code ec;
+	for (fs::directory_iterator it(dir, ec), end; !ec && it != end;
+	     it.increment(ec)) {
+		const auto& path = it->path();
+		if (!IsTokenTempFileName(path.filename().string()) ||
+		    !IsOwnRegularFile(path)) {
+			continue;
+		}
+		std::error_code time_ec;
+		const auto modified = fs::last_write_time(path, time_ec);
+		if (time_ec || fs::file_time_type::clock::now() - modified < min_age) {
+			continue;
+		}
+		stale.push_back(path);
+	}
+
+	int num_removed = 0;
+	for (const auto& path : stale) {
+		std::error_code remove_ec;
+		if (fs::remove(path, remove_ec) && !remove_ec) {
+			++num_removed;
+		}
+	}
+	return num_removed;
+}
 
 bool WriteNewOwnerOnlyFile(const std::filesystem::path& path,
                            const std::string& contents)

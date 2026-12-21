@@ -55,6 +55,14 @@ constexpr int MaxMcbWalkBlocks = 1000;
 std::vector<McbBlock> WalkMcbChain(uint16_t start_segment,
                                    const McbReader& reader, int max_blocks);
 
+// A block's type the way dos/internals reports it: "M" for a block with
+// more behind it, "Z" for the last one. The walk only ever keeps those
+// two; anything else comes out as "?" and never as a raw byte, which
+// need not be printable.
+//
+// Exposed for testing.
+std::string McbTypeLetter(uint8_t type);
+
 // True when the walk stopped before a proper terminating ('Z') block -
 // either max_blocks was hit, or an invalid type byte aborted it early.
 // Either way, `chain` is not the whole picture: a caller summing or

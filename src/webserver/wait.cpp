@@ -5,6 +5,7 @@
 #include "wait.h"
 #include "guest_memory.h"
 #include "input.h"
+#include "private/json_int.h"
 #include "video.h"
 #include "webserver.h"
 
@@ -86,27 +87,6 @@ std::string OptionalPattern(const json& body, const char* field)
 	return RequireString(body, field);
 }
 
-// nlohmann only tags a parsed number as the unsigned representation when
-// the JSON *text* had no leading '-'; a value built from a C++ integer
-// literal (as tests do) is always the signed representation regardless
-// of its value. is_number_integer() covers both representations, so
-// validate the value itself rather than relying on which one a given
-// json object happens to carry.
-uint64_t RequireNonNegative(const json& body, const char* field)
-{
-	if (!body.contains(field) || !body[field].is_number_integer()) {
-		throw std::invalid_argument(std::string("memory wait requires an "
-		                                        "integer ") +
-		                            field);
-	}
-	const int64_t raw = body[field].get<int64_t>();
-	if (raw < 0) {
-		throw std::invalid_argument(std::string(field) +
-		                            " must not be negative");
-	}
-	return static_cast<uint64_t>(raw);
-}
-
 } // namespace
 
 WaitCondition ParseWaitCondition(const std::string& value)
@@ -155,19 +135,14 @@ WaitSpec ParseWaitRequest(const json& body, const uint64_t current_frame,
 	WaitSpec spec;
 	spec.condition = ParseWaitCondition(RequireString(body, "for"));
 
-	if (body.contains("timeout_ms")) {
-		if (!body["timeout_ms"].is_number_integer()) {
-			throw std::invalid_argument("timeout_ms must be an integer");
-		}
-		const int64_t raw = body["timeout_ms"].get<int64_t>();
-		if (raw < MinWaitTimeoutMs || raw > MaxWaitTimeoutMs) {
-			throw std::invalid_argument(
-			        "timeout_ms must be between " +
-			        std::to_string(MinWaitTimeoutMs) + " and " +
-			        std::to_string(MaxWaitTimeoutMs));
-		}
-		spec.timeout_ms = static_cast<uint32_t>(raw);
-	}
+	// Every number below goes through the strict readers of
+	// json_int.h: value() and get<T>() would take 2.9 for 2, true for 1
+	// and wrap what does not fit.
+	spec.timeout_ms = OptionalJsonInt<uint32_t>(body,
+	                                            "timeout_ms",
+	                                            spec.timeout_ms,
+	                                            MinWaitTimeoutMs,
+	                                            MaxWaitTimeoutMs);
 
 	switch (spec.condition) {
 	case WaitCondition::Text:
@@ -194,15 +169,8 @@ WaitSpec ParseWaitRequest(const json& body, const uint64_t current_frame,
 	}
 
 	case WaitCondition::Frames: {
-		if (!body.contains("count") || !body["count"].is_number_integer()) {
-			throw std::invalid_argument(
-			        "frames wait requires an integer count");
-		}
-		const int64_t count = body["count"].get<int64_t>();
-		if (count < 1 || count > 100000) {
-			throw std::invalid_argument(
-			        "count must be between 1 and 100000");
-		}
+		constexpr int64_t MaxFrameCount = 100000;
+		const auto count = RequireJsonInt<int64_t>(body, "count", 1, MaxFrameCount);
 		spec.target_frame = current_frame + static_cast<uint64_t>(count);
 		break;
 	}
@@ -210,19 +178,16 @@ WaitSpec ParseWaitRequest(const json& body, const uint64_t current_frame,
 	case WaitCondition::ReplayDone: break;
 
 	case WaitCondition::Memory: {
-		const uint64_t addr = RequireNonNegative(body, "addr");
-		if (addr > std::numeric_limits<uint32_t>::max()) {
-			throw std::invalid_argument("addr out of range");
-		}
-		spec.mem_addr = static_cast<uint32_t>(addr);
+		spec.mem_addr = RequireJsonInt<uint32_t>(body, "addr");
 
-		const int width = body.value("width", 1);
+		const auto width = OptionalJsonInt<int>(body, "width", 1, 1, 4);
 		if (width != 1 && width != 2 && width != 4) {
 			throw std::invalid_argument("width must be 1, 2 or 4");
 		}
 		spec.mem_width = width;
 
-		spec.mem_value = RequireNonNegative(body, "value");
+		// A value wider than the cell can never be read back from it
+		spec.mem_value = RequireJsonValueOfWidth(body, "value", width);
 
 		static const std::unordered_map<std::string, MemoryCompareOp> ops = {
 		        {"eq", MemoryCompareOp::Eq},

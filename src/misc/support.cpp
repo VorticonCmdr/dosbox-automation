@@ -314,7 +314,12 @@ static std::vector<std_fs::path> collect_resource_parent_paths(const WorkingDirR
 	// Second priority are resources packaged with the executable
 #if defined(MACOSX)
 	constexpr auto macos_resource_dir_name = "Resources";
+	// In an app bundle: Contents/MacOS/<binary>, Contents/Resources
 	maybe_add_path(get_executable_path() / ".." / macos_resource_dir_name, paths);
+	// In a build tree that is not Xcode's (Makefiles, Ninja), where
+	// CMake copies the resources next to the binary. Relative to the
+	// executable like the line above, not to the working directory.
+	maybe_add_path(get_executable_path() / macos_resource_dir_name, paths);
 #else
 	maybe_add_path(get_executable_path() / resource_dir_name, paths);
 	maybe_add_path(get_executable_path() / ".." / resource_dir_name, paths);

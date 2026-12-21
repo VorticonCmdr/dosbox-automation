@@ -74,6 +74,19 @@ TEST(DosMap, SingleEndingBlock)
 	EXPECT_EQ(chain[0].filename, "FREE");
 }
 
+// dos/internals documents memoryMap[].type as the letter, and used to
+// send the byte as a number.
+TEST(McbTypeLetterTest, OnlyTheTwoChainTypesHaveALetter)
+{
+	EXPECT_EQ(Webserver::McbTypeLetter(0x4D), "M");
+	EXPECT_EQ(Webserver::McbTypeLetter(0x5A), "Z");
+	for (const int other :
+	     {0x00, 0x01, 0x0A, 0x22, 0x4C, 0x5B, 0x6D, 0x7A, 0x80, 0xFF}) {
+		EXPECT_EQ(Webserver::McbTypeLetter(static_cast<uint8_t>(other)), "?")
+		        << other;
+	}
+}
+
 TEST(McbChainTruncatedTest, FalseForAProperlyTerminatedChain)
 {
 	std::vector<McbBlock> chain = {

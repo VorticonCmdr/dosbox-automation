@@ -66,6 +66,15 @@ std::vector<McbBlock> WalkMcbChain(const uint16_t start_segment,
 	return chain;
 }
 
+std::string McbTypeLetter(const uint8_t type)
+{
+	switch (type) {
+	case 0x4D: return "M";
+	case 0x5A: return "Z";
+	default: return "?";
+	}
+}
+
 bool McbChainTruncated(const std::vector<McbBlock>& chain)
 {
 	return chain.empty() || !chain.back().is_last;
@@ -196,7 +205,7 @@ void DosInternalsCommand::Get(const httplib::Request&, httplib::Response& res)
 	for (const auto& b : cmd.memory_map) {
 		json entry;
 		entry["segment"]    = b.segment;
-		entry["type"]       = b.type;
+		entry["type"]       = McbTypeLetter(b.type);
 		entry["pspSegment"] = b.psp_segment;
 		entry["sizeParas"]  = b.size_paras;
 		entry["sizeBytes"]  = static_cast<uint32_t>(b.size_paras) * 16;

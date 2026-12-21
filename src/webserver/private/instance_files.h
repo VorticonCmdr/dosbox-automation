@@ -5,9 +5,11 @@
 #ifndef DOSBOX_WEBSERVER_INSTANCE_FILES_H
 #define DOSBOX_WEBSERVER_INSTANCE_FILES_H
 
+#include <chrono>
 #include <filesystem>
 #include <optional>
 #include <string>
+#include <string_view>
 
 #include "http/http.h"
 
@@ -28,6 +30,23 @@ bool WriteNewOwnerOnlyFile(const std::filesystem::path& path,
 // step failed (the reason is logged).
 std::optional<std::filesystem::path> WriteTokenFile(const std::filesystem::path& dir,
                                                     const std::string& token);
+
+// True for the name WriteTokenFile gives its temp file:
+// api_token.<pid>.<nonce>.tmp, both parts decimal. Exposed for testing.
+bool IsTokenTempFileName(std::string_view name);
+
+// A temp file exists for the instant between its creation and the
+// rename. One that is still around was left by an instance that died in
+// between, and it holds a whole token.
+inline constexpr auto StaleTokenTempAge = std::chrono::seconds(60);
+
+// Removes the temp files earlier instances left in dir: entries directly
+// in it that have a temp file name, are regular files (a symlink of
+// that name is left alone, as is its target), belong to this user and
+// were last written at least min_age ago, so that another instance's
+// write in progress is not touched. Returns how many it removed.
+int RemoveStaleTokenTempFiles(const std::filesystem::path& dir,
+                              std::chrono::seconds min_age = StaleTokenTempAge);
 
 // Every instance that shares a config dir writes the same api_token
 // path, so by the time this one exits the file may hold a later

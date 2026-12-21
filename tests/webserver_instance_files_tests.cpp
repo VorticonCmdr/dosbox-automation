@@ -4,6 +4,7 @@
 
 #include "webserver/private/instance_files.h"
 
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <memory>
@@ -21,6 +22,8 @@
 
 using Webserver::ExclusiveListenSocketOptions;
 using Webserver::IsBundledDocFile;
+using Webserver::IsTokenTempFileName;
+using Webserver::RemoveStaleTokenTempFiles;
 using Webserver::RemoveTokenFileIfOwned;
 using Webserver::StaticDirExposesTokenDir;
 using Webserver::WriteNewOwnerOnlyFile;
@@ -193,6 +196,80 @@ TEST_F(WebserverTokenFile, WriteLeavesNoTempFileBehind)
 	}
 	EXPECT_EQ(num_entries, 1);
 }
+
+// -- Temp files an instance left behind when it died mid-write --
+
+TEST(WebserverTokenTempName, OnlyTheNamesWriteTokenFileUsesMatch)
+{
+	EXPECT_TRUE(IsTokenTempFileName("api_token.1234.9876543210.tmp"));
+	EXPECT_TRUE(IsTokenTempFileName("api_token.1.0.tmp"));
+
+	EXPECT_FALSE(IsTokenTempFileName("api_token"));
+	EXPECT_FALSE(IsTokenTempFileName("api_token.tmp"));
+	EXPECT_FALSE(IsTokenTempFileName("api_token..tmp"));
+	EXPECT_FALSE(IsTokenTempFileName("api_token.12.tmp"));
+	EXPECT_FALSE(IsTokenTempFileName("api_token.12..tmp"));
+	EXPECT_FALSE(IsTokenTempFileName("api_token..34.tmp"));
+	EXPECT_FALSE(IsTokenTempFileName("api_token.12.34.56.tmp"));
+	EXPECT_FALSE(IsTokenTempFileName("api_token.12.34.tmp.bak"));
+	EXPECT_FALSE(IsTokenTempFileName("api_token.12.3a.tmp"));
+	EXPECT_FALSE(IsTokenTempFileName("api_token.-12.34.tmp"));
+	EXPECT_FALSE(IsTokenTempFileName("api_token.12.34 .tmp"));
+	EXPECT_FALSE(IsTokenTempFileName("xapi_token.12.34.tmp"));
+	EXPECT_FALSE(IsTokenTempFileName("notes.12.34.tmp"));
+	EXPECT_FALSE(IsTokenTempFileName("api_token.12.../../x.tmp"));
+	EXPECT_FALSE(IsTokenTempFileName("api_token.123456789012345678901.34.tmp"));
+	EXPECT_FALSE(IsTokenTempFileName(""));
+}
+
+TEST_F(WebserverTokenFile, SweepRemovesOldTempFilesAndNothingElse)
+{
+	ASSERT_TRUE(WriteTokenFile(dir, own_token).has_value());
+	WriteFile(dir / "api_token.4242.1234567890.tmp", other_token);
+	WriteFile(dir / "api_token.7.8.tmp", other_token);
+	WriteFile(dir / "api_token.tmp", "the old fixed name");
+	WriteFile(dir / "api_token.12.34.tmp.bak", "not ours");
+	WriteFile(dir / "notes.txt", "user file");
+	fs::create_directories(dir / "api_token.5.6.tmp");
+
+	EXPECT_EQ(RemoveStaleTokenTempFiles(dir, std::chrono::seconds(0)), 2);
+
+	EXPECT_FALSE(fs::exists(dir / "api_token.4242.1234567890.tmp"));
+	EXPECT_FALSE(fs::exists(dir / "api_token.7.8.tmp"));
+	EXPECT_EQ(ReadFile(dir / "api_token"), own_token);
+	EXPECT_TRUE(fs::exists(dir / "api_token.tmp"));
+	EXPECT_TRUE(fs::exists(dir / "api_token.12.34.tmp.bak"));
+	EXPECT_TRUE(fs::exists(dir / "notes.txt"));
+	EXPECT_TRUE(fs::is_directory(dir / "api_token.5.6.tmp"));
+}
+
+// Another instance may be between creating its temp file and renaming it
+TEST_F(WebserverTokenFile, SweepLeavesAFreshTempFileAlone)
+{
+	fs::create_directories(dir);
+	WriteFile(dir / "api_token.4242.1.tmp", other_token);
+
+	EXPECT_EQ(RemoveStaleTokenTempFiles(dir), 0);
+	EXPECT_TRUE(fs::exists(dir / "api_token.4242.1.tmp"));
+}
+
+TEST_F(WebserverTokenFile, SweepOfAMissingDirRemovesNothing)
+{
+	EXPECT_EQ(RemoveStaleTokenTempFiles(dir / "nowhere"), 0);
+}
+
+#if !defined(WIN32)
+TEST_F(WebserverTokenFile, SweepLeavesASymlinkAndItsTargetAlone)
+{
+	fs::create_directories(dir);
+	WriteFile(dir / "victim", "keep me");
+	fs::create_symlink(dir / "victim", dir / "api_token.1.2.tmp");
+
+	EXPECT_EQ(RemoveStaleTokenTempFiles(dir, std::chrono::seconds(0)), 0);
+	EXPECT_EQ(ReadFile(dir / "victim"), "keep me");
+	EXPECT_TRUE(fs::is_symlink(dir / "api_token.1.2.tmp"));
+}
+#endif
 
 // Two instances that share a config dir and start together each write
 // a whole token; neither may fail or leave a mix behind.

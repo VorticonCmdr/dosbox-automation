@@ -268,6 +268,89 @@ TEST(ParseWaitRequestTest, MemoryRejectsUnknownOp)
 	EXPECT_THROW(ParseWaitRequest(body, 0, ""), std::invalid_argument);
 }
 
+// Numbers have to be JSON integers in range. value() and get<T>() used
+// to take 2.9 for 2 and true for 1.
+TEST(ParseWaitRequestTest, NumbersThatAreNotPlainIntegersAreRejected)
+{
+	const auto memory_wait = [](const char* field, const json& value) {
+		json body     = {};
+		body["for"]   = "memory";
+		body["addr"]  = 0x1000;
+		body["value"] = 1;
+		body[field]   = value;
+		return body;
+	};
+	const auto frames_wait = [](const char* field, const json& value) {
+		json body     = {};
+		body["for"]   = "frames";
+		body["count"] = 1;
+		body[field]   = value;
+		return body;
+	};
+
+	const std::vector<json> hostile = {
+	        json(2.9),
+	        json(2.0),
+	        json(1e30),
+	        json(-1),
+	        json(true),
+	        json("2"),
+	        json(nullptr),
+	        json::array({2}),
+	        json::object(),
+	        json(18446744073709551615ULL),
+	        json::parse("1e2"),
+	};
+
+	for (const auto& value : hostile) {
+		for (const auto* field : {"width", "addr", "value", "timeout_ms"}) {
+			EXPECT_THROW(ParseWaitRequest(memory_wait(field, value), 0, ""),
+			             std::invalid_argument)
+			        << field << " = " << value.dump();
+		}
+		for (const auto* field : {"count", "timeout_ms"}) {
+			EXPECT_THROW(ParseWaitRequest(frames_wait(field, value), 0, ""),
+			             std::invalid_argument)
+			        << field << " = " << value.dump();
+		}
+	}
+}
+
+TEST(ParseWaitRequestTest, MemoryRejectsAValueWiderThanTheCell)
+{
+	json body     = {};
+	body["for"]   = "memory";
+	body["addr"]  = 0;
+	body["width"] = 1;
+	body["value"] = 256;
+	EXPECT_THROW(ParseWaitRequest(body, 0, ""), std::invalid_argument);
+
+	body["value"] = 255;
+	EXPECT_EQ(ParseWaitRequest(body, 0, "").mem_value, 255u);
+
+	body["width"] = 2;
+	body["value"] = 0x10000;
+	EXPECT_THROW(ParseWaitRequest(body, 0, ""), std::invalid_argument);
+
+	body["width"] = 4;
+	body["value"] = 0xffffffffULL;
+	EXPECT_EQ(ParseWaitRequest(body, 0, "").mem_value, 0xffffffffu);
+	body["value"] = 0x100000000ULL;
+	EXPECT_THROW(ParseWaitRequest(body, 0, ""), std::invalid_argument);
+}
+
+TEST(ParseWaitRequestTest, MemoryTakesTheLastAddressAndRejectsANegativeOne)
+{
+	json body     = {};
+	body["for"]   = "memory";
+	body["addr"]  = 0xffffffffULL;
+	body["value"] = 0;
+	EXPECT_EQ(ParseWaitRequest(body, 0, "").mem_addr, 0xffffffffu);
+
+	body["addr"] = -1;
+	EXPECT_THROW(ParseWaitRequest(body, 0, ""), std::invalid_argument);
+}
+
 TEST(ParseWaitRequestTest, ProgramWithPatternDoesNotCaptureABaseline)
 {
 	json body       = {};
