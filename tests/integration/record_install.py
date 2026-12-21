@@ -28,7 +28,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
 from dosbox_bin import default_dosbox_bin
-from dosbox_client import DosboxClient
+from dosbox_client import DosboxClient, kill_and_reap
 from e2e_helpers import (
     GameManifest,
     download_disk_images,
@@ -160,9 +160,14 @@ def main():
     try:
         client.wait_ready(timeout=15)
         client.wait_shell(timeout=15)
-    except TimeoutError:
-        print("DOSBox did not reach shell.")
-        proc.kill()
+    except BaseException as e:
+        # wait_ready() raises RuntimeError on a refusal and requests its
+        # own errors; Ctrl+C lands here too. None may leave the child up.
+        kill_and_reap(proc)
+        conf_path.unlink(missing_ok=True)
+        if not isinstance(e, Exception):
+            raise
+        print(f"DOSBox did not reach shell: {e}")
         sys.exit(1)
 
     # Start recording and capture.

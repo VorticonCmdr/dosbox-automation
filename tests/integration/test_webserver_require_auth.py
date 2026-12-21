@@ -22,7 +22,7 @@ from conftest import (
     DOSBOX_BIN, StderrCapture, expected_config_dir, find_free_port,
     wait_for_emulation_ready,
 )
-from dosbox_client import DosboxClient
+from dosbox_client import DosboxClient, kill_and_reap
 
 
 # -----------------------------------------------------------------------
@@ -160,7 +160,7 @@ def start_with_require_auth_disabled(work_dir):
     capture.start()
 
     if not capture.ready.wait(timeout=15):
-        proc.kill()
+        kill_and_reap(proc)
         capture.join(timeout=2)
         raise RuntimeError(
             f"DOSBox did not start:\n{capture.get_output()[:2000]}"
@@ -192,13 +192,19 @@ def test_no_auth_does_not_expose_token_file(tmp_path):
         )
     finally:
         # No token is required to shut this instance down with auth off.
-        requests.post(
-            f"http://127.0.0.1:{port}/api/v1/control/shutdown",
-            headers={"Host": "127.0.0.1"},
-            timeout=5,
-        )
-        proc.wait(timeout=5)
-        capture.join(timeout=2)
+        try:
+            requests.post(
+                f"http://127.0.0.1:{port}/api/v1/control/shutdown",
+                headers={"Host": "127.0.0.1"},
+                timeout=5,
+            )
+            proc.wait(timeout=5)
+        except (requests.RequestException, subprocess.TimeoutExpired):
+            # kill_and_reap() below deals with a child that is still up
+            pass
+        finally:
+            kill_and_reap(proc)
+            capture.join(timeout=2)
 
 
 # -----------------------------------------------------------------------

@@ -1,8 +1,21 @@
 import base64
+import http.client
+import subprocess
 import time
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import requests
+
+
+def kill_and_reap(proc):
+    """Kill the child if it is still running, then collect its exit status."""
+    if proc.poll() is None:
+        proc.kill()
+    try:
+        proc.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        pass
 
 
 class DosboxClient:
@@ -378,6 +391,29 @@ class DosboxClient:
             timeout=self.timeout,
             headers=headers,
         )
+
+    def get_raw_path(self, path: str, with_token: bool = True):
+        """GET a request target exactly as given.
+
+        requests folds dot segments out of the path before sending, so a
+        traversal test that goes through it never puts ".." on the wire.
+        Returns (status, body bytes).
+        """
+        target = urlsplit(self.base_url)
+        conn = http.client.HTTPConnection(
+            target.hostname, target.port, timeout=self.timeout
+        )
+        try:
+            conn.putrequest("GET", path, skip_host=True)
+            conn.putheader("Host", "127.0.0.1")
+            if with_token and "Authorization" in self.session.headers:
+                conn.putheader("Authorization",
+                               self.session.headers["Authorization"])
+            conn.endheaders()
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
 
     def get_without_token(self, path: str) -> requests.Response:
         headers = {"Host": "127.0.0.1"}

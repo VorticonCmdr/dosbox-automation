@@ -45,7 +45,7 @@ def start_with_token_file(work_dir, use_env_token=False, token_file_setting=True
     import threading
 
     from conftest import DOSBOX_BIN, StderrCapture, DosboxInstance
-    from dosbox_client import DosboxClient
+    from dosbox_client import DosboxClient, kill_and_reap
 
     port = find_free_port()
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -101,7 +101,7 @@ def start_with_token_file(work_dir, use_env_token=False, token_file_setting=True
     capture.start()
 
     if not capture.ready.wait(timeout=15):
-        proc.kill()
+        kill_and_reap(proc)
         capture.join(timeout=2)
         raise RuntimeError(
             f"DOSBox did not start:\n{capture.get_output()[:2000]}"
@@ -113,7 +113,7 @@ def start_with_token_file(work_dir, use_env_token=False, token_file_setting=True
         if token_path.exists():
             token = token_path.read_text().strip()
         else:
-            proc.kill()
+            kill_and_reap(proc)
             capture.join(timeout=2)
             raise RuntimeError(
                 f"Token file not created at {token_path}\n"

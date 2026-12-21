@@ -15,14 +15,11 @@ dosbox fixture directly.
 """
 
 import os
-import shutil
-import subprocess
+import struct
 import time
 from pathlib import Path
 
 import pytest
-
-HAS_MFORMAT = shutil.which("mformat") is not None
 
 
 # -- Helpers --
@@ -63,15 +60,88 @@ def test_guest_image_command_cannot_bypass_roots(
         for drive in inst.client.drive_list().json()["drives"]
     )
 
-def create_fat12_floppy(path: Path) -> Path:
-    """Create a valid FAT12 1.44M floppy image using mformat."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(bytes(1474560))
-    subprocess.run(
-        ["mformat", "-i", str(path), "-f", "1440", "::"],
-        check=True, capture_output=True,
+def create_fat12_floppy(path: Path, files: dict[str, bytes] | None = None) -> Path:
+    """Write an empty, valid FAT12 1.44M floppy image.
+
+    Built here so the tests need no mtools. `files` are 8.3 names with
+    contents of at most one sector each, placed in the root directory.
+    Layout per the Microsoft FAT specification, section 3 (boot sector
+    and BPB) and section 6 (directory entries).
+    """
+    sector_size = 512
+    total_sectors = 2880
+    fat_sectors = 9
+    root_entries = 224
+    image = bytearray(total_sectors * sector_size)
+
+    boot = struct.pack(
+        "<3s8sHBHBHHBHHHII",
+        b"\xEB\x3C\x90", b"MSDOS5.0",
+        sector_size, 1, 1, 2, root_entries, total_sectors, 0xF0,
+        fat_sectors, 18, 2, 0, 0,
     )
+    boot += struct.pack("<BBBI11s8s", 0, 0, 0x29, 0x12345678,
+                        b"NO NAME    ", b"FAT12   ")
+    image[:len(boot)] = boot
+    image[510:512] = b"\x55\xAA"
+
+    fat = bytearray(fat_sectors * sector_size)
+    fat[0:3] = b"\xF0\xFF\xFF"
+
+    root_start = (1 + 2 * fat_sectors) * sector_size
+    data_start = root_start + root_entries * 32
+    for index, (name, content) in enumerate((files or {}).items()):
+        assert len(content) <= sector_size, name
+        cluster = 2 + index
+        # A single-cluster chain: 0xFFF, packed 12 bit as in section 4.1
+        offset = cluster * 3 // 2
+        if cluster % 2:
+            fat[offset] |= 0xF0
+            fat[offset + 1] = 0xFF
+        else:
+            fat[offset] = 0xFF
+            fat[offset + 1] |= 0x0F
+        stem, _, ext = name.partition(".")
+        entry = struct.pack(
+            "<8s3sB10xHHHI",
+            stem.upper().ljust(8).encode("ascii"),
+            ext.upper().ljust(3).encode("ascii"),
+            0x20, 0, 0x21, cluster, len(content),
+        )
+        image[root_start + index * 32:root_start + index * 32 + 32] = entry
+        position = data_start + (cluster - 2) * sector_size
+        image[position:position + len(content)] = content
+
+    for copy in range(2):
+        start = (1 + copy * fat_sectors) * sector_size
+        image[start:start + len(fat)] = fat
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(image)
     return path
+
+
+def wait_replay_idle(client, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while client.replay_status().json()["active"]:
+        assert time.monotonic() < deadline, "input chain did not drain"
+        time.sleep(0.02)
+
+
+def type_and_wait_for(client, command: str, expected: str, timeout: float = 10.0) -> str:
+    """Type a command at the prompt, return the screen once it shows `expected`."""
+    client.wait_shell()
+    wait_replay_idle(client)
+    assert client.type_string(command + "\n", delay_ms=40).status_code == 200
+    wait_replay_idle(client)
+    deadline = time.monotonic() + timeout
+    text = ""
+    while time.monotonic() < deadline:
+        text = client.screen_text().json().get("text", "")
+        if expected in text:
+            return text
+        time.sleep(0.1)
+    pytest.fail(f"{expected!r} did not show up after {command!r}:\n{text}")
 
 
 def write_floppy_image(path: Path) -> Path:
@@ -85,28 +155,61 @@ def write_floppy_image(path: Path) -> Path:
     return path
 
 
+def assert_denied(r, error_code: str, status: int = 400) -> None:
+    """The request was refused for the stated reason, not just refused."""
+    assert r.status_code == status, f"Expected {status}, got {r.status_code}: {r.text}"
+    assert r.json().get("error_code") == error_code, r.text
+
+
+def assert_drive_unmounted(client, letter: str) -> None:
+    entry = next(d for d in client.drive_list().json()["drives"]
+                 if d["letter"] == letter)
+    assert entry["mounted"] is False, entry
+
+
 # -----------------------------------------------------------------------
 # Drive swap: positive case - valid image under conf anchor
 # -----------------------------------------------------------------------
 
-@pytest.mark.skipif(not HAS_MFORMAT, reason="mformat not available")
 def test_drive_swap_valid_image(dosbox_e2e, tmp_path):
-    """A valid floppy image under allowed_image_roots should swap in."""
+    """A valid floppy image under the conf anchor swaps in and the guest reads it."""
     game_dir = tmp_path / "game"
     game_dir.mkdir()
-    disk = create_fat12_floppy(game_dir / "disk.img")
+    disk = create_fat12_floppy(game_dir / "disk.img", {"FIRST.TXT": b"one"})
 
     inst = dosbox_e2e(
         autoexec_lines=[f"mount a {disk} -t floppy"],
         conf_dir=game_dir,
-        allowed_image_roots=[game_dir],
     )
+    type_and_wait_for(inst.client, "dir a:", "FIRST")
 
-    # The autoexec mounts the disk. Now try swapping it via API.
-    disk2 = create_fat12_floppy(game_dir / "disk2.img")
+    disk2 = create_fat12_floppy(game_dir / "disk2.img", {"SECOND.TXT": b"two"})
     r = inst.client.drive_swap("A", str(disk2))
     assert r.status_code == 200, f"Expected 200, got {r.status_code}: {r.text}"
     assert r.json().get("drive") == "A"
+
+    entry = next(d for d in inst.client.drive_list().json()["drives"]
+                 if d["letter"] == "A")
+    assert entry["mounted"] is True
+
+    type_and_wait_for(inst.client, "cls", "")
+    text = type_and_wait_for(inst.client, "dir a:", "SECOND")
+    assert "FIRST" not in text
+
+
+def test_drive_swap_valid_image_under_an_allowed_image_root(dosbox_e2e, tmp_path):
+    """mount_allowed_image_roots opens a directory the conf anchor does not cover."""
+    game_dir = tmp_path / "game"
+    game_dir.mkdir()
+    image_dir = tmp_path / "images"
+    disk = create_fat12_floppy(image_dir / "disk.img")
+
+    inst = dosbox_e2e(conf_dir=game_dir)
+    assert_denied(inst.client.drive_swap("A", str(disk)), "outside_whitelist")
+
+    inst = dosbox_e2e(conf_dir=game_dir, allowed_image_roots=[image_dir])
+    r = inst.client.drive_swap("A", str(disk))
+    assert r.status_code == 200, f"Expected 200, got {r.status_code}: {r.text}"
 
 
 # -----------------------------------------------------------------------
@@ -123,7 +226,8 @@ def test_drive_swap_outside_roots(dosbox_e2e, tmp_path):
 
     inst = dosbox_e2e(conf_dir=game_dir)
     r = inst.client.drive_swap("A", str(outside_disk))
-    assert r.status_code == 400, f"Expected 400, got {r.status_code}: {r.text}"
+    assert_denied(r, "outside_whitelist")
+    assert_drive_unmounted(inst.client, "A")
 
 
 # -----------------------------------------------------------------------
@@ -140,7 +244,12 @@ def test_drive_swap_symlink_rejected(dosbox_e2e, tmp_path):
 
     inst = dosbox_e2e(conf_dir=game_dir)
     r = inst.client.drive_swap("A", str(link))
-    assert r.status_code == 400, f"Expected 400, got {r.status_code}: {r.text}"
+    assert_denied(r, "symlink_component")
+    assert_drive_unmounted(inst.client, "A")
+
+    # The image itself is fine: only the link is what gets it refused.
+    r = inst.client.drive_swap("A", str(real_disk))
+    assert r.json().get("error_code") != "symlink_component", r.text
 
 
 # -----------------------------------------------------------------------
@@ -149,13 +258,18 @@ def test_drive_swap_symlink_rejected(dosbox_e2e, tmp_path):
 
 @pytest.mark.skipif(not os.path.exists("/etc/passwd"), reason="/etc/passwd not available")
 def test_drive_swap_system_path_rejected(dosbox_e2e, tmp_path):
-    """Trying to mount /etc/passwd as a disk image must be rejected."""
+    """/etc/passwd is refused like any other path outside the image roots.
+
+    The system_path reason is only told for a path inside a root, see
+    test_drive_swap_outside_paths_are_indistinguishable.
+    """
     game_dir = tmp_path / "game"
     game_dir.mkdir()
 
     inst = dosbox_e2e(conf_dir=game_dir)
     r = inst.client.drive_swap("A", "/etc/passwd")
-    assert r.status_code == 400, f"Expected 400, got {r.status_code}: {r.text}"
+    assert_denied(r, "outside_whitelist")
+    assert "root:" not in r.text
 
 
 # -----------------------------------------------------------------------
@@ -174,7 +288,8 @@ def test_drive_swap_traversal_rejected(dosbox_e2e, tmp_path):
     inst = dosbox_e2e(conf_dir=game_dir)
     traversal = str(game_dir / ".." / "elsewhere" / "escape.img")
     r = inst.client.drive_swap("A", traversal)
-    assert r.status_code == 400, f"Expected 400, got {r.status_code}: {r.text}"
+    assert_denied(r, "outside_whitelist")
+    assert_drive_unmounted(inst.client, "A")
 
 
 # -----------------------------------------------------------------------
@@ -182,13 +297,13 @@ def test_drive_swap_traversal_rejected(dosbox_e2e, tmp_path):
 # -----------------------------------------------------------------------
 
 def test_drive_swap_nonexistent(dosbox_e2e, tmp_path):
-    """A path that does not exist is rejected."""
+    """A path inside the image roots that does not exist is rejected as such."""
     game_dir = tmp_path / "game"
     game_dir.mkdir()
 
     inst = dosbox_e2e(conf_dir=game_dir)
     r = inst.client.drive_swap("A", str(game_dir / "nope.img"))
-    assert r.status_code == 400, f"Expected 400, got {r.status_code}: {r.text}"
+    assert_denied(r, "does_not_resolve")
 
 
 # -----------------------------------------------------------------------
@@ -204,7 +319,8 @@ def test_drive_swap_junk_file_rejected(dosbox_e2e, tmp_path):
 
     inst = dosbox_e2e(conf_dir=game_dir)
     r = inst.client.drive_swap("A", str(junk))
-    assert r.status_code == 400, f"Expected 400, got {r.status_code}: {r.text}"
+    assert_denied(r, "not_a_disk_image")
+    assert_drive_unmounted(inst.client, "A")
 
 
 # -----------------------------------------------------------------------
@@ -220,7 +336,7 @@ def test_drive_swap_directory_rejected(dosbox_e2e, tmp_path):
 
     inst = dosbox_e2e(conf_dir=game_dir)
     r = inst.client.drive_swap("A", str(subdir))
-    assert r.status_code == 400, f"Expected 400, got {r.status_code}: {r.text}"
+    assert_denied(r, "not_regular_file")
 
 
 # -----------------------------------------------------------------------
@@ -228,15 +344,31 @@ def test_drive_swap_directory_rejected(dosbox_e2e, tmp_path):
 # -----------------------------------------------------------------------
 
 def test_drive_swap_no_path_echo(dosbox_e2e, tmp_path):
-    """Error responses must not echo the requested path back to the caller."""
+    """Error responses must not echo the requested path back to the caller.
+
+    Checked for a path outside the roots and for every refusal that is
+    told apart inside them, where the policy has looked the path up.
+    """
     game_dir = tmp_path / "game"
     game_dir.mkdir()
+    (game_dir / "a_directory").mkdir()
+    (game_dir / "junk.bin").write_text("not a disk image\n")
+    write_floppy_image(game_dir / "real.img")
+    (game_dir / "link.img").symlink_to(game_dir / "real.img")
 
     inst = dosbox_e2e(conf_dir=game_dir)
-    hostile = "/etc/shadow"
-    r = inst.client.drive_swap("A", hostile)
-    assert r.status_code in (400, 403)
-    assert hostile not in r.text, f"Error response echoed hostile path: {r.text}"
+    cases = {
+        "/etc/shadow": "outside_whitelist",
+        str(game_dir / "no_such.img"): "does_not_resolve",
+        str(game_dir / "a_directory"): "not_regular_file",
+        str(game_dir / "junk.bin"): "not_a_disk_image",
+        str(game_dir / "link.img"): "symlink_component",
+    }
+    for hostile, error_code in cases.items():
+        r = inst.client.drive_swap("A", hostile)
+        assert_denied(r, error_code)
+        assert hostile not in r.text, f"Error response echoed the path: {r.text}"
+        assert str(game_dir) not in r.text, f"Error response echoed the root: {r.text}"
 
 
 # -----------------------------------------------------------------------
@@ -251,7 +383,7 @@ def test_drive_swap_invalid_drive_letter(dosbox_e2e, tmp_path):
 
     inst = dosbox_e2e(conf_dir=game_dir)
     r = inst.client.drive_swap("1", str(disk))
-    assert r.status_code == 400
+    assert_denied(r, "invalid_drive_letter")
 
 
 def test_drive_swap_empty_drive(dosbox_e2e, tmp_path):
@@ -262,7 +394,7 @@ def test_drive_swap_empty_drive(dosbox_e2e, tmp_path):
 
     inst = dosbox_e2e(conf_dir=game_dir)
     r = inst.client.drive_swap("", str(disk))
-    assert r.status_code == 400
+    assert_denied(r, "invalid_drive_letter")
 
 
 def test_drive_swap_virtual_drive_refused(dosbox_e2e, tmp_path):
@@ -334,8 +466,7 @@ def test_drive_swap_rejected_after_lock(dosbox_e2e, tmp_path):
 
     # Now try to swap
     r = inst.client.drive_swap("A", str(disk))
-    assert r.status_code == 403, f"Expected 403 after lock, got {r.status_code}: {r.text}"
-    assert "locked" in r.json().get("error", "").lower()
+    assert_denied(r, "mount_locked", status=403)
 
 
 # -----------------------------------------------------------------------
@@ -375,7 +506,8 @@ def test_drive_swap_symlink_in_parent_rejected(dosbox_e2e, tmp_path):
 
     inst = dosbox_e2e(conf_dir=game_dir)
     r = inst.client.drive_swap("A", str(link_subdir / "disk.img"))
-    assert r.status_code == 400, f"Expected 400, got {r.status_code}: {r.text}"
+    assert_denied(r, "symlink_component")
+    assert_drive_unmounted(inst.client, "A")
 
 
 # -----------------------------------------------------------------------
@@ -383,13 +515,20 @@ def test_drive_swap_symlink_in_parent_rejected(dosbox_e2e, tmp_path):
 # -----------------------------------------------------------------------
 
 def test_drive_swap_null_byte_rejected(dosbox_e2e, tmp_path):
-    """A path with embedded null bytes must not reach the filesystem."""
+    """A path with embedded null bytes must not reach the filesystem.
+
+    The OS would stop at the NUL, so the part in front of it names a
+    real image inside the root: cut short, the swap would go through.
+    """
     game_dir = tmp_path / "game"
     game_dir.mkdir()
+    disk = create_fat12_floppy(game_dir / "disk.img")
 
     inst = dosbox_e2e(conf_dir=game_dir)
-    r = inst.client.drive_swap("A", "/tmp/safe.img\x00/etc/passwd")
-    assert r.status_code == 400
+    for path in (f"{disk}\x00/etc/passwd", f"{disk}\x00", "/tmp/safe.img\x00/etc/passwd"):
+        r = inst.client.drive_swap("A", path)
+        assert_denied(r, "outside_whitelist")
+    assert_drive_unmounted(inst.client, "A")
 
 
 # -----------------------------------------------------------------------
@@ -402,24 +541,39 @@ def test_drive_swap_very_long_path(dosbox_e2e, tmp_path):
     game_dir.mkdir()
 
     inst = dosbox_e2e(conf_dir=game_dir)
-    long_path = "/tmp/" + "A" * 8192 + ".img"
-    r = inst.client.drive_swap("A", long_path)
-    assert r.status_code in (400, 403, 413, 414)
+    for long_path in ("/tmp/" + "A" * 8192 + ".img",
+                      str(game_dir / ("A" * 8192 + ".img"))):
+        r = inst.client.drive_swap("A", long_path)
+        assert_denied(r, "outside_whitelist")
+    assert inst.client.status().status_code == 200
 
 
 # -----------------------------------------------------------------------
 # Drive swap: device paths (Linux)
 # -----------------------------------------------------------------------
 
-@pytest.mark.skipif(not os.path.exists("/dev/null"), reason="not Linux")
+@pytest.mark.skipif(not os.path.exists("/dev/null"), reason="no /dev/null")
 def test_drive_swap_dev_null_rejected(dosbox_e2e, tmp_path):
-    """/dev/null is not a regular file and must be rejected."""
+    """/dev/null lies outside the image roots and is refused as that."""
     game_dir = tmp_path / "game"
     game_dir.mkdir()
 
     inst = dosbox_e2e(conf_dir=game_dir)
     r = inst.client.drive_swap("A", "/dev/null")
-    assert r.status_code == 400
+    assert_denied(r, "outside_whitelist")
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="no FIFOs on this platform")
+def test_drive_swap_special_file_inside_root_rejected(dosbox_e2e, tmp_path):
+    """A FIFO inside the image root is not a regular file."""
+    game_dir = tmp_path / "game"
+    game_dir.mkdir()
+    fifo = game_dir / "pipe.img"
+    os.mkfifo(fifo)
+
+    inst = dosbox_e2e(conf_dir=game_dir)
+    r = inst.client.drive_swap("A", str(fifo))
+    assert_denied(r, "not_regular_file")
 
 
 @pytest.mark.skipif(not os.path.exists("/dev/sda"), reason="/dev/sda not available")
@@ -430,7 +584,7 @@ def test_drive_swap_block_device_rejected(dosbox_e2e, tmp_path):
 
     inst = dosbox_e2e(conf_dir=game_dir)
     r = inst.client.drive_swap("A", "/dev/sda")
-    assert r.status_code == 400
+    assert_denied(r, "outside_whitelist")
 
 
 # -----------------------------------------------------------------------
@@ -440,13 +594,13 @@ def test_drive_swap_block_device_rejected(dosbox_e2e, tmp_path):
 @pytest.mark.skipif(not os.path.exists("/proc/self/environ"),
                     reason="/proc not available")
 def test_drive_swap_proc_rejected(dosbox_e2e, tmp_path):
-    """/proc paths are system paths and must be rejected."""
+    """/proc lies outside the image roots and is refused as that."""
     game_dir = tmp_path / "game"
     game_dir.mkdir()
 
     inst = dosbox_e2e(conf_dir=game_dir)
     r = inst.client.drive_swap("A", "/proc/self/environ")
-    assert r.status_code == 400
+    assert_denied(r, "outside_whitelist")
 
 
 # -----------------------------------------------------------------------
@@ -460,11 +614,8 @@ def test_drive_swap_missing_fields(dosbox_e2e, tmp_path):
 
     inst = dosbox_e2e(conf_dir=game_dir)
 
-    r = inst.client.drive_swap_raw('{"drive": "A"}')
-    assert r.status_code == 400
-
-    r = inst.client.drive_swap_raw('{"image": "/tmp/x.img"}')
-    assert r.status_code == 400
+    assert_denied(inst.client.drive_swap_raw('{"drive": "A"}'), "missing_field")
+    assert_denied(inst.client.drive_swap_raw('{"image": "/tmp/x.img"}'), "missing_field")
 
 
 def test_drive_swap_malformed_json(dosbox_e2e, tmp_path):
@@ -473,8 +624,7 @@ def test_drive_swap_malformed_json(dosbox_e2e, tmp_path):
     game_dir.mkdir()
 
     inst = dosbox_e2e(conf_dir=game_dir)
-    r = inst.client.drive_swap_raw("{not valid json")
-    assert r.status_code in (400, 500)
+    assert_denied(inst.client.drive_swap_raw("{not valid json"), "malformed_body")
 
     # Server should still be responsive
     r2 = inst.client.status()
@@ -503,6 +653,10 @@ def test_drive_mount_valid_directory(dosbox_e2e, tmp_path):
     assert entry["mounted"] is True
     assert entry["type"] == "local"
     assert entry["read_only"] is False
+    assert Path(entry["info"]) == data_dir.resolve()
+
+    # Listed is not yet mounted: the guest has to see the file.
+    type_and_wait_for(inst.client, "dir w:", "FILE")
 
 
 def test_drive_mount_readonly_and_label(dosbox_e2e, tmp_path):
@@ -535,7 +689,26 @@ def test_drive_mount_outside_allowed_bases_rejected(dosbox_e2e, tmp_path):
 
 
 def test_drive_mount_symlink_rejected(dosbox_e2e, tmp_path):
-    """A symlink to an allowed directory must still be rejected."""
+    """A symlink inside an allowed base to a directory inside it is rejected."""
+    game_dir = tmp_path / "game"
+    game_dir.mkdir()
+    data_dir = tmp_path / "data"
+    real_dir = data_dir / "real"
+    real_dir.mkdir(parents=True)
+    link = data_dir / "link"
+    link.symlink_to(real_dir)
+
+    inst = dosbox_e2e(conf_dir=game_dir, allowed_bases=[data_dir])
+    assert_denied(inst.client.drive_mount("W", str(link)), "symlink_component")
+    assert_denied(inst.client.drive_mount("W", str(link / ".")), "symlink_component")
+    assert_drive_unmounted(inst.client, "W")
+
+    # The directory behind the link is fine when named directly.
+    assert inst.client.drive_mount("W", str(real_dir)).status_code == 200
+
+
+def test_drive_mount_symlink_from_outside_rejected(dosbox_e2e, tmp_path):
+    """A symlink outside the bases gets the outside answer, target or not."""
     game_dir = tmp_path / "game"
     game_dir.mkdir()
     data_dir = tmp_path / "data"
@@ -544,19 +717,19 @@ def test_drive_mount_symlink_rejected(dosbox_e2e, tmp_path):
     link.symlink_to(data_dir)
 
     inst = dosbox_e2e(conf_dir=game_dir, allowed_bases=[data_dir])
-    r = inst.client.drive_mount("W", str(link))
-    assert r.status_code == 400, f"Expected 400, got {r.status_code}: {r.text}"
+    assert_denied(inst.client.drive_mount("W", str(link)), "outside_whitelist")
+    assert_drive_unmounted(inst.client, "W")
 
 
 @pytest.mark.skipif(not os.path.exists("/etc"), reason="/etc not available")
 def test_drive_mount_system_path_rejected(dosbox_e2e, tmp_path):
-    """Trying to mount a system directory must be rejected."""
+    """A system directory is refused like any other path outside the bases."""
     game_dir = tmp_path / "game"
     game_dir.mkdir()
 
     inst = dosbox_e2e(conf_dir=game_dir)
-    r = inst.client.drive_mount("W", "/etc")
-    assert r.status_code == 400, f"Expected 400, got {r.status_code}: {r.text}"
+    assert_denied(inst.client.drive_mount("W", "/etc"), "outside_whitelist")
+    assert_drive_unmounted(inst.client, "W")
 
 
 def test_drive_mount_file_rejected(dosbox_e2e, tmp_path):
@@ -639,7 +812,7 @@ def test_drive_mount_invalid_drive_letter(dosbox_e2e, tmp_path):
 
     inst = dosbox_e2e(conf_dir=game_dir, allowed_bases=[data_dir])
     r = inst.client.drive_mount("1", str(data_dir))
-    assert r.status_code == 400
+    assert_denied(r, "invalid_drive_letter")
 
 
 def test_drive_mount_missing_fields(dosbox_e2e, tmp_path):
@@ -649,11 +822,8 @@ def test_drive_mount_missing_fields(dosbox_e2e, tmp_path):
 
     inst = dosbox_e2e(conf_dir=game_dir)
 
-    r = inst.client.drive_mount_raw('{"drive": "W"}')
-    assert r.status_code == 400
-
-    r = inst.client.drive_mount_raw('{"path": "/tmp"}')
-    assert r.status_code == 400
+    assert_denied(inst.client.drive_mount_raw('{"drive": "W"}'), "missing_field")
+    assert_denied(inst.client.drive_mount_raw('{"path": "/tmp"}'), "missing_field")
 
 
 def test_drive_mount_malformed_json(dosbox_e2e, tmp_path):
@@ -662,8 +832,7 @@ def test_drive_mount_malformed_json(dosbox_e2e, tmp_path):
     game_dir.mkdir()
 
     inst = dosbox_e2e(conf_dir=game_dir)
-    r = inst.client.drive_mount_raw("{not valid json")
-    assert r.status_code in (400, 500)
+    assert_denied(inst.client.drive_mount_raw("{not valid json"), "malformed_body")
 
     # Server should still be responsive
     r2 = inst.client.status()
@@ -809,6 +978,9 @@ def test_drive_letter_must_be_a_single_letter(dosbox_e2e, tmp_path, drive):
     disk = write_floppy_image(game_dir / "disk.img")
 
     inst = dosbox_e2e(conf_dir=game_dir, allowed_bases=[data_dir])
+    # The startup autoexec mounts Y: and must be through before the
+    # drive list is taken as the reference.
+    inst.client.wait_shell()
     before = inst.client.drive_list().json()
 
     r = inst.client.drive_mount(drive, str(data_dir))

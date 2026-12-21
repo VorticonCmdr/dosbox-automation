@@ -12,6 +12,8 @@ Usage:
     python3 tests/run-e2e.py --category api   # API contract tests only
     python3 tests/run-e2e.py --category lua   # Lua endpoint + function tests
     python3 tests/run-e2e.py --category e2e   # E2E installer tests only
+    python3 tests/run-e2e.py -c api -c mount  # several categories in one run
+    python3 tests/run-e2e.py --exclude e2e    # everything but one category
     python3 tests/run-e2e.py --test doom-shareware  # single E2E test by slug
     python3 tests/run-e2e.py --list           # list available tests and status
     python3 tests/run-e2e.py --list-games     # list game manifests and disk availability
@@ -101,6 +103,24 @@ def existing_files(files):
     return [f for f in files if (TESTS_DIR / f).exists()]
 
 
+def select_categories(wanted, excluded):
+    """Category names to run, in table order: wanted (or all) minus excluded."""
+    if not wanted or "all" in wanted:
+        wanted = list(CATEGORIES)
+    return [
+        name for name in CATEGORIES
+        if name in wanted and name not in excluded
+    ]
+
+
+def uncategorised_files():
+    """Test files in the directory that no category names."""
+    listed = {f for _description, files in CATEGORIES.values() for f in files}
+    return sorted(
+        p.name for p in TESTS_DIR.glob("test_*.py") if p.name not in listed
+    )
+
+
 def list_games():
     if not DISKS_DIR.exists():
         print("No game manifests found.")
@@ -136,6 +156,8 @@ def list_tests():
         for f in files:
             status = "exists" if (TESTS_DIR / f).exists() else "missing"
             print(f"  {f:40s} [{status}]")
+    for f in uncategorised_files():
+        print(f"in no category: {f}")
 
 
 def main():
@@ -146,9 +168,16 @@ def main():
     )
     parser.add_argument(
         "--category", "-c",
+        action="append",
         choices=list(CATEGORIES.keys()) + ["all"],
-        default="all",
-        help="test category to run (default: all)",
+        help="test category to run, may be given more than once (default: all)",
+    )
+    parser.add_argument(
+        "--exclude", "-x",
+        action="append",
+        default=[],
+        choices=list(CATEGORIES.keys()),
+        help="category to leave out, may be given more than once",
     )
     parser.add_argument(
         "--test", "-t",
@@ -181,23 +210,29 @@ def main():
     cmd = [sys.executable, "-m", "pytest"]
     if args.verbose:
         cmd.append("-v")
-    cmd.append("--tb=short")
+    # -rs lists every skipped test with its reason, so a run that
+    # skipped what it was meant to cover does not look like a pass.
+    cmd.extend(["--tb=short", "-rs"])
 
     # pytest collects the whole directory when it gets no file arguments,
     # so a selection that matches no file must not reach it.
     if args.test:
         selected = existing_files(["test_e2e_installs.py"])
         wanted = "--test"
-    elif args.category == "all":
-        selected = [
-            f
-            for _description, files in CATEGORIES.values()
-            for f in existing_files(files)
-        ]
-        wanted = "any category"
     else:
-        selected = existing_files(CATEGORIES[args.category][1])
-        wanted = f"category '{args.category}'"
+        # A run of everything that leaves a file out without saying so
+        # is how a test file ends up never run. Selected runs go ahead.
+        stray = uncategorised_files()
+        if stray and (not args.category or "all" in args.category):
+            sys.exit(
+                "run-e2e: in no category, add to CATEGORIES in "
+                f"{Path(__file__).name}: {', '.join(stray)}"
+            )
+        names = select_categories(args.category, args.exclude)
+        selected = [
+            f for name in names for f in existing_files(CATEGORIES[name][1])
+        ]
+        wanted = "categories " + ", ".join(names) if names else "no category"
 
     if not selected:
         sys.exit(

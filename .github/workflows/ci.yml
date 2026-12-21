@@ -111,28 +111,30 @@ jobs:
       - name: Select live engine binary
         if: runner.os == 'Linux'
         run: |
+          # The installer tests need game disks that are not in the
+          # repository. The debug tests skip themselves on an engine
+          # built without the debugger, so that job leaves them out
+          # instead of reporting them as skipped.
+          excluded="--exclude e2e"
           case '${{ matrix.conf.name }}' in
-            'Debug build, GCC') engine="$GITHUB_WORKSPACE/build/debug-linux/dosbox" ;;
+            'Debug build, GCC')
+              engine="$GITHUB_WORKSPACE/build/debug-linux/dosbox"
+              excluded="$excluded --exclude debug"
+              ;;
             'Debugger build, GCC') engine="$GITHUB_WORKSPACE/build/debug-linux/dosbox_with_debugger" ;;
             'Heavy debugger build, GCC') engine="$GITHUB_WORKSPACE/build/debug-linux-heavy/dosbox_with_debugger" ;;
           esac
           test -x "$engine"
           echo "DOSBOX_BIN=$engine" >> "$GITHUB_ENV"
+          echo "E2E_EXCLUDED=$excluded" >> "$GITHUB_ENV"
 
       - name: Run live HTTP integration tests
         if: runner.os == 'Linux'
         run: |
           python -m pip install -r tests/integration/requirements.txt
-          python -m pytest -q --tb=short \
-            tests/integration/test_api_contract.py \
-            tests/integration/test_webserver_require_auth.py \
-            tests/integration/test_token_provisioning.py \
-            tests/integration/test_mount_policy.py \
-            tests/integration/test_traversal_contract.py \
-            tests/integration/test_openapi_docs.py \
-            tests/integration/test_lua_api.py \
-            tests/integration/test_lua_functions.py \
-            tests/integration/test_capture_api.py
+          # Every category of tests/run-e2e.py but the excluded ones, so
+          # a test file added to a category runs here without an edit.
+          python tests/run-e2e.py $E2E_EXCLUDED
 
       - name: Check out compatible MCP bridge
         if: matrix.conf.name == 'Heavy debugger build, GCC'
