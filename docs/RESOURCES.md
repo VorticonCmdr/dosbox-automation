@@ -10,11 +10,14 @@ directory has to come along.
 
 ## Lookup order
 
-At startup the executable checks these locations for a `resources`
-directory, first hit wins (see `get_resource_parent_paths()` in
+A resource is looked up by its path below the `resources` directory
+(`drives/y`, `translations/...`). A name that already exists as given,
+absolute or relative to the working directory, is used as is. Otherwise
+these parent directories are tried, first hit wins (see
+`collect_resource_parent_paths()` and `get_resource_path()` in
 `src/misc/support.cpp`):
 
-1. The current working directory: `./resources`.
+1. The current working directory itself, then `./resources`.
 2. Next to the executable: `<exe-dir>/resources`, then one level up,
    `<exe-dir>/../resources` (the "one up" variant is what lets unit
    tests find resources from the build tree). On macOS the bundle
@@ -36,6 +39,12 @@ development and a trap during packaging tests. A release binary or
 AppImage started from a source checkout will silently use the checkout's
 `resources` instead of its own. When validating a package, run it from a
 neutral directory.
+
+The web pages are the exception. The `webserver` directory (landing page,
+API explorer, control panel, debugger) is found with
+`get_installed_resource_path()`, which skips item 1 and starts at item 2.
+A `webserver` or `resources/webserver` directory in the working directory
+is never served.
 
 ## Packaging
 

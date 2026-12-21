@@ -238,6 +238,7 @@ dosbox --set webserver_enabled=true
 #    (a short preview goes to the log too)
 
 # 3. every request needs the token, except the doc pages and /hello
+#    (unless webserver_require_auth=false, loopback binds only)
 curl -H "Authorization: Bearer &lt;token&gt;" http://localhost:8386/api/v1/status
 
 # 4. or just open a browser: no token needed to *load* these
@@ -259,9 +260,10 @@ curl -H "Authorization: Bearer &lt;token&gt;" http://localhost:8386/api/v1/statu
             <div class="table-scroll"><table>
                 <tr><th>Setting</th><th>Default</th><th>Description</th></tr>
                 <tr><td class="mono">webserver_enabled</td><td class="mono">false</td><td>Enable the HTTP REST API.</td></tr>
-                <tr><td class="mono">webserver_bind_address</td><td class="mono">127.0.0.1</td><td>IP to bind to. Binding to <code>0.0.0.0</code>/<code>::</code> also requires <code>webserver_allow_remote</code>.</td></tr>
+                <tr><td class="mono">webserver_bind_address</td><td class="mono">127.0.0.1</td><td>IP to bind to. Binding to anything other than <code>127.0.0.1</code>, <code>::1</code> or <code>localhost</code> also requires <code>webserver_allow_remote</code>.</td></tr>
                 <tr><td class="mono">webserver_port</td><td class="mono">8386</td><td>TCP port.</td></tr>
                 <tr><td class="mono">webserver_allow_remote</td><td class="mono">false</td><td>Allow binding to a non-localhost address, exposing the API to the network.</td></tr>
+                <tr><td class="mono">webserver_require_auth</td><td class="mono">true</td><td>Require a bearer token on every request. Set <code>false</code> to turn authentication off for local development; the server then refuses to start unless bound to a loopback address with <code>webserver_allow_remote=false</code>.</td></tr>
                 <tr><td class="mono">webserver_token_file</td><td class="mono">true</td><td>Write the full bearer token to a <code>0600</code> file in the config dir (removed on clean shutdown). Set <code>false</code> to rely on the <code>DOSBOX_API_TOKEN</code> environment variable instead.</td></tr>
                 <tr><td class="mono">webserver_token_scopes</td><td class="mono">unrestricted</td><td>Comma-separated scope list restricting what the token can do: <code>read</code>, <code>write</code>, <code>input</code>, <code>script</code>, <code>media</code>, <code>debug</code>, <code>control</code>. <code>POST /api/v1/wait</code> also needs the scope of what it waits on (<code>media</code> for text and screen_change, <code>input</code> for replay_done, <code>debug</code> for stopped, <code>script</code> for script_done), and <code>POST /api/v1/batch</code> also needs <code>read</code> when an op returns data. Also gates what a running Lua script may do.</td></tr>
                 <tr><td class="mono">webserver_osd</td><td class="mono">true</td><td>Show on-screen indicators while automation is driving the machine.</td></tr>
@@ -298,7 +300,7 @@ curl -H "Authorization: Bearer &lt;token&gt;" http://localhost:8386/api/v1/statu
     <section id="rest-api">
         <h2>REST API</h2>
         <p class="section-intro">
-            All 78 operations across 68 routes, extracted straight from
+            All 79 operations across 69 routes, extracted straight from
             <code>resources/webserver/openapi.json</code> and the route table in
             <code>src/webserver/webserver.cpp</code> &mdash; this list can't drift from the
             binary. The full interactive spec is at <code>/api.html</code> once the server is
@@ -362,15 +364,27 @@ curl -H "Authorization: Bearer &lt;token&gt;" http://localhost:8386/api/v1/statu
 
 function renderEndpoints(rows) {
     const tbody = document.getElementById('api-tbody');
-    tbody.innerHTML = '';
+    tbody.replaceChildren();
+    const cell = (tr, text, cell_class, span_class) => {
+        const td = document.createElement('td');
+        if (cell_class) td.className = cell_class;
+        if (span_class) {
+            const span = document.createElement('span');
+            span.className = span_class;
+            span.textContent = text;
+            td.appendChild(span);
+        } else {
+            td.textContent = text;
+        }
+        tr.appendChild(td);
+    };
     for (const [method, path, tag, summary, scope] of rows) {
         const tr = document.createElement('tr');
-        tr.innerHTML =
-            '<td><span class="badge badge-' + method.toLowerCase() + '">' + method + '</span></td>' +
-            '<td class="mono">' + path + '</td>' +
-            '<td><span class="tag-chip">' + tag + '</span></td>' +
-            '<td>' + summary + '</td>' +
-            '<td><span class="badge badge-' + scope + '">' + scope + '</span></td>';
+        cell(tr, method, '', 'badge badge-' + method.toLowerCase());
+        cell(tr, path, 'mono');
+        cell(tr, tag, '', 'tag-chip');
+        cell(tr, summary);
+        cell(tr, scope, '', 'badge badge-' + scope);
         tbody.appendChild(tr);
     }
     document.getElementById('api-count').textContent = rows.length + ' of ' + ENDPOINTS.length;

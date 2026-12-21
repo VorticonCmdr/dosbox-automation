@@ -27,7 +27,9 @@ if [ "$#" -lt 1 ]; then
     exit 0
 fi
 
-ROOT=$(git rev-parse --show-toplevel)
+# The checkout this script lives in, so it also works when called from
+# another directory.
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd) || exit 1
 
 VERSION=$(
     grep "project(dosbox-automation" -A 2 "$ROOT/CMakeLists.txt" \
@@ -51,7 +53,7 @@ if [ -z "$VERSION" ]; then
     exit 1
 fi
 
-GIT_HASH=$(git rev-parse --short=5 HEAD)
+GIT_HASH=$(git -C "$ROOT" rev-parse --short=5 HEAD)
 
 case $1 in
     version)          echo "$VERSION$SUFFIX" ;;

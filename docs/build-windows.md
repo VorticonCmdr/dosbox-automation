@@ -18,7 +18,7 @@ Windows builds can be created using CMake and Visual Studio:
     - Select "C++ Clang tools for Windows" in the Visual Studio installer
 
 2. Install/configure vcpkg.
-    - Recent versions of Visual Studio already include it[^1], but it needs to
+    - Recent versions of Visual Studio already include it, but it needs to
       be initialized. Open a Visual Studio Developer Command Prompt and run the
       following command:
 
@@ -38,13 +38,6 @@ you build a binary optimized for gaming.
 
 ## Build using Visual Studio with CMake
 
-### Prerequisites
-
-- Python 3 with pip (only needed if you want to build the
-  [offline documentation](#offline-documentation)). Download the installer from
-  <https://www.python.org/downloads/> and make sure to check **"Add Python to
-  PATH"** during installation.
-
 ### Importing the CMake project
 
 1. Remove any existing dosbox-automation projects from Visual Studio.
@@ -61,8 +54,10 @@ you build a binary optimized for gaming.
    configurations in the second dropdown below the menu bar, next to **Local
    Machine**.
 
-5. Select either the **debug-windows** or **release-windows** configuration,
-   then select **Build / Build All** or press **F7** to build the project.
+5. Select either the **debug-windows-vs2022** or **release-windows-vs2022**
+   configuration (the plain **debug-windows** and **release-windows** presets
+   use the Visual Studio 2026 generator), then select **Build / Build All**
+   or press **F7** to build the project.
    You'll need to do this twice for the first time, and probably after
    changing the CMakeList.txt files.
 

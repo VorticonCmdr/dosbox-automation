@@ -44,20 +44,27 @@ webserver an attack surface by design. The short version:
   exists: mode 0600 on POSIX, the directory's ACL on Windows. It is written
   under a unique temporary name that must not exist yet, never through a
   symlink, and renamed into place. On exit the file is only removed if it
-  still holds this instance's token.
+  still holds this instance's token. A temporary file left behind by an
+  instance that died between the write and the rename holds a whole token,
+  so the next start removes such leftovers: regular files of that name
+  pattern, owned by the same user, last written at least a minute ago.
 - A token can be limited with `webserver_token_scopes` (`read`, `write`,
   `input`, `script`, `media`, `debug`, `control`; unset means no
   restriction). A route needs one scope, and a request without it gets 403
-  `insufficient_scope`. Two routes need a second scope that depends on the
-  request, because the answer gives away the same data another route
+  `insufficient_scope`. Three routes need a second scope that depends on
+  the request, because the answer gives away the same data another route
   guards. `POST /api/v1/wait` (read) also needs the scope of what it waits
   on: `media` for `text` and `screen_change`, `input` for `replay_done`,
   `debug` for `stopped`, `script` for `script_done`. So a read-only token
   cannot use a wait to probe the screen for text. `frames`, `memory` and
   `program` waits need nothing beyond `read`. `POST /api/v1/batch` (write)
   also needs `read` when it contains an op that returns data (`mem_read`,
-  `mem_cas`, `cpu_read`, `port_read`). A running Lua script is held to the
-  same grant.
+  `mem_cas`, `cpu_read`, `port_read`), or a `mem_write` whose segment is a
+  register name: its result carries the resolved address and with it the
+  register's base. `PUT /api/v1/memory/...` (write) also needs `read` when
+  it sends `If-Match` (a compare tells what is in memory, and the 412
+  carries the bytes) or addresses through a segment register name. A
+  running Lua script is held to the same grant.
 - The documentation pages (landing page, API explorer, `openapi.json`, the
   Swagger UI assets) are served without a token, but only when the file
   comes from the bundled resource directory. That directory is looked up
@@ -75,6 +82,12 @@ webserver an attack surface by design. The short version:
   other than `127.0.0.1`, `::1`, or `localhost` needs `webserver_allow_remote=true`
   (stricter than upstream, which only special-cases `0.0.0.0`/`::`).
   Request bodies are capped.
+- A connection can't hold a worker for as long as it likes. On top of the
+  5 s timeout on each single read and write, a request has 30 s of socket
+  wait in total to arrive and a response 60 s to be taken; after that the
+  connection is closed. At shutdown no further request is read, responses
+  already on their way out get 500 ms, and whatever is still connected
+  then is cut, so a stalled client can't keep the emulator from exiting.
 - The `Host` header is checked against DNS rebinding. It must be sent
   exactly once, be a plain `host[:port]`, and name the bind address or, on a
   loopback bind, `localhost` (a `localhost` bind also takes `127.0.0.1` and
@@ -119,8 +132,26 @@ webserver an attack surface by design. The short version:
   restart. Whitelists are read from the primary config only, so a bundled
   game config cannot widen them.
 - Lua scripts run sandboxed: no filesystem or process access, bytecode
-  rejected, dangerous globals removed, instruction and pattern-complexity
-  limits against runaway scripts.
+  rejected. The standard library is an allowlist: a function that isn't
+  on it doesn't exist for the script, whatever a later Lua version adds
+  (no `load`, `require`, `getmetatable`, `setmetatable`, raw accessors,
+  `collectgarbage` or `string.dump`; `os`, `io`, `debug` and `package`
+  aren't opened). Runaway scripts are stopped by an instruction limit, a
+  wall-clock limit and a memory cap. Library functions are charged
+  against the instruction limit by the work they do, and the ones whose
+  cost can't be bounded that way are refused above a size: pattern
+  matching is measured against the actual subject and capped at 2^24
+  steps per call, and `string.rep`, `string.format`, `table.sort`,
+  `table.move`, single strings (2 MiB) and the string arguments of one
+  call (8 MiB) have caps of their own. A limit error can't be caught
+  with `pcall`. A script that takes more than 250 ms to compile is
+  refused, and loads and starts that kept the emulation thread busy are
+  followed by a pause several times as long (up to 2 s), so neither can
+  be repeated in a loop to stall the emulator. The string hash is seeded
+  randomly per load unless the load passes a seed, so a script can't
+  prepare colliding keys. Keys a script holds down and overlays it shows
+  without a duration are taken back when it ends. Debug logs are pruned
+  to 16 files and 64 MB.
 
 If a security fix changes any of this, this file and the manual page above
 are updated together with the fix.

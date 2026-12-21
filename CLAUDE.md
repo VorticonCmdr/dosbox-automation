@@ -61,6 +61,8 @@ python3 tests/run-e2e.py --category lua        # Lua REST endpoint + function te
 python3 tests/run-e2e.py --category capture    # ZMBV capture endpoint tests
 python3 tests/run-e2e.py --category debug      # headless debugger run control and debug/call
 python3 tests/run-e2e.py --category e2e        # manifest-driven installer automation
+python3 tests/run-e2e.py -c api -c mount       # several categories in one run
+python3 tests/run-e2e.py --exclude e2e         # everything but one category (what CI runs)
 python3 tests/run-e2e.py --list                # list available tests
 python3 tests/run-e2e.py --list-games          # list game manifests / disk availability
 ```
@@ -156,9 +158,10 @@ The user manual and website live in upstream's separate repository
 (dosbox-automation.org) and don't cover this fork's own additions. This repo
 only carries developer docs under `docs/`.
 If a change alters user-visible behavior, a config setting, an API route, or a
-Lua function, flag it in the PR description so the manual gets updated —
-config/API/Lua tables in this file (if added later) and the manual's setting
-descriptions are copied verbatim from code comments/help text.
+Lua function, flag it in the PR description so the manual gets updated. The
+manual's setting descriptions are copied verbatim from code comments/help
+text. Changes to this fork's own API routes also go into
+`resources/webserver/openapi.json` and `docs/endpoints-data.js`.
 
 ## Commit and versioning conventions
 

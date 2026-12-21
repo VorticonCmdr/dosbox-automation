@@ -1880,7 +1880,13 @@ is right. Protocol 1.16.
   or `page_not_present`. Batch `cpu_write` reports `register_rejected` or
   `page_not_present` per op, with `message`.
 - **Batch scope (4.7).** `mem_cas` counts as a read: its conflict answer
-  carries the bytes found, so a batch with one needs `read` too.
+  carries the bytes found, so a batch with one needs `read` too. So does a
+  `mem_write` whose segment is a register name, since its result carries
+  the resolved address.
+- **Memory write scope (4.7).** `PUT /memory/...` needs `read` on top of
+  `write` when it sends `If-Match` or addresses through a segment register
+  name; 403 `insufficient_scope` otherwise. Its 200 and 412 bodies are
+  `{memory: {addr}}` and `{memory: {addr, data}}`.
 - **Wait scope (1.8, 4.7).** `POST /wait` also needs the scope of what it
   waits on: `media` for `text`/`screen_change`, `input` for `replay_done`,
   `debug` for `stopped`, `script` for `script_done`.
@@ -1889,8 +1895,16 @@ is right. Protocol 1.16.
   anything outside the allowed roots (400 on the two POSTs, 403 on the
   browser), including nonexistent paths, files, and paths that reach a root
   only through a symlinked alias. `drive/mount` has 400 `path_too_long`
-  (resolved directory over 511 bytes). `drive` is one letter with an
+  (resolved directory, trailing separator included, over 431 bytes: 511
+  less a full DOS path of 80). `drive` is one letter with an
   optional colon; "CDROM" is no longer taken for C.
+  `mount/directories?path=` with an empty value is a 403 like any other
+  path outside the bases; the bases are listed only when the parameter is
+  absent.
+- **Directory mounts (2.11).** An API directory mount reports MOUNT's
+  default disk to the guest (about 500 MB, 250 MB free) where it used to
+  report zeros, and A:/B: get the floppy media byte. A file the guest has
+  open on a directory mount that gets replaced keeps working.
 - **`page_not_present` on DOS structure routes (2.10, 2.11).** `drive/mount`,
   `drive/swap`, `memory/allocate` (CONV/UMA), `memory/free` (DOS blocks),
   `memory/allocations` and `dos/internals` answer 409 while the guest has
@@ -1909,13 +1923,90 @@ is right. Protocol 1.16.
 - **`scale` (3.3).** It is a divisor (box-filter downscale), which is what
   3.3 built; the spec used to call it an upscale factor.
 - **script/load rate limit (3.5).** One accepted load per 2 s. A load the
-  engine refuses with 400 (compile error) can be retried after 100 ms.
+  engine refuses with 400 (compile error) can be retried after 100 ms, or
+  later when the compile was slow: the pause is nine times the compile
+  time, 2 s at most. A compile that takes over 250 ms is itself a 400.
+  `script/start` can answer 429 with `Retry-After` when the start before
+  it kept the emulation thread busy (same rule, 5 ms and up).
   Debug log names can carry an ordinal after the timestamp
   (`lua-debug-<ts>.2-<name>.log`) when two logs open in the same second.
 - **`is_shell`.** True only while a shell waits at its prompt, not during
   startup, batch files or a running program.
+- **Lua sandbox (3.5).** What a script sees changed:
+  - Only allowlisted library functions exist (base, string, table, math,
+    coroutine, utf8). Gone: `load`, `loadfile`, `dofile`, `require`,
+    `getmetatable`, `setmetatable`, `rawget`/`rawset`/`rawequal`/`rawlen`,
+    `collectgarbage`, `string.dump`. `os`, `io`, `debug` and `package`
+    are not opened.
+  - `print` writes to the script log like `dosbox.log` (a `LUA:` line in
+    the emulator log, cut at 1024 bytes, plus the debug log).
+  - Library calls are charged against the instruction limit by their work,
+    and some raise an error above a per-call cap: `arguments too long`
+    (8 MiB of string arguments), `string.rep: result too long` (2 MiB or
+    2097152 repetitions), `string.format: too many arguments` (1024),
+    `pattern too complex for this subject` (2^24 matching steps in one
+    find/match/gsub/gmatch step, measured on the real subject, so the
+    usual trim patterns pass on a screen of text), `table.sort: too many
+    elements` (65536) and `table.sort: strings too long to sort without a
+    comparison function` (4 MiB), `table.move: too many elements`
+    (262144). One string or table part over about 2 MiB is `not enough
+    memory`.
+  - A tripped instruction or wall-clock limit can't be caught with
+    `pcall`/`xpcall`.
+  - Keys still held with `dosbox.key` are released when the script ends,
+    and an overlay from `dosbox.osd` without a duration is cleared.
+    `dosbox.key("KBD_NONE", ...)` is an error.
+  - `pairs()` order over string keys differs from load to load. A load
+    with `seed` gets the same order every time.
+  - At most 16 debug logs (64 MB) are kept; older ones are deleted when a
+    new one opens.
+- **Input validation (2.13).** Key name `KBD_NONE` is a 400 and never
+  appears in a dump (a key without a name would be `"key": null`).
+  `frame` must be a JSON integer 0..1000000000, `t`/`delay_ms` JSON
+  numbers. An empty sequence, or `/input/type` text with no typeable
+  character, schedules nothing and leaves `replay/status` as it was.
+  After a recording pause ends, the next mouse event gets a new cursor
+  anchor.
+- **`POST /wait` numbers (1.8).** `timeout_ms`, `count`, `addr`, `width`
+  and `value` must be plain JSON integers in range, and `value` must fit
+  `width`.
+- **`dos/internals`.** `memoryMap[].type` is the string `"M"` or `"Z"`.
+- **`cpu/register`.** An unknown register name (`eip` and `flags` are
+  two) is a 400 with `error_code` `unknown_register`.
+- **`video/frame`.** Error responses carry no `ETag`.
+- **Capture status (2.15).** Starting a capture resets `path`, the
+  counters and `last_stop_reason`; they describe the new recording from
+  its first frame on.
+- **Connections.** Reading one request may take 30 s of socket wait in
+  total and writing one response 60 s, then the connection is closed.
+  Shutdown cuts connections still open after 500 ms.
+- **Debugger (2.4-2.9).**
+  - Breakpoint objects have `unarmed_reason`: `null`, `paused`,
+    `page_not_present`, `read_only_memory` or `overwritten`. On a build
+    without the heavy debugger `active` on an execute breakpoint means the
+    `0xCC` is in guest memory now. An overwritten trap is armed again when
+    DOS loads a program or at the next resume, not continuously.
+  - A host write over an armed execute breakpoint keeps it armed.
+  - Stop `reason` can be `irq_handler`: an interrupt handler serviced
+    during a stop overran its budget (2,000,000 cycles or 50 ms) and the
+    guest is now stopped inside it. At a stop in ROM on a non-heavy build
+    a pending interrupt waits for the resume.
+  - `debug/run_to` is a 400 for a ROM target on a non-heavy build;
+    `debug/step_over` falls back to a single step when the instruction
+    behind the call is in ROM.
+  - `debug/step` runs exactly one instruction per step on every core
+    (`count` 1..64); a body that is not an object is a 400.
+  - `debug/call`: bad Base64 in `memory[].data` is a 400. A call stuck in
+    a waiting DOS/BIOS handler ends within its budget and lists the
+    abandoned handler under `unrestored`.
+  - `capabilities.debugger.limits.exact_execute_breakpoints`; a heavy
+    build on a dynamic core is `degraded`.
+  - `debug/wait` answers 400 for a bad `timeout_ms`/`since_stop_id` and
+    429 `too_many_waiters`; `debug/backtrace` 400 for `max_frames` out of
+    range.
 - **Token file and doc pages (4.6).** The token file is created owner-only
-  through a unique temp file. Doc pages are public only when served from the
+  through a unique temp file; temp files a crashed instance left behind are
+  removed at the next start. Doc pages are public only when served from the
   bundled resource directory, which is never looked up in the working
   directory. See `docs/SECURITY.md`.
 

@@ -41,7 +41,8 @@ the same way the top-level CMakeLists.txt builds DOSBOX_VERSION.
 -----------------------------------------------</>
   - <f>extras/linux/org.dosbox_automation.dosbox_automation.metainfo.xml</>
       Requires release date. Use --release-date flag to add a release
-      entry.
+      entry for the version as it is shown (0.84-vc1). --check compares
+      the newest entry.
 
   - <f>resources/webserver/openapi.json</> (<c>info.version</>)
       Hand-maintained with the rest of the spec; --check compares it.
@@ -311,8 +312,8 @@ def update_issue_templates(full_version, dry_run=False):
     return updated
 
 
-def add_metainfo_release(base_version, release_date, dry_run=False):
-    """Add a release entry to metainfo.xml."""
+def add_metainfo_release(full_version, release_date, dry_run=False):
+    """Add a release entry for the displayed version to metainfo.xml."""
     if not METAINFO_FILE.exists():
         label = colorize("Warning:", Colors.YELLOW)
         print(f"  {label} {filepath(METAINFO_FILE)} not found")
@@ -321,18 +322,19 @@ def add_metainfo_release(base_version, release_date, dry_run=False):
     content = read_file(METAINFO_FILE)
 
     # Check if this version already exists
-    if f'version="{base_version}"' in content:
+    if f'<release version="{full_version}"' in content:
         label = colorize("Warning:", Colors.YELLOW)
-        print(f"  {label} Release {base_version} already exists in metainfo.xml")
+        print(f"  {label} Release {full_version} already exists in metainfo.xml")
         return False
 
     # Find the <releases> section and add new entry at the top
-    new_entry = f'\t<release version="{base_version}" date="{release_date}"/>'
+    new_entry = f'\t<release version="{full_version}" date="{release_date}"/>'
 
     new_content = re.sub(
         r'(<releases>\s*\n)',
         rf'\g<1>{new_entry}\n',
-        content
+        content,
+        count=1
     )
 
     if new_content != content:
@@ -386,6 +388,18 @@ def extract_version_from_openapi():
     return str(spec.get("info", {}).get("version", ""))
 
 
+def extract_version_from_metainfo():
+    """Extract the newest release entry from metainfo.xml.
+
+    New entries go to the top of <releases>, so the first one is the
+    newest. None when the file does not exist.
+    """
+    if not METAINFO_FILE.exists():
+        return None
+    match = re.search(r'<release\s+version="([^"]*)"', read_file(METAINFO_FILE))
+    return match.group(1) if match else ""
+
+
 def extract_versions_from_issue_templates():
     """Extract the placeholder version of every issue template that has one."""
     versions = {}
@@ -425,6 +439,10 @@ def check_versions():
 
     for name, version in extract_versions_from_issue_templates().items():
         found.append((f"ISSUE_TEMPLATE/{name}", version, cmake_full))
+
+    metainfo_version = extract_version_from_metainfo()
+    if metainfo_version is not None:
+        found.append(("metainfo.xml (newest release)", metainfo_version, cmake_full))
 
     width = max(len(label) for label, _version, _expected in found) + 1
     print("Current versions:")
@@ -484,7 +502,7 @@ def main():
     # Optionally add metainfo release entry
     if args.release_date:
         print()
-        add_metainfo_release(base_version, args.release_date, args.dry_run)
+        add_metainfo_release(full_version, args.release_date, args.dry_run)
 
     print()
     header = colorize("Files not updated", Colors.YELLOW, Colors.BOLD)

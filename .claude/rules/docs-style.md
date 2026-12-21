@@ -7,8 +7,9 @@ This repository carries only developer-facing Markdown under docs/.
 When a change alters user-visible behavior, a config setting, an API
 route, or a Lua function, flag it so the manual gets updated. Setting
 descriptions in the manual are copied verbatim from the code, so
-changing a setting's help text is a manual change too. Also update the
-API and Lua tables in CLAUDE.md.
+changing a setting's help text is a manual change too. Changes to this
+fork's own API routes also go into resources/webserver/openapi.json and
+docs/endpoints-data.js.
 
 # Writing style
 

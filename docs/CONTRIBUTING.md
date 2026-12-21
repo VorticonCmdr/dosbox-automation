@@ -111,7 +111,8 @@ creating a new issue ticket.
 
 ## Contributing code
 
-These rules apply to code in `src/` and `include/` directories. Vendored libraries in `src/libs/` follow their own conventions: do not reformat them.
+These rules apply to code in `src/`. Vendored libraries in `src/libs/` follow
+their own conventions: do not reformat them.
 
 The rules below apply to new code landing in the `main` branch.
 
@@ -288,6 +289,10 @@ it clear. See the [clang-format](#clang-format) section to learn how.
    `DOSBOX_MODULENAME_HEADERNAME_H`.
 
 5. Use `//` for block comments. End-of-line comments only for tabular data.
+   Comments say why, not what: format quirks, platform workarounds,
+   non-obvious design decisions, deviations from a spec. When implementing
+   a specific format feature, reference the format specification (document
+   name and section), e.g. `// MFM encoding per SA-400 spec, section 4.3.2`.
 
 6. Surround debug logging with `#if 0` / `#endif` pairs instead of commenting
    log statements out, or better yet, introduce define switches per topic
@@ -352,8 +357,8 @@ private:
 Check out these files for further examples:
 
 - [src/audio/clap/*](https://github.com/dosbox-automation/dosbox-automation/tree/main/src/audio/clap) (all files)
-- [src/midi/midi_soundcanvas.cpp](https://github.com/dosbox-automation/dosbox-automation/blob/main/src/midi/midi_soundcanvas.cpp)
-- [src/midi/midi_soundcanvas.h](https://github.com/dosbox-automation/dosbox-automation/blob/main/src/midi/midi_soundcanvas.h)
+- [src/midi/soundcanvas.cpp](https://github.com/dosbox-automation/dosbox-automation/blob/main/src/midi/soundcanvas.cpp)
+- [src/midi/private/soundcanvas.h](https://github.com/dosbox-automation/dosbox-automation/blob/main/src/midi/private/soundcanvas.h)
 - [src/capture/image/*](https://github.com/dosbox-automation/dosbox-automation/tree/main/src/capture/image) (all files)
 
 
@@ -362,15 +367,17 @@ Check out these files for further examples:
 Submit code changes via GitHub PRs. The key points:
 
 1. Group related changes into one commit. A fix that touches formatting or
-   docs around it is one commit, not three. When reformatting larger code
-   blocks (more than 10-20 lines), create a separate reformat commit first,
-   followed by the actual code change in a second commit.
+   docs around it is one commit, not three.
 
-2. Make sure all your commits compile individually. This is critical for
-   bisecting, and we enforce it. Run `scripts/tools/compile-commits.sh` to
-   compile all commits of the PR you're working on.
+2. Commits do not need to compile individually. The gate is the branch tip:
+   it must build and pass the full test suite. If you want bisectable
+   history anyway, `scripts/tools/compile-commits.sh` compiles every commit
+   of the branch you're working on.
 
-3. New source files written for this project get our two-line license
+3. Commits made by LLM tooling have to be accepted by a human before they
+   are made. No commits at will.
+
+4. New source files written for this project get our two-line license
    header (see any file under `src/lua/` or `src/webserver/` for the
    format). Files inherited from DOSBox Staging keep their existing SPDX
    headers as they are; do not convert between the two styles.
@@ -412,11 +419,6 @@ Never add Co-Authored-By lines to commits.
   Imported-from: <url-or-specific-identifier>
   ```
 
-For an example of a commit that followed all of these rules, see commit
-[ffe3c5ab](https://github.com/dosbox-automation/dosbox-automation/commit/ffe3c5ab7fb5e28bae78f07ea987904f391a7cf8):
-
-    $ git log -1 ffe3c5ab7fb5e28bae78f07ea987904f391a7cf8
-
 
 ## Documentation
 
@@ -429,6 +431,8 @@ If a code change alters user-visible behavior, a config setting, an API
 route, or a Lua function, say so in your PR description so the manual can
 be updated to match. Setting descriptions in the manual are copied verbatim
 from the code, so changing a setting's help text is a manual change too.
+Changes to this fork's own API routes also go into
+`resources/webserver/openapi.json` and `docs/endpoints-data.js`.
 
 
 ## Writing style
@@ -447,6 +451,10 @@ This isn't about deception (we're open about AI usage). It's about writing
 quality. Good writing doesn't scream "a model wrote this," regardless of
 whether one did.
 
+The audience for user-facing text is regular users, not developers. No
+condescending or nannying tone. Plain language that doesn't insult
+knowledgeable readers.
+
 
 ## Versioning
 
@@ -464,9 +472,10 @@ Full product name example: `dosbox-automation 0.84-vc1`.
 
 ### compile-commits
 
-Make sure that all your commits compile individually. This is critical for
-bisecting, and we enforce it. Run `scripts/tools/compile-commits.sh` to
-compile all commits of the PR you're working on.
+Optional. Compiles every commit of the current branch with a CMake preset,
+for when you want to check that the history is bisectable. Individual
+commits are not required to compile; see
+[Submitting code changes](#submitting-code-changes).
 
 
 ### clang-format
@@ -516,7 +525,7 @@ Our quality gating tracks the number of warnings per OS/compiler. To see a
 summary of warnings in your build, do a clean build and use the script
 `./scripts/ci/count-warnings.py`:
 
-    make -j "$(nproc)" |& tee build.log
+    cmake --build --preset=debug-linux |& tee build.log
     ./scripts/ci/count-warnings.py build.log
 
 Run `./scripts/ci/count-warnings.py --help` for available options.

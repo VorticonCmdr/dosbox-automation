@@ -150,7 +150,7 @@ configured), not the debugger's on-screen message pane.
 | `Page Up` / `Page Down` | Scroll the data view. |
 | `Home` / `End` | Scroll the message pane. |
 
-## What's REST/Lua only
+## What's REST only
 
 `POST /api/v1/debug/call` runs one guest routine like its callers do, from
 the state the debugger is paused in, and puts the machine back afterwards.
@@ -189,6 +189,13 @@ routine produced. Real DOS, BIOS and DPMI answer the routine's interrupts.
   lands in video memory, an EMS page or the HMA with A20 off is refused
   with 400.
 - The routine runs on the normal core whatever `core` is set to.
+- `memory[].data` that is not valid Base64 is a 400.
+- A routine that ends up waiting inside a DOS or BIOS handler (INT 21h
+  AH=0Ah for a line of input, anything that idles until a key or a tick
+  comes) can't hang the request. The call ends within `max_cycles` and
+  `timeout_ms` like any other, the case has `returned: false` with an
+  error, and `unrestored` names the handler that was abandoned halfway:
+  its state on the DOSBox side stays as it was at that point.
 
 Limits are in `capabilities.debug_call` of `GET /api/v1/dosbox/info`.
 
@@ -205,8 +212,52 @@ Limits are in `capabilities.debug_call` of `GET /api/v1/dosbox/info`.
 - A breakpoint added while the guest runs is armed at once (`active: true`).
   While paused all breakpoints are disarmed, so the list shows
   `active: false` until the next resume.
+- Every breakpoint object has `unarmed_reason`: `null` when it is armed,
+  otherwise why not. `paused` is the normal case at a stop. The other
+  three only happen to execute breakpoints in a build without the heavy
+  debugger, where a breakpoint is a `0xCC` written over the instruction
+  and `active` means that byte is in guest memory right now:
+  - `page_not_present`: the page isn't mapped, or takes no write at the
+    guest's privilege level. Arming is retried while the guest runs.
+  - `read_only_memory`: the address is in ROM, the byte doesn't stay, and
+    the breakpoint can't fire in this build. Shown while paused too.
+  - `overwritten`: the guest wrote over the `0xCC` (a program was loaded
+    there, code unpacked itself). The trap isn't put back continuously,
+    because the memory may hold data now. It is armed again when DOS
+    loads a program and at the next resume from a stop.
+- A host write over an armed execute breakpoint (`PUT /memory`, batch,
+  freeze, Lua) leaves the breakpoint armed. The written byte is what reads
+  return and what is in memory once the breakpoint is disarmed.
 - `run_to`, `step_over` and `step_out` plant a one-shot breakpoint. It is
   removed at the next stop of any kind, not only at its target.
+- Without the heavy debugger no breakpoint can be placed in ROM. `run_to`
+  with a ROM target is a 400 while the guest is stopped, `step_out`
+  answers `no_confident_caller_frame` when the return address is there,
+  and `step_over` falls back to a single step (into the call) when the
+  instruction behind the call is.
+- `POST /debug/step` runs exactly `count` instructions (1 to 64) on every
+  core. With a dynamic core configured the stepped instruction runs on the
+  normal core, so a step never takes the rest of a translated block with
+  it. A body that isn't a JSON object is a 400.
+- An interrupt that is pending when the guest stops is still serviced, so
+  the guest's clock and keyboard keep working across a pause. The handler
+  runs on the side and the API sees one unbroken stop. Two exceptions:
+  - A handler that hasn't returned after 2,000,000 cycles or 50 ms (it
+    waits for another interrupt, or a multitasker switched tasks in it)
+    produces a new stop with reason `irq_handler`, inside the handler.
+    At that stop no further interrupt is serviced on the side; what is
+    pending waits for a step or a resume.
+  - At a stop in ROM in a build without the heavy debugger the interrupt
+    isn't dispatched, since the way back can't be armed. It waits for
+    the resume.
+- `capabilities.debugger.limits.exact_execute_breakpoints` in
+  `GET /dosbox/info` says whether an execute breakpoint fires on any
+  instruction it is set on. It is false only for a heavy-debugger build on
+  a dynamic core, which checks breakpoints between translated blocks: the
+  capability is then `degraded`, a breakpoint inside a block doesn't
+  fire, and a memory breakpoint is reported when the block ends. Use
+  `core=normal` there. Interrupt breakpoints and single steps are exact
+  everywhere.
 - `POST /debug/pause` while paused does nothing and returns the stop the
   guest is already in.
 - A REST pause and a breakpoint stop leave the guest's keyboard buffer

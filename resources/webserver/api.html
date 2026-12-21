@@ -33,6 +33,9 @@
                 url: './openapi.json',
                 dom_id: '#swagger-ui',
                 deepLinking: true,
+                // No spec validation badge: it would send the spec URL
+                // to validator.swagger.io.
+                validatorUrl: null,
                 presets: [SwaggerUIBundle.presets.apis],
                 layout: 'BaseLayout'
             });

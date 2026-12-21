@@ -40,8 +40,10 @@ DOSBOX_BIN="$PWD/build/debug-linux-heavy/dosbox_with_debugger" python3 tests/run
 DOSBOX_BIN="$PWD/build/debug-linux-heavy/dosbox_with_debugger" python3 tests/run-e2e.py --category api
 ```
 
-Always set `DOSBOX_BIN` explicitly when testing a debugger build. The integration
-harness's default selects the normal Linux binary.
+Always set `DOSBOX_BIN` explicitly when testing a debugger build. Without it
+the integration harness picks the first existing non-debugger preset build
+for the platform (`dosbox`, never `dosbox_with_debugger`; see
+`tests/integration/dosbox_bin.py`) and falls back to `build/debug-linux/dosbox`.
 
 CI builds and runs unit tests on Linux, macOS, and Windows. Linux additionally
 covers normal, debugger, and heavy-debugger configurations over live HTTP. The

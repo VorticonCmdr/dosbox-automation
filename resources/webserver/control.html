@@ -74,6 +74,9 @@
     }
     #status-pill.running { background: var(--accent-dim); color: #dffaf3; }
     #status-pill.shell { background: var(--warn); color: #201a0e; }
+    #status-pill.paused { background: var(--warn); color: #201a0e; }
+    #status-pill.busy { background: var(--warn); color: #201a0e; }
+    #status-pill.stalled { background: var(--bad); color: #fff; }
     #status-pill.unknown { background: var(--border); color: var(--fg-dim); }
     #program-name { color: var(--fg-dim); font-size: 0.85em; white-space: nowrap; }
     main {
@@ -136,6 +139,7 @@
     #token-status { font-size: 0.85em; color: var(--fg-dim); }
     #token-status.ok { color: var(--good); }
     #token-status.err { color: var(--bad); }
+    #action-status { font-size: 0.85em; color: var(--bad); }
     .hint { color: var(--fg-dim); font-size: 0.85em; margin: 0.3em 0 0; }
     .out {
         font-family: var(--mono);
@@ -234,6 +238,7 @@
         <input type="password" id="token" placeholder="API token (see token file)" title="The full token is in &lt;config dir&gt;/webserver/api_token, or whatever DOSBOX_API_TOKEN was set to. The log only shows a short preview.">
         <button id="connect">Connect</button>
         <span id="token-status"></span>
+        <span id="action-status"></span>
     </div>
     <span id="status-pill" class="unknown">unknown</span>
     <span id="program-name"></span>
@@ -454,6 +459,7 @@ function api(path, opts) {
             const msg = (data && data.error) ? data.error : ('HTTP ' + res.status);
             const err = new Error(msg);
             err.status = res.status;
+            err.code = (data && data.error_code) || '';
             throw err;
         }
         return data;
@@ -495,7 +501,7 @@ function decField(id, name, fallback) {
 }
 
 // Runs a click handler so that bad input and failed requests both end
-// up in the status line.
+// up in the action line.
 function onClick(id, handler) {
     document.getElementById(id).addEventListener('click', () => {
         try {
@@ -519,27 +525,53 @@ function kv(el, pairs) {
     }
 }
 
+// Two status lines. The connection line belongs to the refresh loop.
+// The action line holds the error of the last thing the user did and
+// stays until the next button press, so a refresh cannot wipe it.
 function showError(err) {
     console.error(err);
-    const status = document.getElementById('token-status');
-    status.className = 'err';
-    status.textContent = err.message || String(err);
+    document.getElementById('action-status').textContent = err.message || String(err);
 }
 
-function showOk() {
+function showConnection(className, text) {
     const status = document.getElementById('token-status');
-    status.className = 'ok';
-    status.textContent = 'connected';
+    status.className = className;
+    status.textContent = text;
 }
+
+document.addEventListener('click', (e) => {
+    if (e.target.closest && e.target.closest('button')) {
+        document.getElementById('action-status').textContent = '';
+    }
+}, true);
 
 // -- Session --
 
+// What the emulator is doing, from the status route. "emulation" says
+// whether the main loop still turns, "busy" that a long API command
+// holds it. is_booted only means a guest OS was booted from a disk
+// image, so a DOS program without it is plain "running".
+function sessionState(status) {
+    if (status.busy) return 'busy';
+    if (status.emulation === 'stalled') return 'stalled';
+    if (status.emulation === 'paused') return 'paused';
+    return status.is_shell ? 'shell' : 'running';
+}
+
+function sessionDetail(status) {
+    if (status.is_shell) return '';
+    if (status.is_booted) return 'booted guest OS';
+    return status.canonical_name || status.program || '';
+}
+
 async function refreshSession() {
     const status = await api('/api/v1/status');
+    const state = sessionState(status);
     const pill = document.getElementById('status-pill');
-    pill.className = status.is_shell ? 'shell' : 'running';
-    pill.textContent = status.is_shell ? 'shell' : (status.is_booted ? 'running' : 'not booted');
-    document.getElementById('program-name').textContent = status.canonical_name || status.program || '';
+    pill.className = state;
+    pill.textContent = state;
+    document.getElementById('program-name').textContent = sessionDetail(status);
+    return status;
 }
 
 document.getElementById('btn-shutdown').addEventListener('click', () => {
@@ -554,8 +586,11 @@ document.getElementById('btn-shutdown').addEventListener('click', () => {
 // URL. The frame's ETag goes back as If-None-Match so an unchanged
 // screen costs a 304 instead of another JPEG.
 const LiveIntervalMs = 200;
-let liveTimer = null;
+const LiveMaxBackoffMs = 5000;
+let liveOn = false;
 let liveBusy = false;
+let liveTimer = null;
+let liveDelayMs = LiveIntervalMs;
 let liveEtag = '';
 let liveUrl = '';
 
@@ -564,55 +599,83 @@ function setScreenMsg(text) {
 }
 
 function stopLivePreview(reason) {
-    if (liveTimer) { clearInterval(liveTimer); liveTimer = null; }
+    liveOn = false;
+    if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
     document.getElementById('live-toggle').checked = false;
     setScreenMsg(reason || '');
 }
 
 function startLivePreview() {
-    if (liveTimer) clearInterval(liveTimer);
+    if (liveTimer) { clearTimeout(liveTimer); liveTimer = null; }
+    liveOn = true;
     liveEtag = '';
+    liveDelayMs = LiveIntervalMs;
     setScreenMsg('');
-    refreshScreenImg();
-    liveTimer = setInterval(refreshScreenImg, LiveIntervalMs);
+    // Does nothing while an earlier request is still out: that one
+    // schedules the next frame itself when it returns.
+    liveTick();
 }
 
-async function refreshScreenImg() {
+// One frame request at a time, the next one scheduled when it is done.
+// A busy or unreachable server slows the loop down instead of ending
+// it.
+async function liveTick() {
     if (liveBusy) return;
     liveBusy = true;
+    let outcome = 'stop';
+    try {
+        outcome = await refreshScreenImg();
+    } finally {
+        liveBusy = false;
+    }
+    if (!liveOn) return;
+    if (outcome === 'stop') return;
+    liveDelayMs = outcome === 'retry'
+        ? Math.min(liveDelayMs * 2, LiveMaxBackoffMs)
+        : LiveIntervalMs;
+    liveTimer = setTimeout(liveTick, liveDelayMs);
+}
+
+// Returns 'ok', 'retry' (back off, then try again) or 'stop'.
+async function refreshScreenImg() {
     const mySession = session;
+    const current = () => liveOn && mySession === session;
     try {
         const headers = { 'Authorization': 'Bearer ' + token };
         if (liveEtag) headers['If-None-Match'] = liveEtag;
         const res = await fetch('/api/v1/video/frame?format=jpeg', { headers });
-        if (!liveTimer || mySession !== session) return;
-        if (res.status === 304) return;
+        if (!current()) return 'ok';
+        if (res.status === 304) return 'ok';
         if (res.status === 401) {
             stopLivePreview('Live preview stopped: unauthorized. Check the token, press Connect, then turn it on again.');
-            return;
+            return 'stop';
+        }
+        if (res.status === 429) {
+            setScreenMsg('Server busy, live preview is retrying.');
+            return 'retry';
         }
         if (res.status === 503) {
             setScreenMsg('No frame available yet.');
-            return;
+            return 'retry';
         }
         if (!res.ok) {
             stopLivePreview('Live preview stopped: HTTP ' + res.status + '.');
-            return;
+            return 'stop';
         }
         const blob = await res.blob();
-        if (!liveTimer || mySession !== session) return;
+        if (!current()) return 'ok';
         const url = URL.createObjectURL(blob);
         document.getElementById('screen-img').src = url;
         if (liveUrl) URL.revokeObjectURL(liveUrl);
         liveUrl = url;
         liveEtag = res.headers.get('ETag') || '';
         setScreenMsg('');
+        return 'ok';
     } catch (err) {
-        if (liveTimer && mySession === session) {
-            stopLivePreview('Live preview stopped: ' + (err.message || String(err)) + '.');
+        if (current()) {
+            setScreenMsg('Live preview is retrying: ' + (err.message || String(err)) + '.');
         }
-    } finally {
-        liveBusy = false;
+        return 'retry';
     }
 }
 
@@ -1025,7 +1088,7 @@ document.getElementById('dos-refresh').addEventListener('click', () => {
     refreshDos();
     api('/api/v1/dos/internals').then((d) => {
         const lines = (d.memoryMap || []).map(b =>
-            hex(b.segment, 4) + '  ' + String.fromCharCode(b.type) + '  psp:' + hex(b.pspSegment, 4) +
+            hex(b.segment, 4) + '  ' + b.type + '  psp:' + hex(b.pspSegment, 4) +
             '  ' + b.sizeBytes + 'B  ' + (b.filename || ''));
         document.getElementById('dos-out').textContent = lines.join('\n') +
             (d.memoryMapTruncated ? '\n... truncated ...' : '');
@@ -1082,37 +1145,56 @@ const PollIntervalMs = 3000;
 const PollMaxBackoffMs = 60000;
 let pollTimer = null;
 
+// The other panels all go through the emulation thread. While it does
+// not turn they could only time out, so they are left as they are.
 async function refreshAll() {
-    await refreshSession();
+    const status = await refreshSession();
+    if (status.busy || status.emulation === 'stalled') return status;
     await Promise.all([
         refreshFrameInfo(), refreshScreenText(), refreshCapture(),
         refreshMouse(), refreshRecording(), refreshDrives(),
         refreshFreezes(), refreshCpu(), refreshDos(), refreshScript(),
     ]);
+    return status;
+}
+
+function showConnected(status) {
+    if (status.busy) {
+        showConnection('ok', 'connected - emulator busy with a long command');
+    } else if (status.emulation === 'stalled') {
+        showConnection('err', 'connected - emulator not responding for ' +
+            Math.round(status.last_tick_ms_ago / 1000) + ' s');
+    } else {
+        showConnection('ok', 'connected');
+    }
 }
 
 // One refresh at a time: the next one is only scheduled once the
 // current one has finished. Failures double the delay up to
-// PollMaxBackoffMs so a dead server is not hammered, and a rejected
-// token stops the loop until Connect is pressed again.
+// PollMaxBackoffMs so a dead server is not hammered. A rejected token,
+// or one whose scopes do not cover the status route, stops the loop
+// until Connect is pressed again.
 async function pollTick(mySession, delayMs) {
     let nextDelayMs = PollIntervalMs;
     try {
-        await refreshAll();
+        const status = await refreshAll();
         if (mySession !== session) return;
-        showOk();
+        showConnected(status);
     } catch (err) {
         if (mySession !== session) return;
+        console.error(err);
         if (err.status === 401) {
-            console.error(err);
-            const status = document.getElementById('token-status');
-            status.className = 'err';
-            status.textContent = 'unauthorized - check the token, then press Connect';
+            showConnection('err', 'unauthorized - check the token, then press Connect');
+            return;
+        }
+        if (err.status === 403 && err.code === 'insufficient_scope') {
+            showConnection('err', (err.message || 'token scope too narrow') +
+                ' - this token cannot read the status, stopped polling');
             return;
         }
         nextDelayMs = Math.min(delayMs * 2, PollMaxBackoffMs);
-        showError(new Error((err.message || String(err)) +
-            ' - retrying in ' + Math.ceil(nextDelayMs / 1000) + ' s'));
+        showConnection('err', (err.message || String(err)) +
+            ' - retrying in ' + Math.ceil(nextDelayMs / 1000) + ' s');
     }
     pollTimer = setTimeout(() => pollTick(mySession, nextDelayMs), nextDelayMs);
 }
@@ -1121,6 +1203,7 @@ document.getElementById('connect').addEventListener('click', () => {
     token = document.getElementById('token').value.trim();
     const mySession = ++session;
     if (pollTimer) { clearTimeout(pollTimer); pollTimer = null; }
+    document.getElementById('action-status').textContent = '';
     liveEtag = '';
     initRegSelect();
     initDriveSelects();

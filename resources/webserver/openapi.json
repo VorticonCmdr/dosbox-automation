@@ -3,7 +3,7 @@
   "info": {
     "title": "dosbox-automation control API",
     "version": "0.84-vc1",
-    "description": "REST API for programmatic control of dosbox-automation. Automate installations, drive games, capture frames, and record or replay input.\n\nThe API is intended for local automation. By default the server binds to 127.0.0.1 and is not designed to be exposed to untrusted networks. Every endpoint under /api/v1 requires a bearer token by default; the documentation assets (this page, the landing page, openapi.json) are served without a token so the docs are browsable. Use the Authorize button to paste your token before running a request. Authentication can be disabled entirely for local development (webserver_require_auth=false, loopback binds only) - see the security scheme description. With or without a token, requests whose Host header is not the bind address or a localhost name, and requests a browser sends from another origin, are refused with 403; the security scheme description has the exact rule.\n\nAll endpoints read or write internal state atomically between emulated CPU steps. They never run during native DOS functions or interrupts, so the internal data structures are always consistent.\n\nNumeric fields in JSON request bodies on the memory, batch, freeze, cpu, port and debug routes must be JSON integers inside the documented range. An integer of 2^63 or more is out of range everywhere and never wraps into a negative or small value. Floats (2.0 and 1e3 included), booleans, strings and out-of-range numbers get a 400; nothing is rounded, truncated or wrapped.\n\nOnce the emulator starts shutting down, every request, whatever the route, is answered with 503 and error_code `shutting_down` (see the ShuttingDown response).",
+    "description": "REST API for programmatic control of dosbox-automation. Automate installations, drive games, capture frames, and record or replay input.\n\nThe API is intended for local automation. By default the server binds to 127.0.0.1 and is not designed to be exposed to untrusted networks. Every endpoint under /api/v1 requires a bearer token by default; the documentation assets (this page, the landing page, openapi.json) are served without a token so the docs are browsable. Use the Authorize button to paste your token before running a request. Authentication can be disabled entirely for local development (webserver_require_auth=false, loopback binds only) - see the security scheme description. With or without a token, requests whose Host header is not the bind address or a localhost name, and requests a browser sends from another origin, are refused with 403; the security scheme description has the exact rule.\n\nAll endpoints read or write internal state atomically between emulated CPU steps. They never run during native DOS functions or interrupts, so the internal data structures are always consistent.\n\nNumeric fields in JSON request bodies on the memory, batch, freeze, cpu, port, wait and debug routes, and `frame` on an input event, must be JSON integers inside the documented range. An integer of 2^63 or more is out of range everywhere and never wraps into a negative or small value. Floats (2.0 and 1e3 included), booleans, strings and out-of-range numbers get a 400; nothing is rounded, truncated or wrapped.\n\nOnce the emulator starts shutting down, every request, whatever the route, is answered with 503 and error_code `shutting_down` (see the ShuttingDown response).\n\nA connection has a total time budget on top of the per-read and per-write timeouts: 30 seconds of waiting on the socket to read one request, and 60 seconds to write one response. A client that trickles a request in, or takes a response a few bytes at a time, has its connection closed when the budget is used up. At shutdown no new request is read, responses on their way out get 500 ms to finish, and connections still open after that are cut.",
     "license": {
       "name": "GPL-2.0-or-later"
     }
@@ -41,7 +41,7 @@
     },
     {
       "name": "Script",
-      "description": "Lua automation scripts."
+      "description": "Lua automation scripts. A script runs in a sandbox. Only allowlisted functions of the base, string, table, math, coroutine and utf8 libraries exist: there is no load, loadfile, dofile, require, getmetatable, setmetatable, rawget, rawset, rawequal, rawlen, collectgarbage or string.dump, and os, io, debug and package are not opened. print() writes its arguments, joined by tabs, where dosbox.log writes: the emulator log as a `LUA:` line cut at 1024 bytes, and the script's debug log when it has one. Library calls count against the instruction limit by the work they do, and some are capped per call and raise an ordinary Lua error above the cap: 8 MiB of string arguments in one call (`arguments too long`), a string.rep result or repetition count of 2 MiB (`string.rep: result too long`), 1024 string.format arguments, 16777216 matching steps for one find, match, gsub or gmatch step (`pattern too complex for this subject`), 65536 elements for table.sort (and 4 MiB of strings when sorting without a comparison function), 262144 elements for table.move. A single string or table part over about 2 MiB fails with Lua's `not enough memory`. An instruction or wall-clock limit error ends the script and cannot be caught with pcall or xpcall. When a run ends, however it ends, keys still held with dosbox.key are released and an overlay shown by dosbox.osd without a duration is cleared; one with a duration runs out by itself. The order in which pairs() walks string keys differs from load to load unless the load was given a seed."
     },
     {
       "name": "CPU",
@@ -65,7 +65,7 @@
     },
     {
       "name": "Debug",
-      "description": "Interactive debugging: pause/step/continue, breakpoints, state inspection. Needs a debugger-enabled build - see capabilities.debugger in GET /api/v1/dosbox/info. Every route below returns 501 when it isn't."
+      "description": "Interactive debugging: pause/step/continue, breakpoints, state inspection. Run control, breakpoints, watches and debug/call need a debugger-enabled build - see capabilities.debugger in GET /api/v1/dosbox/info - and return 501 without one. GET /debug/disassemble and GET /debug/backtrace are always available."
     },
     {
       "name": "Wait",
@@ -158,7 +158,7 @@
         ],
         "summary": "Engine identity, capabilities and limits",
         "operationId": "getInfo",
-        "description": "Returns the engine name and version, the per-group capability states with their limits, server-wide limits, and the identity of this running instance. MCP clients use this to discover capabilities before calling endpoints. `features` is the older boolean view of `capabilities`: true when a group's state is `on` or `degraded`.",
+        "description": "Returns the engine name and version, the per-group capability states with their limits, server-wide limits, and the identity of this running instance. MCP clients use this to discover capabilities before calling endpoints. `features` is the older boolean view of `capabilities`: true when a group's state is `on` or `degraded`. With webserver_token_scopes set the route needs `read`; a token without it gets 403 `insufficient_scope`, never 401, so a client can still tell the token is valid. capabilities.debugger.limits has `built`, `heavy_debugger_built`, `effective_core` and, when the debugger is built, `exact_execute_breakpoints`: true when an execute breakpoint fires on whatever instruction it is set on. It is false only for a heavy-debugger build running a dynamic core, which checks breakpoints between translated blocks; the group's state is then `degraded` even though the heavy debugger is built, an execute breakpoint inside a block does not fire and a memory breakpoint is reported when the block ends. Interrupt breakpoints and single steps are exact in every combination.",
         "responses": {
           "200": {
             "description": "Engine identity, capabilities and instance details.",
@@ -363,7 +363,8 @@
                       "limits": {
                         "built": true,
                         "heavy_debugger_built": false,
-                        "effective_core": "normal"
+                        "effective_core": "normal",
+                        "exact_execute_breakpoints": true
                       }
                     }
                   },
@@ -381,6 +382,21 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "403": {
+            "description": "The token lacks the `read` scope (error_code `insufficient_scope`), or the request was refused before routing (see the Forbidden response).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Token is missing the 'read' scope",
+                  "error_code": "insufficient_scope",
+                  "retryable": false
+                }
+              }
+            }
           }
         }
       }
@@ -394,7 +410,28 @@
         "operationId": "controlShutdown",
         "responses": {
           "200": {
-            "description": "Shutdown requested."
+            "description": "Shutdown requested. This response is still delivered; after it the server reads no further request, and connections that are still open 500 ms into the shutdown are cut.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "shutdown_requested"
+                      ]
+                    }
+                  }
+                },
+                "example": {
+                  "status": "shutdown_requested"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -411,7 +448,28 @@
         "operationId": "dosboxShutdown",
         "responses": {
           "200": {
-            "description": "Shutdown requested."
+            "description": "Shutdown requested. This response is still delivered; after it the server reads no further request, and connections that are still open 500 ms into the shutdown are cut.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "shutdown_requested"
+                      ]
+                    }
+                  }
+                },
+                "example": {
+                  "status": "shutdown_requested"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -534,7 +592,7 @@
         ],
         "summary": "EMS (expanded memory) status and handle table",
         "operationId": "getDosEms",
-        "description": "Guest-visible EMS state: whether the driver is enabled, total/free 16KB pages, and every active handle's name, page count, and current page-frame mapping. Distinct from mem/allocate?area=XMS, which is this API's own scratch allocator over the raw page pool, not the guest's EMS driver.",
+        "description": "Guest-visible EMS state: whether the driver is enabled, total/free 16KB pages, and every active handle's name, page count, and current page-frame mapping. Distinct from POST /memory/allocate with `\"area\": \"XMS\"` in its body, which is this API's own scratch allocator over the raw page pool, not the guest's EMS driver.",
         "responses": {
           "200": {
             "description": "EMS status and active handles.",
@@ -598,7 +656,7 @@
         ],
         "summary": "XMS (extended memory) status and handle table",
         "operationId": "getDosXms",
-        "description": "Guest-visible XMS state: free/largest-free KB, A20 line state, HMA/UMB ownership, and every currently allocated handle's size and lock count. Distinct from mem/allocate?area=XMS, which is this API's own scratch allocator over the raw page pool, not the guest's XMS driver.",
+        "description": "Guest-visible XMS state: free/largest-free KB, A20 line state, HMA/UMB ownership, and every currently allocated handle's size and lock count. Distinct from POST /memory/allocate with `\"area\": \"XMS\"` in its body, which is this API's own scratch allocator over the raw page pool, not the guest's XMS driver.",
         "responses": {
           "200": {
             "description": "XMS status and allocated handles.",
@@ -1072,7 +1130,7 @@
         ],
         "summary": "Write memory at an offset",
         "operationId": "writeMemory",
-        "description": "Writes to the given address. Accepts raw bytes with `Content-Type: application/octet-stream` or a JSON object with a Base64 `data` field. The `If-Match` header (Base64) performs an atomic compare-and-swap and returns 412 when the current bytes do not match. The Content-Type may carry parameters (`application/json; charset=utf-8`) and is matched case-insensitively; any other media type is 400. Base64 that does not decode, in `data` or in `If-Match`, is 400 as well.",
+        "description": "Writes to the given address. Accepts raw bytes with `Content-Type: application/octet-stream` or a JSON object with a Base64 `data` field. The `If-Match` header (Base64) performs an atomic compare-and-swap and returns 412 when the current bytes do not match. The Content-Type may carry parameters (`application/json; charset=utf-8`) and is matched case-insensitively; any other media type is 400. Base64 that does not decode, in `data` or in `If-Match`, is 400 as well. A write over an armed execute breakpoint's trap byte keeps the breakpoint armed: the new byte is what reads return and what is in memory once the breakpoint is disarmed. With webserver_token_scopes set the route needs `write`, and `read` as well in two cases, because the answer then tells the caller about the guest: when `If-Match` is sent (hit or miss says what is in memory, and the 412 carries the bytes), and when the segment is a register name (the address echoed back and the range errors follow from the register's value). Such a request from a token without `read` is a 403 `insufficient_scope` and nothing is written. A write to a linear address or a numeric segment without `If-Match` needs only `write`.",
         "parameters": [
           {
             "$ref": "#/components/parameters/MemoryOffset"
@@ -1102,13 +1160,45 @@
                 "required": [
                   "data"
                 ]
+              },
+              "example": {
+                "data": "kJA="
               }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "Written."
+            "description": "Written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "memory"
+                  ],
+                  "properties": {
+                    "memory": {
+                      "type": "object",
+                      "required": [
+                        "addr"
+                      ],
+                      "properties": {
+                        "addr": {
+                          "type": "integer",
+                          "description": "Linear address the write went to."
+                        }
+                      }
+                    }
+                  }
+                },
+                "example": {
+                  "memory": {
+                    "addr": 4096
+                  }
+                }
+              }
+            }
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -1116,11 +1206,61 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "description": "`If-Match` was sent or the segment is a register name, and the token lacks the `read` scope (error_code `insufficient_scope`), or the request was refused before routing (see the Forbidden response).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Token is missing the 'read' scope",
+                  "error_code": "insufficient_scope",
+                  "retryable": false
+                }
+              }
+            }
+          },
           "409": {
             "$ref": "#/components/responses/PageNotPresent"
           },
           "412": {
-            "description": "If-Match precondition failed."
+            "description": "If-Match precondition failed: the bytes at the address are not the expected ones. Nothing was written; the body carries what was found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "memory"
+                  ],
+                  "properties": {
+                    "memory": {
+                      "type": "object",
+                      "required": [
+                        "addr",
+                        "data"
+                      ],
+                      "properties": {
+                        "addr": {
+                          "type": "integer",
+                          "description": "Linear address that was compared."
+                        },
+                        "data": {
+                          "type": "string",
+                          "description": "Base64 of the bytes found there. Nothing was written."
+                        }
+                      }
+                    }
+                  }
+                },
+                "example": {
+                  "memory": {
+                    "addr": 4096,
+                    "data": "zSE="
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -1164,13 +1304,45 @@
                 "required": [
                   "data"
                 ]
+              },
+              "example": {
+                "data": "kJA="
               }
             }
           }
         },
         "responses": {
           "200": {
-            "description": "Written."
+            "description": "Written.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "memory"
+                  ],
+                  "properties": {
+                    "memory": {
+                      "type": "object",
+                      "required": [
+                        "addr"
+                      ],
+                      "properties": {
+                        "addr": {
+                          "type": "integer",
+                          "description": "Linear address the write went to."
+                        }
+                      }
+                    }
+                  }
+                },
+                "example": {
+                  "memory": {
+                    "addr": 4096
+                  }
+                }
+              }
+            }
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
@@ -1178,14 +1350,64 @@
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
+          "403": {
+            "description": "`If-Match` was sent or the segment is a register name, and the token lacks the `read` scope (error_code `insufficient_scope`), or the request was refused before routing (see the Forbidden response).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Token is missing the 'read' scope",
+                  "error_code": "insufficient_scope",
+                  "retryable": false
+                }
+              }
+            }
+          },
           "409": {
             "$ref": "#/components/responses/PageNotPresent"
           },
           "412": {
-            "description": "If-Match precondition failed."
+            "description": "If-Match precondition failed: the bytes at the address are not the expected ones. Nothing was written; the body carries what was found.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "memory"
+                  ],
+                  "properties": {
+                    "memory": {
+                      "type": "object",
+                      "required": [
+                        "addr",
+                        "data"
+                      ],
+                      "properties": {
+                        "addr": {
+                          "type": "integer",
+                          "description": "Linear address that was compared."
+                        },
+                        "data": {
+                          "type": "string",
+                          "description": "Base64 of the bytes found there. Nothing was written."
+                        }
+                      }
+                    }
+                  }
+                },
+                "example": {
+                  "memory": {
+                    "addr": 4096,
+                    "data": "zSE="
+                  }
+                }
+              }
+            }
           }
         },
-        "description": "Same as PUT /memory/{offset}, with the address given as segment:offset. The Content-Type may carry parameters (`application/json; charset=utf-8`) and is matched case-insensitively; any other media type is 400. Base64 that does not decode, in `data` or in `If-Match`, is 400 as well."
+        "description": "Same as PUT /memory/{offset}, with the address given as segment:offset. The Content-Type may carry parameters (`application/json; charset=utf-8`) and is matched case-insensitively; any other media type is 400. Base64 that does not decode, in `data` or in `If-Match`, is 400 as well. A write over an armed execute breakpoint's trap byte keeps the breakpoint armed: the new byte is what reads return and what is in memory once the breakpoint is disarmed. With webserver_token_scopes set the route needs `write`, and `read` as well in two cases, because the answer then tells the caller about the guest: when `If-Match` is sent (hit or miss says what is in memory, and the 412 carries the bytes), and when the segment is a register name (the address echoed back and the range errors follow from the register's value). Such a request from a token without `read` is a 403 `insufficient_scope` and nothing is written. A write to a linear address or a numeric segment without `If-Match` needs only `write`."
       }
     },
     "/api/v1/input/sequence": {
@@ -1195,7 +1417,7 @@
         ],
         "summary": "Inject a sequence of input events",
         "operationId": "postInputSequence",
-        "description": "Returns immediately once the chain is armed (events_scheduled), before any of it has actually dispatched - use GET /input/replay/status to track progress, and DELETE /input/replay to cancel. Events with `t > 0` are scheduled via the PIC timer for cycle-accurate delivery; events carrying a `frame` field are scheduled against the frame counter instead. Frame numbers count from the first frame rendered after the chain was armed: `frame: 0` is dispatched on that frame, never on the one in progress when the request arrived. Returns 400 for unknown key names, event types, or button names, for a key event without a string `key`, and for an `x_rel`, `y_rel` or `delta` that is not a number, not finite, or outside -32767..32767. `frame` has to be on every event or on none: a sequence where only some events carry it is a 400, since it cannot be timed both ways. A mouse_move takes `x_rel`/`y_rel`, an exact guest pixel position (`x_abs`/`y_abs`) or a pointer position as a fraction of the screen (`x_norm`/`y_norm`); a pair must be given whole, and x_abs/y_abs and x_norm/y_norm cannot be combined. `host_x_abs`/`host_y_abs` are accepted and ignored so that a recording dump can be posted back as it is. Returns 409 if a chain of the same kind (PIC-timed or frame-timed) is already running, and 503 `event_queue_full` (retryable) if the chain could not be scheduled.\n\nA chain aborts itself when its next event has waited 5000 ms for keyboard buffer space (capabilities.input.limits.replay_stall_threshold_ms), or when its timer event was lost. The threshold is counted in emulated time, so a pause or a debugger stop does not use it up. A chain that aborts or is cancelled releases the keys and mouse buttons it had pressed and not yet released. A chain that runs to its end leaves down whatever the sequence itself left down; GET /input/replay/status lists it under `held` and DELETE /input/replay releases it.",
+        "description": "Returns immediately once the chain is armed (events_scheduled), before any of it has actually dispatched - use GET /input/replay/status to track progress, and DELETE /input/replay to cancel. Events with `t > 0` are scheduled via the PIC timer for cycle-accurate delivery; events carrying a `frame` field are scheduled against the frame counter instead. Frame numbers count from the first frame rendered after the chain was armed: `frame: 0` is dispatched on that frame, never on the one in progress when the request arrived. Returns 400 for unknown key names (`KBD_NONE` is one: it is not a key), event types, or button names, for a key event without a string `key`, for a `t` or `delay_ms` that is not a JSON number, for a `frame` that is not a JSON integer in 0..1000000000, and for an `x_rel`, `y_rel` or `delta` that is not a number, not finite, or outside -32767..32767. `frame` has to be on every event or on none: a sequence where only some events carry it is a 400, since it cannot be timed both ways. A mouse_move takes `x_rel`/`y_rel`, an exact guest pixel position (`x_abs`/`y_abs`) or a pointer position as a fraction of the screen (`x_norm`/`y_norm`); a pair must be given whole, and x_abs/y_abs and x_norm/y_norm cannot be combined. `host_x_abs`/`host_y_abs` are accepted and ignored so that a recording dump can be posted back as it is. Returns 409 if a chain of the same kind (PIC-timed or frame-timed) is already running, and 503 `event_queue_full` (retryable) if the chain could not be scheduled.\n\nA chain aborts itself when its next event has waited 5000 ms for keyboard buffer space (capabilities.input.limits.replay_stall_threshold_ms), or when its timer event was lost. The threshold is counted in emulated time, so a pause or a debugger stop does not use it up. A chain that aborts or is cancelled releases the keys and mouse buttons it had pressed and not yet released. A chain that runs to its end leaves down whatever the sequence itself left down; GET /input/replay/status lists it under `held` and DELETE /input/replay releases it.\n\nAn empty `events` array, or a stored recording without events, is accepted and schedules nothing (events_scheduled 0). It also leaves GET /input/replay/status alone: totals, timing and held inputs go on describing the chain that ran last.",
         "requestBody": {
           "required": true,
           "content": {
@@ -1260,7 +1482,7 @@
             }
           },
           "400": {
-            "description": "Invalid body: an unknown key name, event type, button name or field, a value out of range, `frame` on only some of the events, half of an x_abs/y_abs or x_norm/y_norm pair, or both pairs on one event.",
+            "description": "Invalid body: an unknown key name (KBD_NONE included), event type, button name or field, a value of the wrong JSON type or out of range, `frame` on only some of the events, half of an x_abs/y_abs or x_norm/y_norm pair, or both pairs on one event. An unknown key name is echoed back cut to 64 characters.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1276,10 +1498,30 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
-            "description": "No recording by that name (only when 'recording' was given)."
+            "description": "No recording by that name (only when 'recording' was given).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "No recording named 'intro'"
+                }
+              }
+            }
           },
           "409": {
-            "description": "A replay chain of the same kind (PIC-timed or frame-timed) is already in progress."
+            "description": "A replay chain of the same kind (PIC-timed or frame-timed) is already in progress.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Replay already in progress"
+                }
+              }
+            }
           },
           "503": {
             "description": "The emulator's timer event queue had no room to schedule the chain. error_code is `event_queue_full` and retryable is true: nothing was dispatched and nothing is held, and the queue drains by itself, so the same request can be sent again shortly.",
@@ -1401,7 +1643,14 @@
             "$ref": "#/components/responses/BadRequest"
           },
           "409": {
-            "description": "The guest never started the INT 33h driver."
+            "description": "The guest never started the INT 33h driver.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -1418,13 +1667,44 @@
         "operationId": "recordStart",
         "responses": {
           "200": {
-            "description": "Recording started."
+            "description": "Recording started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "recording"
+                      ]
+                    }
+                  }
+                },
+                "example": {
+                  "status": "recording"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "Already recording."
+            "description": "Already recording.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Already recording"
+                }
+              }
+            }
           }
         }
       }
@@ -1438,13 +1718,45 @@
         "operationId": "recordPause",
         "responses": {
           "200": {
-            "description": "Pause toggled."
+            "description": "Pause toggled. status is the state the recording is in now. After a pause ends, the next mouse event is preceded by a fresh cursor anchor, so the moves that follow replay onto the same pixels.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "paused",
+                        "recording"
+                      ]
+                    }
+                  }
+                },
+                "example": {
+                  "status": "paused"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "Not recording."
+            "description": "Not recording.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Not recording"
+                }
+              }
+            }
           }
         }
       }
@@ -1486,13 +1798,42 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "Not recording."
+            "description": "Not recording.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Not recording"
+                }
+              }
+            }
           },
           "400": {
-            "description": "Invalid 'name' (see the parameter description)."
+            "description": "Invalid 'name' (see the parameter description).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           },
           "503": {
-            "description": "Named recording store is full (error_code registry_full); delete one first."
+            "description": "Named recording store is full (error_code registry_full); delete one first.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Named recording store is full (max 20); delete one first",
+                  "error_code": "registry_full",
+                  "retryable": false
+                }
+              }
+            }
           }
         },
         "parameters": [
@@ -1555,7 +1896,7 @@
         ],
         "summary": "Capture the current video frame",
         "operationId": "getFrame",
-        "description": "Returns the current frame. The format is chosen by the `format` query parameter or the `Accept` header. The `mode` parameter selects the source: `raw` (default) is the clean emulator framebuffer at native resolution, `rendered` is the post-shader image as shown on screen at window resolution. Neither includes the on-screen automation overlay (OSD). Returns 503 if no frame is available (raw: nothing rendered yet; rendered: nothing is being presented).\n\nThe raw format is a binary header (uint32 width, uint32 height, int32 pitch, uint8 pixel_format, uint16 palette_count) followed by palette data when paletted, then the image data.\n\nAn unknown `format` value is rejected with 400; only `jpeg`, `png` and `raw` exist. Without `format`, `Accept: image/png` or `Accept: application/octet-stream` selects png or raw and anything else gets jpeg, so the response carries `Vary: Accept`.\n\nEvery response carries an `ETag`. It stands for the exact bytes served: the frame (pixels, palette, dimensions and pixel format) together with format, quality or png_level, scale and crop. Send it back in `If-None-Match` on the same request to get a 304 when nothing changed. A tag from one representation never matches another, and none of them equals `frame_hash` from GET /video/frame/info. With `mode=rendered` a frame request waits up to two seconds for the next presented frame. Rendered requests are served one at a time and the two seconds include the time spent queued behind others, so a request can come back with 503 without having had its own turn. At most four may wait at once; a fifth gets 429.",
+        "description": "Returns the current frame. The format is chosen by the `format` query parameter or the `Accept` header. The `mode` parameter selects the source: `raw` (default) is the clean emulator framebuffer at native resolution, `rendered` is the post-shader image as shown on screen at window resolution. Neither includes the on-screen automation overlay (OSD). Returns 503 if no frame is available (raw: nothing rendered yet; rendered: nothing is being presented).\n\nThe raw format is a binary header (uint32 width, uint32 height, int32 pitch, uint8 pixel_format, uint16 palette_count) followed by palette data when paletted, then the image data.\n\nAn unknown `format` value is rejected with 400; only `jpeg`, `png` and `raw` exist. Without `format`, `Accept: image/png` or `Accept: application/octet-stream` selects png or raw and anything else gets jpeg, so the response carries `Vary: Accept`.\n\nEvery 200 and 304 response carries an `ETag`; an error response (400, 429, 503) carries none. It stands for the exact bytes served: the frame (pixels, palette, dimensions and pixel format) together with format, quality or png_level, scale and crop. Send it back in `If-None-Match` on the same request to get a 304 when nothing changed. A tag from one representation never matches another, and none of them equals `frame_hash` from GET /video/frame/info. With `mode=rendered` a frame request waits up to two seconds for the next presented frame. Rendered requests are served one at a time and the two seconds include the time spent queued behind others, so a request can come back with 503 without having had its own turn. At most four may wait at once; a fifth gets 429.",
         "parameters": [
           {
             "name": "format",
@@ -1858,6 +2199,21 @@
               }
             }
           },
+          "400": {
+            "description": "`mode` is neither `raw` nor `rendered`. error_code is `invalid_argument`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "mode must be 'raw' or 'rendered'",
+                  "error_code": "invalid_argument",
+                  "retryable": false
+                }
+              }
+            }
+          },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
           },
@@ -2095,7 +2451,7 @@
         ],
         "summary": "Mount a host directory as a drive",
         "operationId": "driveMount",
-        "description": "Mount a host directory as a drive letter - the REST equivalent of the guest's own MOUNT command, directory form only (image files stay on POST /drive/swap). Unlike MOUNT, an already-mounted letter is not refused: the drive on it is unmounted first, then replaced. The internal Z: drive cannot be replaced. GET /mount/policy shows the configured directory roots a policy-denied path must be under. `drive` is one letter A-Z in either case, optionally followed by a colon (\"C\" or \"c:\"); anything longer, such as \"CDROM\", is a 400 with error_code `invalid_drive_letter`. A path outside the allowed roots always gets 400 `outside_whitelist`, whether it exists or not and whatever it is; the other policy codes are only given for paths inside the roots. Outside means not under a root as written (made absolute, with . and .. folded) or not under one once its symlinks are resolved, so a symlinked alias of a root does not count as the root.",
+        "description": "Mount a host directory as a drive letter - the REST equivalent of the guest's own MOUNT command, directory form only (image files stay on POST /drive/swap). Unlike MOUNT, an already-mounted letter is not refused: the drive on it is unmounted first, then replaced. The internal Z: drive cannot be replaced. GET /mount/policy shows the configured directory roots a policy-denied path must be under. `drive` is one letter A-Z in either case, optionally followed by a colon (\"C\" or \"c:\"); anything longer, such as \"CDROM\", is a 400 with error_code `invalid_drive_letter`. A path outside the allowed roots always gets 400 `outside_whitelist`, whether it exists or not and whatever it is; the other policy codes are only given for paths inside the roots. Outside means not under a root as written (made absolute, with . and .. folded) or not under one once its symlinks are resolved, so a symlinked alias of a root does not count as the root. The mounted directory reports the disk a bare `MOUNT <drive> <path>` reports: about 500 MB in total with about 250 MB free (512 bytes per sector, 32 sectors per cluster, 32765 clusters, 16000 free), whatever the host filesystem has. A directory on A: or B: gets the 1.44 MB floppy media byte (0xF0), any other letter the hard disk one (0xF8). Replacing a directory mount does not look at open files, like MOUNT -u: a file the guest still has open on the old drive keeps working on its host file, for reads, writes, seeks and the close.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2135,7 +2491,7 @@
             }
           },
           "400": {
-            "description": "Rejected: a missing field, an invalid drive letter, a path outside the allowed bases, one that failed mount policy, isn't a directory, or is too long. error_code is one of missing_field, invalid_drive_letter, outside_whitelist, does_not_resolve, symlink_component, system_path, not_a_directory, path_too_long. outside_whitelist is decided first and is the only code a path outside the bases ever gets; see GET /mount/policy for the configured bases. path_too_long means the resolved directory, with its trailing path separator, is longer than 511 bytes. Nothing was changed.",
+            "description": "Rejected: a missing field, an invalid drive letter, a path outside the allowed bases, one that failed mount policy, isn't a directory, or is too long. error_code is one of missing_field, invalid_drive_letter, outside_whitelist, does_not_resolve, symlink_component, system_path, not_a_directory, path_too_long. outside_whitelist is decided first and is the only code a path outside the bases ever gets; see GET /mount/policy for the configured bases. path_too_long means the resolved directory, with its trailing path separator, is longer than 431 bytes: the 511 a host path can have, less the 80 of a full DOS path, so every 8.3 path below the directory still fits. Nothing was changed.",
             "content": {
               "application/json": {
                 "schema": {
@@ -2254,7 +2610,7 @@
         ],
         "summary": "Load a Lua automation script",
         "operationId": "scriptLoad",
-        "description": "The request body is the Lua source, at most 256 KiB. It may contain well-formed UTF-8 (comments, strings); control characters and bytes outside well-formed UTF-8 are tolerated up to 1% of the body, for the odd raw code page 437 byte. Loading replaces any previously loaded script, but only once the new one compiles: after a failed load (400) the previous script stays loaded with its name, parameters and log. After a successful load GET /script/status reports state `loaded` until POST /script/start. Loads are rate limited to one accepted load every 2 seconds; a load inside that window is a 429 with a Retry-After header. A request refused before it reaches the engine (413, 415, a bad parameter or body) does not use up the window. A load the engine itself refuses with 400, a compile error mostly, can be retried 100 ms after it was sent, so fixing a script does not cost the full wait.",
+        "description": "The request body is the Lua source, at most 256 KiB. It may contain well-formed UTF-8 (comments, strings); control characters and bytes outside well-formed UTF-8 are tolerated up to 1% of the body, for the odd raw code page 437 byte. Loading replaces any previously loaded script, but only once the new one compiles: after a failed load (400) the previous script stays loaded with its name, parameters and log. After a successful load GET /script/status reports state `loaded` until POST /script/start. Loads are rate limited to one accepted load every 2 seconds; a load inside that window is a 429 with a Retry-After header. A request refused before it reaches the engine (413, 415, a bad parameter or body) does not use up the window. A load the engine itself refuses with 400, a compile error mostly, can be retried 100 ms after it was sent, so fixing a script does not cost the full wait. A script that has not compiled after 250 ms is refused with 400 (`script takes too long to compile (limit 250 ms)`); an ordinary script of the largest size compiles in a few milliseconds. The pause after a failed load grows with the time the compile took: nine times that time, 2 seconds at most, and never less than the 100 ms; a compile under 5 ms adds nothing. What a script can call, and the per-call caps on library functions, are in the description of the Script group.",
         "parameters": [
           {
             "name": "name",
@@ -2267,7 +2623,7 @@
           {
             "name": "seed",
             "in": "query",
-            "description": "Optional PRNG seed for deterministic runs.",
+            "description": "Optional PRNG seed for deterministic runs. It also seeds the string hash of the script's Lua state, so pairs() walks string keys in the same order on every run with the same seed. Without a seed that order differs from load to load.",
             "schema": {
               "type": "integer"
             }
@@ -2316,7 +2672,17 @@
             }
           },
           "400": {
-            "$ref": "#/components/responses/BadRequest"
+            "description": "A bad parameter or body, a script that does not compile, or one that takes longer than 250 ms to compile. The previous script stays loaded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "script takes too long to compile (limit 250 ms)"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -2348,7 +2714,7 @@
             }
           },
           "429": {
-            "description": "Loads are rate limited to one every 2 seconds. Retry after the number of seconds in the Retry-After header. Requests refused with 413, 415 or a 400 from request validation do not count. After a load the engine refused with 400 (a compile error) the next one is accepted 100 ms after that load was sent.",
+            "description": "Loads are rate limited to one every 2 seconds. Retry after the number of seconds in the Retry-After header. Requests refused with 413, 415 or a 400 from request validation do not count. After a load the engine refused with 400 (a compile error) the next one is accepted 100 ms after that load was sent, or later when the compile was slow: nine times the compile time, at most 2 seconds, counted from the end of the compile.",
             "headers": {
               "Retry-After": {
                 "description": "Seconds to wait before the next load.",
@@ -2410,9 +2776,31 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "description": "The previous start was expensive and this one came too soon after it. Retry after the number of seconds in the Retry-After header. Nothing was started.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before the next start.",
+                "schema": {
+                  "type": "integer",
+                  "minimum": 1
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "too many requests"
+                }
+              }
+            }
           }
         },
-        "description": "Starts the loaded script. A script that has finished, failed or been stopped can be started again without a reload; it then runs in a fresh Lua state and sees no globals or modified library tables from the earlier run."
+        "description": "Starts the loaded script. A script that has finished, failed or been stopped can be started again without a reload; it then runs in a fresh Lua state and sees no globals or modified library tables from the earlier run. A start that follows an earlier run compiles the script again. When a start has kept the emulation thread busy for 5 ms or more, further starts are refused with 429 for nine times as long, 2 seconds at most; a quick start is not followed by any pause. Keys the script holds down with dosbox.key and an overlay it showed with dosbox.osd without a duration are released and cleared when the run ends, however it ends."
       }
     },
     "/api/v1/script/stop": {
@@ -2539,7 +2927,14 @@
             }
           },
           "500": {
-            "description": "Capture could not start."
+            "description": "Capture could not start.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
         "requestBody": {
@@ -2572,7 +2967,7 @@
             }
           }
         },
-        "description": "Starts a recording. Refused with 409 whenever a video capture is already running, whatever the body says: neither a new mode nor a new compression level would apply to the running recording. Stop it first."
+        "description": "Starts a recording. Refused with 409 whenever a video capture is already running, whatever the body says: neither a new mode nor a new compression level would apply to the running recording. Stop it first. Starting a capture resets what GET /capture/video/status reports about the one before it: `path` is gone, `frames`, `elapsed_ms` and `bytes_written` are 0 and `last_stop_reason` is `none` until the new recording writes its first frame and creates its file."
       }
     },
     "/api/v1/capture/video/stop": {
@@ -2610,7 +3005,14 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "500": {
-            "description": "Capture could not stop."
+            "description": "Capture could not stop.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         },
         "description": "Stops the running recording. With nothing running the call still answers 200, so it is safe to repeat, but reports `not_capturing`."
@@ -2636,7 +3038,7 @@
                     },
                     "path": {
                       "type": "string",
-                      "description": "Host filesystem path of the current (or, after a stop, the most recently finished) recording. Omitted if no video capture has run yet this session. Same disclosure decision as GET /drive's `info` field: this whole API sits behind the bearer token on loopback."
+                      "description": "Host filesystem path of the current (or, after a stop, the most recently finished) recording. Omitted if no video capture has run yet this session, and between capture/video/start and the first frame of the new recording: starting a capture clears the previous recording's path and counters. Same disclosure decision as GET /drive's `info` field: this whole API sits behind the bearer token on loopback."
                     },
                     "frames": {
                       "type": "integer",
@@ -2666,7 +3068,7 @@
                         "disk_space_low",
                         "size_limit"
                       ],
-                      "description": "Why the most recent video capture ended. 'none' means no capture has ended yet; 'write_error' covers failed writes and a failed final flush; 'disk_space_low' means the recording was stopped cleanly before the capture drive ran out of space (capture_min_free_space_mb setting). 'size_limit' means the AVI file reached the 4 GB limit of the AVI 1.0 format: the recording was stopped cleanly, the file is finished and playable, and only the frame that would not fit is missing. Start a new capture to go on recording."
+                      "description": "Why the most recent video capture ended. 'none' means no capture has ended yet, one is pending or running (a start resets it), or the last one was stopped before its first frame and left no file; 'write_error' covers failed writes and a failed final flush; 'disk_space_low' means the recording was stopped cleanly before the capture drive ran out of space (capture_min_free_space_mb setting). 'size_limit' means the AVI file reached the 4 GB limit of the AVI 1.0 format: the recording was stopped cleanly, the file is finished and playable, and only the frame that would not fit is missing. Start a new capture to go on recording."
                     },
                     "mode": {
                       "type": "string",
@@ -2774,6 +3176,21 @@
             "description": "Applied compression levels for both modes.",
             "content": {
               "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "raw": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9
+                    },
+                    "rendered": {
+                      "type": "integer",
+                      "minimum": 0,
+                      "maximum": 9
+                    }
+                  }
+                },
                 "example": {
                   "raw": 9,
                   "rendered": 2
@@ -2782,10 +3199,30 @@
             }
           },
           "400": {
-            "description": "Missing or out-of-range level."
+            "description": "Missing or out-of-range level.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "body must contain 'raw' and/or 'rendered'"
+                }
+              }
+            }
           },
           "409": {
-            "description": "A video capture is running."
+            "description": "A video capture is running.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "cannot change compression levels while a video capture is running"
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -2800,7 +3237,7 @@
         ],
         "summary": "Type a string with paced key injection",
         "operationId": "postInputType",
-        "description": "Translates each character to its key equivalent and injects them paced to avoid overflowing the keyboard buffer. The optional cps parameter controls characters per second. Maximum 4096 characters per call. Characters with no key on the US layout are left out; `typed` and `skipped` in the response say how many. Returns 503 `event_queue_full` (retryable) if the emulator had no room to schedule the keys; nothing was typed then.",
+        "description": "Translates each character to its key equivalent and injects them paced to avoid overflowing the keyboard buffer. The optional cps parameter controls characters per second. Maximum 4096 characters per call. Characters with no key on the US layout are left out; `typed` and `skipped` in the response say how many. Returns 503 `event_queue_full` (retryable) if the emulator had no room to schedule the keys; nothing was typed then. Text in which no character has a key is a 200 with `typed: 0`; nothing is scheduled, and GET /input/replay/status goes on reporting the chain that ran last.",
         "requestBody": {
           "required": true,
           "content": {
@@ -2871,7 +3308,17 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "Injection failed (e.g. another type in progress)."
+            "description": "Injection failed (e.g. another type in progress).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Replay already in progress"
+                }
+              }
+            }
           },
           "503": {
             "description": "The emulator's timer event queue had no room to schedule the chain. error_code is `event_queue_full` and retryable is true: nothing was dispatched and nothing is held, and the queue drains by itself, so the same request can be sent again shortly.",
@@ -3182,7 +3629,18 @@
             "$ref": "#/components/responses/PageNotPresent"
           },
           "404": {
-            "description": "No snapshot with that handle (never existed, evicted, or already narrowed to zero candidates)."
+            "description": "No snapshot with that handle (never existed, evicted, or already narrowed to zero candidates).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "no snapshot with handle 7",
+                  "error_code": "not_found"
+                }
+              }
+            }
           }
         }
       }
@@ -3248,7 +3706,14 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "409": {
-            "description": "Freeze limit reached."
+            "description": "Freeze limit reached.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
           }
         }
       },
@@ -3533,7 +3998,7 @@
         ],
         "summary": "Write a CPU register",
         "operationId": "writeRegister",
-        "description": "Sets a general-purpose or segment register. General registers: eax, ebx, ecx, edx, esi, edi, esp, ebp. Segment registers: cs, ds, es, ss, fs, gs (values must be 0..0xFFFF). In real and virtual 8086 mode a segment register takes any value, CS included. In protected mode a segment register is loaded the way a guest MOV would load it, with the same checks on the selector, and CS cannot be written at all: it takes a far transfer, which also changes CPL and the code size. A refused write answers 409 and leaves the register unchanged; the guest gets no exception from it.",
+        "description": "Sets a general-purpose or segment register. General registers: eax, ebx, ecx, edx, esi, edi, esp, ebp. Segment registers: cs, ds, es, ss, fs, gs (values must be 0..0xFFFF). No other name is accepted: eip, flags and the 8- and 16-bit names (ax, al) are a 400 with error_code `unknown_register`. In real and virtual 8086 mode a segment register takes any value, CS included. In protected mode a segment register is loaded the way a guest MOV would load it, with the same checks on the selector, and CS cannot be written at all: it takes a far transfer, which also changes CPL and the code size. A refused write answers 409 and leaves the register unchanged; the guest gets no exception from it.",
         "requestBody": {
           "required": true,
           "content": {
@@ -3547,7 +4012,23 @@
                 "properties": {
                   "register": {
                     "type": "string",
-                    "description": "Register name (lowercase)."
+                    "enum": [
+                      "eax",
+                      "ebx",
+                      "ecx",
+                      "edx",
+                      "esi",
+                      "edi",
+                      "esp",
+                      "ebp",
+                      "cs",
+                      "ds",
+                      "es",
+                      "ss",
+                      "fs",
+                      "gs"
+                    ],
+                    "description": "Register name, lowercase. Anything else is a 400 `unknown_register`."
                   },
                   "value": {
                     "type": "integer",
@@ -3592,7 +4073,19 @@
             }
           },
           "400": {
-            "$ref": "#/components/responses/BadRequest"
+            "description": "Invalid body, a value out of range for the register, or a register name the route does not take (error_code `unknown_register`, retryable false).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Unknown register: eip",
+                  "error_code": "unknown_register",
+                  "retryable": false
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -3622,7 +4115,7 @@
         ],
         "summary": "Execute a batch of memory/CPU/port/freeze operations atomically",
         "operationId": "executeBatch",
-        "description": "Applies 1-64 memory, CPU register, I/O port, and freeze operations in order, in a single pass on the emulation thread - no other request can interleave mid-batch. Not a transaction: there is no rollback, only in-order application and (with on_error='abort', the default) an early stop once one op fails. Every op that was attempted gets a result; every op skipped by an abort gets status 'skipped'. Op count and per-batch byte budgets are deliberately tighter than the equivalent single-op routes - see /api/v1/dosbox/info's capabilities.batch. With webserver_token_scopes set, the route needs `write`, and `read` as well when the batch contains an op that hands data back (mem_read, mem_cas, cpu_read, port_read). Without it the whole batch is refused with 403 and error_code `insufficient_scope` before any op runs. A cpu_write to a segment register follows the rules of PUT /cpu/register: in protected mode a refused selector or any write to CS gives that op status `register_rejected`, and a selector whose descriptor is on an unmapped page gives `page_not_present`; both carry `message` and count as a failed op for on_error.",
+        "description": "Applies 1-64 memory, CPU register, I/O port, and freeze operations in order, in a single pass on the emulation thread - no other request can interleave mid-batch. Not a transaction: there is no rollback, only in-order application and (with on_error='abort', the default) an early stop once one op fails. Every op that was attempted gets a result; every op skipped by an abort gets status 'skipped'. Op count and per-batch byte budgets are deliberately tighter than the equivalent single-op routes - see /api/v1/dosbox/info's capabilities.batch. With webserver_token_scopes set, the route needs `write`, and `read` as well when the batch contains an op that hands data back (mem_read, mem_cas, cpu_read, port_read) or a mem_write whose `segment` is a register name: its result carries the resolved address, and with it the register's base. Without it the whole batch is refused with 403 and error_code `insufficient_scope` before any op runs. A cpu_write to a segment register follows the rules of PUT /cpu/register: in protected mode a refused selector or any write to CS gives that op status `register_rejected`, and a selector whose descriptor is on an unmapped page gives `page_not_present`; both carry `message` and count as a failed op for on_error.",
         "requestBody": {
           "required": true,
           "content": {
@@ -3678,7 +4171,7 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "403": {
-            "description": "The batch contains an op that hands data back (mem_read, mem_cas, cpu_read, port_read) and the token lacks the `read` scope (error_code `insufficient_scope`), or the request was refused before routing (see the Forbidden response).",
+            "description": "The batch contains an op that hands data back (mem_read, mem_cas, cpu_read, port_read, or a mem_write through a segment register) and the token lacks the `read` scope (error_code `insufficient_scope`), or the request was refused before routing (see the Forbidden response).",
             "content": {
               "application/json": {
                 "schema": {
@@ -3814,13 +4307,13 @@
         ],
         "summary": "Browse directories under the configured mount bases",
         "operationId": "mountDirectories",
-        "description": "Directory browser backing mount_allowed_bases: with no path parameter, lists the configured bases themselves; with one, lists the immediate subdirectories of that path (which must be a directory under one of the bases). Lets an agent or the web control panel navigate to a mount target without already knowing the exact host path. Returned paths are independently re-validated against the same policy drive/mount enforces, so a path returned here will not then be refused. The whitelist check comes before anything else is said about the path: whatever lies outside the bases gets the same 403, whether it exists or not and whether it is a directory or a file. The path has to be under a base as written (made absolute, with . and .. folded) and again with its symlinks resolved, so a path that only reaches a base through a symlinked alias of it is outside too. Use the paths this route returns.",
+        "description": "Directory browser backing mount_allowed_bases: with no path parameter, lists the configured bases themselves (only a missing parameter does; `path=` with an empty value is a path like any other, lies under no base and gets the 403); with one, lists the immediate subdirectories of that path (which must be a directory under one of the bases). Lets an agent or the web control panel navigate to a mount target without already knowing the exact host path. Returned paths are independently re-validated against the same policy drive/mount enforces, so a path returned here will not then be refused. The whitelist check comes before anything else is said about the path: whatever lies outside the bases gets the same 403, whether it exists or not and whether it is a directory or a file. The path has to be under a base as written (made absolute, with . and .. folded) and again with its symlinks resolved, so a path that only reaches a base through a symlinked alias of it is outside too. Use the paths this route returns.",
         "parameters": [
           {
             "name": "path",
             "in": "query",
             "required": false,
-            "description": "Directory to list. Omit to list the configured allowed_bases themselves. An empty value or one with a NUL byte counts as outside the bases.",
+            "description": "Directory to list. Leave the parameter out to list the configured allowed_bases themselves. An empty value (`?path=`) or one with a NUL byte counts as outside the bases: 403 `outside_whitelist`.",
             "schema": {
               "type": "string"
             }
@@ -4057,6 +4550,24 @@
             "description": "Deleted.",
             "content": {
               "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "name"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "deleted"
+                      ]
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  }
+                },
                 "example": {
                   "status": "deleted",
                   "name": "install-run-1"
@@ -4068,7 +4579,17 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "404": {
-            "description": "No recording by that name."
+            "description": "No recording by that name.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "No recording named 'intro'"
+                }
+              }
+            }
           }
         }
       }
@@ -4086,11 +4607,61 @@
             "description": "Whether the debugger is currently stopped, and the last stop record.",
             "content": {
               "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "debugging",
+                    "stop"
+                  ],
+                  "properties": {
+                    "debugging": {
+                      "type": "boolean",
+                      "description": "Whether the guest is stopped in the debugger now."
+                    },
+                    "stop": {
+                      "$ref": "#/components/schemas/DebugStop"
+                    }
+                  }
+                },
                 "example": {
                   "debugging": true,
                   "stop": {
                     "stop_id": 3,
-                    "reason": "breakpoint"
+                    "reason": "breakpoint",
+                    "registers": {
+                      "eax": 4660,
+                      "ebx": 0,
+                      "ecx": 255,
+                      "edx": 0,
+                      "esi": 256,
+                      "edi": 0,
+                      "esp": 65532,
+                      "ebp": 0,
+                      "eip": 256,
+                      "flags": 514,
+                      "cs": 4096,
+                      "ds": 4096,
+                      "es": 4096,
+                      "ss": 4096,
+                      "fs": 0,
+                      "gs": 0
+                    },
+                    "linear_eip": 65792,
+                    "protected_mode": false,
+                    "core": "normal",
+                    "code_bytes": "uDQSzSGQkJDDAAAAAAAAAA==",
+                    "breakpoint": {
+                      "type": "execute",
+                      "segment": 4096,
+                      "offset": 256,
+                      "int": 0,
+                      "ah": 0,
+                      "al": 0,
+                      "id": 1,
+                      "index": 0,
+                      "once": false,
+                      "hit_count": 1
+                    }
                   }
                 }
               }
@@ -4115,18 +4686,128 @@
         "operationId": "debugPause",
         "responses": {
           "200": {
-            "description": "Paused (or already paused).",
+            "description": "Paused (or already paused). stop is the stop the guest is in.",
             "content": {
               "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "debugging",
+                    "stop"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ok"
+                      ]
+                    },
+                    "debugging": {
+                      "type": "boolean",
+                      "description": "Whether the guest is stopped in the debugger now."
+                    },
+                    "stop": {
+                      "$ref": "#/components/schemas/DebugStop"
+                    }
+                  }
+                },
                 "example": {
                   "status": "ok",
-                  "debugging": true
+                  "debugging": true,
+                  "stop": {
+                    "stop_id": 3,
+                    "reason": "paused",
+                    "registers": {
+                      "eax": 4660,
+                      "ebx": 0,
+                      "ecx": 255,
+                      "edx": 0,
+                      "esi": 256,
+                      "edi": 0,
+                      "esp": 65532,
+                      "ebp": 0,
+                      "eip": 256,
+                      "flags": 514,
+                      "cs": 4096,
+                      "ds": 4096,
+                      "es": 4096,
+                      "ss": 4096,
+                      "fs": 0,
+                      "gs": 0
+                    },
+                    "linear_eip": 65792,
+                    "protected_mode": false,
+                    "core": "normal",
+                    "code_bytes": "uDQSzSGQkJDDAAAAAAAAAA==",
+                    "breakpoint": null
+                  }
                 }
               }
             }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "500": {
+            "description": "The debugger could not be entered. The body has the shape of the 200 answer with status `failed` and debugging false; stop is the last stop published.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "debugging",
+                    "stop"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "failed"
+                      ]
+                    },
+                    "debugging": {
+                      "type": "boolean"
+                    },
+                    "stop": {
+                      "$ref": "#/components/schemas/DebugStop"
+                    }
+                  }
+                },
+                "example": {
+                  "status": "failed",
+                  "debugging": false,
+                  "stop": {
+                    "stop_id": 2,
+                    "reason": "step",
+                    "registers": {
+                      "eax": 4660,
+                      "ebx": 0,
+                      "ecx": 255,
+                      "edx": 0,
+                      "esi": 256,
+                      "edi": 0,
+                      "esp": 65532,
+                      "ebp": 0,
+                      "eip": 256,
+                      "flags": 514,
+                      "cs": 4096,
+                      "ds": 4096,
+                      "es": 4096,
+                      "ss": 4096,
+                      "fs": 0,
+                      "gs": 0
+                    },
+                    "linear_eip": 65792,
+                    "protected_mode": false,
+                    "core": "normal",
+                    "code_bytes": "uDQSzSGQkJDDAAAAAAAAAA==",
+                    "breakpoint": null
+                  }
+                }
+              }
+            }
           },
           "501": {
             "$ref": "#/components/responses/DebuggerNotBuilt"
@@ -4143,9 +4824,35 @@
         "operationId": "debugContinue",
         "responses": {
           "200": {
-            "description": "Resumed. The next stop (if any) happens asynchronously - poll GET /debug/wait?since_stop_id=resumed_from_stop_id.",
+            "description": "Resumed, or status `not_paused` when the guest was not stopped. The next stop (if any) happens asynchronously - poll GET /debug/wait?since_stop_id=resumed_from_stop_id.",
             "content": {
               "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "debugging",
+                    "resumed_from_stop_id"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ok",
+                        "not_paused"
+                      ],
+                      "description": "`not_paused` when the guest was already running; nothing was done."
+                    },
+                    "debugging": {
+                      "type": "boolean",
+                      "description": "Whether the guest is stopped in the debugger now."
+                    },
+                    "resumed_from_stop_id": {
+                      "type": "integer",
+                      "description": "The stop_id that was current when the request ran. Pass it as since_stop_id to GET /debug/wait to get the stop that follows."
+                    }
+                  }
+                },
                 "example": {
                   "status": "ok",
                   "debugging": false,
@@ -4160,7 +4867,8 @@
           "501": {
             "$ref": "#/components/responses/DebuggerNotBuilt"
           }
-        }
+        },
+        "description": "Resumes the guest. When the guest is not stopped the call changes nothing and answers status `not_paused`. All breakpoints are armed again on the way out, including execute breakpoints whose trap byte the guest had overwritten."
       }
     },
     "/api/v1/debug/step": {
@@ -4169,20 +4877,90 @@
           "Debug"
         ],
         "summary": "Single-step one or more instructions",
-        "description": "Optional JSON body: {\"count\": N} to step N instructions in one call (default 1). N is bounded; see debug.h's DEBUG_MaxStepCount.",
+        "description": "Runs `count` instructions (default 1) and stops again. The body is optional; when one is sent it must be a JSON object, and `count` a JSON integer in 1..64, else 400. A step is exactly one instruction on every core: with a dynamic core configured the instruction runs on the normal core, so a step never takes the rest of a translated block along. A burst that runs into a breakpoint ends there with stop reason `breakpoint`, the instruction under it not yet executed.",
         "operationId": "debugStep",
         "responses": {
           "200": {
             "description": "Stepped. status is 'not_paused' when the emulator wasn't stopped to begin with, and 'pending' (no stop) when the step's stop was not published within the wait window - poll GET /debug/wait?since_stop_id=resumed_from_stop_id. A burst that runs into a breakpoint ends early with stop reason 'breakpoint'.",
             "content": {
               "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "debugging",
+                    "resumed_from_stop_id"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ok",
+                        "pending",
+                        "not_paused"
+                      ],
+                      "description": "`ok`: the step's stop is in `stop`. `pending`: the stop was not published within 2 seconds (or four waits were already blocked); there is no `stop`, poll GET /debug/wait. `not_paused`: the guest was not stopped and nothing was stepped."
+                    },
+                    "debugging": {
+                      "type": "boolean",
+                      "description": "Whether the guest is stopped in the debugger now."
+                    },
+                    "resumed_from_stop_id": {
+                      "type": "integer",
+                      "description": "The stop_id that was current when the request ran. Pass it as since_stop_id to GET /debug/wait to get the stop that follows."
+                    },
+                    "stop": {
+                      "$ref": "#/components/schemas/DebugStop",
+                      "description": "With status `ok` the stop the step ended in; with `not_paused` the last stop published. Absent with `pending`."
+                    }
+                  }
+                },
                 "example": {
                   "status": "ok",
                   "debugging": true,
+                  "resumed_from_stop_id": 3,
                   "stop": {
                     "stop_id": 4,
-                    "reason": "step"
+                    "reason": "step",
+                    "registers": {
+                      "eax": 4660,
+                      "ebx": 0,
+                      "ecx": 255,
+                      "edx": 0,
+                      "esi": 256,
+                      "edi": 0,
+                      "esp": 65532,
+                      "ebp": 0,
+                      "eip": 256,
+                      "flags": 514,
+                      "cs": 4096,
+                      "ds": 4096,
+                      "es": 4096,
+                      "ss": 4096,
+                      "fs": 0,
+                      "gs": 0
+                    },
+                    "linear_eip": 65792,
+                    "protected_mode": false,
+                    "core": "normal",
+                    "code_bytes": "uDQSzSGQkJDDAAAAAAAAAA==",
+                    "breakpoint": null
                   }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not valid JSON or not a JSON object, or `count` is not an integer in 1..64. error_code is `invalid_argument`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "count must be 1..64",
+                  "error_code": "invalid_argument",
+                  "retryable": false
                 }
               }
             }
@@ -4192,6 +4970,28 @@
           },
           "501": {
             "$ref": "#/components/responses/DebuggerNotBuilt"
+          }
+        },
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "count": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 64,
+                    "default": 1,
+                    "description": "Instructions to step. A JSON integer; floats, booleans and strings are a 400."
+                  }
+                }
+              },
+              "example": {
+                "count": 4
+              }
+            }
           }
         }
       }
@@ -4205,12 +5005,48 @@
         "operationId": "debugStepOver",
         "responses": {
           "200": {
-            "description": "Armed a one-shot breakpoint past the current instruction, or fell back to a plain step when the current instruction isn't one of call/int/loop/rep. stop is only present for the plain-step fallback once its stop was published (status 'pending' if it was not in time) - otherwise poll GET /debug/wait?since_stop_id=resumed_from_stop_id.",
+            "description": "Armed a one-shot breakpoint past the current instruction (stepped_over true, status `ok`, no stop: poll GET /debug/wait?since_stop_id=resumed_from_stop_id), or fell back to a single step, which answers like POST /debug/step. status is `not_paused` when the guest was not stopped.",
             "content": {
               "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "stepped_over",
+                    "status",
+                    "debugging",
+                    "resumed_from_stop_id"
+                  ],
+                  "properties": {
+                    "stepped_over": {
+                      "type": "boolean",
+                      "description": "True when a one-shot breakpoint was planted and the guest resumed; false for the single-step fallback and for `not_paused`."
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ok",
+                        "pending",
+                        "not_paused"
+                      ],
+                      "description": "`ok`: the step's stop is in `stop`. `pending`: the stop was not published within 2 seconds (or four waits were already blocked); there is no `stop`, poll GET /debug/wait. `not_paused`: the guest was not stopped and nothing was stepped."
+                    },
+                    "debugging": {
+                      "type": "boolean",
+                      "description": "Whether the guest is stopped in the debugger now."
+                    },
+                    "resumed_from_stop_id": {
+                      "type": "integer",
+                      "description": "The stop_id that was current when the request ran. Pass it as since_stop_id to GET /debug/wait to get the stop that follows."
+                    },
+                    "stop": {
+                      "$ref": "#/components/schemas/DebugStop",
+                      "description": "Only for the single-step fallback with status `ok`."
+                    }
+                  }
+                },
                 "example": {
-                  "status": "ok",
                   "stepped_over": true,
+                  "status": "ok",
                   "debugging": false,
                   "resumed_from_stop_id": 5
                 }
@@ -4224,7 +5060,7 @@
             "$ref": "#/components/responses/DebuggerNotBuilt"
           }
         },
-        "description": "Steps over a call, int, loop or rep by planting a one-shot breakpoint behind it; any other instruction is a plain step. The one-shot breakpoint is removed at the next stop of any kind (another breakpoint, a pause, a step), not only when its target is reached."
+        "description": "Steps over a call, int, loop or rep by planting a one-shot breakpoint behind it; any other instruction is a plain single step. The one-shot breakpoint is removed at the next stop of any kind (another breakpoint, a pause, a step), not only when its target is reached. In a build without the heavy debugger no breakpoint can be planted in ROM: when the instruction behind the call is there, the request falls back to a single step as well, which goes into the call (stepped_over false)."
       }
     },
     "/api/v1/debug/run_to": {
@@ -4246,10 +5082,14 @@
                 ],
                 "properties": {
                   "segment": {
-                    "type": "integer"
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 65535
                   },
                   "offset": {
-                    "type": "integer"
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 4294967295
                   }
                 }
               },
@@ -4262,9 +5102,30 @@
         },
         "responses": {
           "200": {
-            "description": "Armed a one-shot breakpoint at segment:offset and resumed. The actual stop happens asynchronously - poll GET /debug/wait?since_stop_id=resumed_from_stop_id.",
+            "description": "Armed a one-shot breakpoint at segment:offset and resumed, or status `not_paused`. The actual stop happens asynchronously - poll GET /debug/wait?since_stop_id=resumed_from_stop_id.",
             "content": {
               "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "resumed_from_stop_id"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ok",
+                        "not_paused"
+                      ],
+                      "description": "`not_paused` when the guest was running; nothing was armed."
+                    },
+                    "resumed_from_stop_id": {
+                      "type": "integer",
+                      "description": "The stop_id that was current when the request ran. Pass it as since_stop_id to GET /debug/wait to get the stop that follows."
+                    }
+                  }
+                },
                 "example": {
                   "status": "ok",
                   "resumed_from_stop_id": 6
@@ -4273,7 +5134,19 @@
             }
           },
           "400": {
-            "$ref": "#/components/responses/BadRequest"
+            "description": "A missing or out-of-range field, a segment:offset outside emulated memory, or a target in read-only memory in a build without the heavy debugger. error_code is `invalid_argument`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "segment:offset is in read-only memory, where this build cannot place a breakpoint (it needs the heavy debugger)",
+                  "error_code": "invalid_argument",
+                  "retryable": false
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -4282,7 +5155,7 @@
             "$ref": "#/components/responses/DebuggerNotBuilt"
           }
         },
-        "description": "Plants a one-shot breakpoint at segment:offset and resumes. The one-shot breakpoint is removed at the next stop of any kind (another breakpoint, a pause, a step), not only when its target is reached. 400 when segment:offset wraps past 4 GiB or, with paging off, lies outside emulated memory, in any CPU mode."
+        "description": "Plants a one-shot breakpoint at segment:offset and resumes. The one-shot breakpoint is removed at the next stop of any kind (another breakpoint, a pause, a step), not only when its target is reached. 400 when segment:offset wraps past 4 GiB or, with paging off, lies outside emulated memory, in any CPU mode. Also 400 when the guest is stopped and the target is in ROM in a build without the heavy debugger: no breakpoint can be placed there, so the guest would run on with nothing to stop it. When the guest is not stopped the call does nothing and answers status `not_paused`."
       }
     },
     "/api/v1/debug/step_out": {
@@ -4291,13 +5164,34 @@
           "Debug"
         ],
         "summary": "Run until the current function returns",
-        "description": "Backtraces (heuristically, real mode has no reliable frame pointer chain) to the caller's return address and plants a one-shot breakpoint there. The one-shot breakpoint is removed at the next stop of any kind (another breakpoint, a pause, a step), not only when its target is reached. The caller frame counts as low confidence, and the call answers `no_confident_caller_frame`, also when the call site is confirmed but BP does not look like the frame of the routine at the PC (a routine without a frame leaves BP at its caller's).",
+        "description": "Backtraces (heuristically, real mode has no reliable frame pointer chain) to the caller's return address and plants a one-shot breakpoint there. The one-shot breakpoint is removed at the next stop of any kind (another breakpoint, a pause, a step), not only when its target is reached. The caller frame counts as low confidence, and the call answers `no_confident_caller_frame`, also when the call site is confirmed but BP does not look like the frame of the routine at the PC (a routine without a frame leaves BP at its caller's). The same answer comes when the return address is in ROM in a build without the heavy debugger, where no breakpoint can be placed.",
         "operationId": "debugStepOut",
         "responses": {
           "200": {
             "description": "status is 'no_confident_caller_frame' when the backtrace couldn't resolve a caller to aim at (nothing is armed in that case), or 'not_paused' when the emulator wasn't stopped. On 'ok', poll GET /debug/wait?since_stop_id=resumed_from_stop_id for the actual stop.",
             "content": {
               "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "resumed_from_stop_id"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ok",
+                        "not_paused",
+                        "no_confident_caller_frame"
+                      ]
+                    },
+                    "resumed_from_stop_id": {
+                      "type": "integer",
+                      "description": "The stop_id that was current when the request ran. Pass it as since_stop_id to GET /debug/wait to get the stop that follows."
+                    }
+                  }
+                },
                 "example": {
                   "status": "ok",
                   "resumed_from_stop_id": 7
@@ -4320,7 +5214,7 @@
           "Debug"
         ],
         "summary": "Call a guest routine from the paused state and restore the machine",
-        "description": "Runs the routine at segment:offset like its callers do, once per case, each from the state the debugger is paused in, and restores guest RAM, VGA memory, CPU/FPU state, the decoder and the main loop afterwards. The return lands on a DOSBox callback (far16, near32) or on a 4-byte stub written at CS:stub_offset (near16; excluded from the diff). The stub has to lie in ordinary RAM: a stub_offset that lands in video memory, an EMS page or the HMA with A20 off is rejected with 400. Real DOS, BIOS and DPMI handlers answer the routine's interrupts. Hardware interrupts stay off unless timers is true, so the same inputs give the same result. Every port access, interrupt and DOSBox-side handler call (DOS, BIOS, EMS, mouse) is reported. Handler calls outside a short list of functions known to touch only guest RAM, port I/O, exceptions and elapsed machine time are listed per case in unrestored, since the restore cannot cover them. return: replace is for a state paused at the routine's first instruction. The routine runs on the emulation thread as one API command, so other requests wait until the call returns (bounded by timeout_ms); GET /status reports busy: true meanwhile. Paging must be off. Limits: capabilities.debug_call.",
+        "description": "Runs the routine at segment:offset like its callers do, once per case, each from the state the debugger is paused in, and restores guest RAM, VGA memory, CPU/FPU state, the decoder and the main loop afterwards. The return lands on a DOSBox callback (far16, near32) or on a 4-byte stub written at CS:stub_offset (near16; excluded from the diff). The stub has to lie in ordinary RAM: a stub_offset that lands in video memory, an EMS page or the HMA with A20 off is rejected with 400. Real DOS, BIOS and DPMI handlers answer the routine's interrupts. Hardware interrupts stay off unless timers is true, so the same inputs give the same result. Every port access, interrupt and DOSBox-side handler call (DOS, BIOS, EMS, mouse) is reported. Handler calls outside a short list of functions known to touch only guest RAM, port I/O, exceptions and elapsed machine time are listed per case in unrestored, since the restore cannot cover them. return: replace is for a state paused at the routine's first instruction. The routine runs on the emulation thread as one API command, so other requests wait until the call returns (bounded by timeout_ms); GET /status reports busy: true meanwhile. Paging must be off. Limits: capabilities.debug_call. Base64 in memory[].data that does not decode is a 400. A routine that ends up waiting inside a DOS or BIOS handler (INT 21h AH=0Ah for a line of input, anything that idles until a key or a tick arrives) cannot hang the request: the call ends within max_cycles and timeout_ms like any other, the case reports `returned: false` with an error, and `unrestored` names the handler that was abandoned halfway, since its emulator-side state stays as it was at that point.",
         "operationId": "debugCall",
         "requestBody": {
           "required": true,
@@ -4475,6 +5369,84 @@
             "description": "status ok with one result per case, or status not_paused when the debugger is not paused.",
             "content": {
               "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "ok",
+                        "not_paused"
+                      ]
+                    },
+                    "results": {
+                      "type": "array",
+                      "description": "One entry per case, in request order. Absent with status not_paused.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "returned": {
+                            "type": "boolean",
+                            "description": "Whether the routine reached its return address."
+                          },
+                          "error": {
+                            "type": [
+                              "string",
+                              "null"
+                            ],
+                            "description": "Why the case ended early (cycle or time budget, an exception, a handler left waiting), or null."
+                          },
+                          "cycles": {
+                            "type": "integer"
+                          },
+                          "timer_ticks": {
+                            "type": "integer"
+                          },
+                          "registers": {
+                            "type": "object",
+                            "additionalProperties": {
+                              "type": "integer"
+                            }
+                          },
+                          "ranges": {
+                            "type": "array",
+                            "items": {
+                              "type": "object"
+                            }
+                          },
+                          "ports": {
+                            "type": "array",
+                            "items": {
+                              "type": "object"
+                            }
+                          },
+                          "interrupts": {
+                            "type": "array",
+                            "items": {
+                              "type": "object"
+                            }
+                          },
+                          "handlers": {
+                            "type": "array",
+                            "items": {
+                              "type": "object"
+                            }
+                          },
+                          "unrestored": {
+                            "type": "array",
+                            "items": {
+                              "type": "string"
+                            },
+                            "description": "What the restore could not cover, one sentence per item: port I/O, handler calls outside the allow-list, exceptions, elapsed machine time, a switch to a dynamic core, and a DOS or BIOS handler that was still waiting when the call ended and was abandoned halfway. Empty when the machine is back as it was."
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
                 "example": {
                   "status": "ok",
                   "results": [
@@ -4527,7 +5499,19 @@
             }
           },
           "400": {
-            "$ref": "#/components/responses/BadRequest"
+            "description": "Invalid body: an unknown key, a field out of range, memory[].data that is not valid Base64 or is empty, a stub_offset outside ordinary RAM. error_code is `invalid_argument`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "memory[].data is not valid base64",
+                  "error_code": "invalid_argument",
+                  "retryable": false
+                }
+              }
+            }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
@@ -4544,7 +5528,7 @@
           "Debug"
         ],
         "summary": "Long-poll for the next debugger stop",
-        "description": "Blocks the calling connection (not a Bridge command, so it never holds the emulation thread) until a stop newer than since_stop_id is published or timeout_ms elapses. Without since_stop_id the call returns the current stop at once when the debugger is paused, and otherwise waits for the next stop; it never returns a stop that is already over.",
+        "description": "Blocks the calling connection (not a Bridge command, so it never holds the emulation thread) until a stop newer than since_stop_id is published or timeout_ms elapses. Without since_stop_id the call returns the current stop at once when the debugger is paused, and otherwise waits for the next stop; it never returns a stop that is already over. At most four debug waits can be blocked at once; a fifth gets 429.",
         "operationId": "debugWait",
         "parameters": [
           {
@@ -4552,36 +5536,136 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer"
+              "type": "integer",
+              "minimum": 0
             },
-            "description": "Return immediately if the current stop_id already exceeds this. When omitted: 0 while paused (the current stop is returned), the latest stop_id while running (wait for the next stop)."
+            "description": "Return immediately if the current stop_id already exceeds this. When omitted: 0 while paused (the current stop is returned), the latest stop_id while running (wait for the next stop). Anything but a non-negative integer is a 400."
           },
           {
             "name": "timeout_ms",
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer"
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 15000,
+              "default": 5000
             },
-            "description": "Bounded by wait.min_timeout_ms/max_timeout_ms in GET /dosbox/info's limits block."
+            "description": "1..15000, default 5000 (wait.min_timeout_ms/max_timeout_ms/default_timeout_ms in capabilities.wait.limits of GET /dosbox/info). Out of range or not an integer is a 400."
           }
         ],
         "responses": {
           "200": {
-            "description": "Either a new stop past since_stop_id, or a timeout with the live debugging state.",
+            "description": "The stop record with `satisfied` and `debugging` next to its fields. With satisfied true it is a stop newer than since_stop_id. On a timeout satisfied is false and the fields describe the latest stop published, which is not newer (stop_id 0 and reason never_stopped before the first stop).",
             "content": {
               "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/DebugStop"
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "satisfied",
+                        "debugging"
+                      ],
+                      "properties": {
+                        "satisfied": {
+                          "type": "boolean",
+                          "description": "True when a stop newer than since_stop_id was published. False on a timeout and when the server shuts down."
+                        },
+                        "debugging": {
+                          "type": "boolean",
+                          "description": "With satisfied true, whether the guest was stopped when that stop was published; otherwise whether it is stopped now."
+                        }
+                      }
+                    }
+                  ]
+                },
                 "example": {
-                  "satisfied": true,
                   "stop_id": 8,
                   "reason": "breakpoint",
+                  "registers": {
+                    "eax": 4660,
+                    "ebx": 0,
+                    "ecx": 255,
+                    "edx": 0,
+                    "esi": 256,
+                    "edi": 0,
+                    "esp": 65532,
+                    "ebp": 0,
+                    "eip": 256,
+                    "flags": 514,
+                    "cs": 4096,
+                    "ds": 4096,
+                    "es": 4096,
+                    "ss": 4096,
+                    "fs": 0,
+                    "gs": 0
+                  },
+                  "linear_eip": 65792,
+                  "protected_mode": false,
+                  "core": "normal",
+                  "code_bytes": "uDQSzSGQkJDDAAAAAAAAAA==",
+                  "breakpoint": {
+                    "type": "execute",
+                    "segment": 4096,
+                    "offset": 256,
+                    "int": 0,
+                    "ah": 0,
+                    "al": 0,
+                    "id": 1,
+                    "index": 0,
+                    "once": false,
+                    "hit_count": 1
+                  },
+                  "satisfied": true,
                   "debugging": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "since_stop_id or timeout_ms is not an integer or is out of range. error_code is `invalid_argument`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Invalid argument for timeout_ms: 99999 (out of range)",
+                  "error_code": "invalid_argument",
+                  "retryable": false
                 }
               }
             }
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          },
+          "429": {
+            "description": "Four debug waits are already blocked. error_code is `too_many_waiters`; retry once one of them has returned.",
+            "headers": {
+              "Retry-After": {
+                "description": "Seconds to wait before retrying.",
+                "schema": {
+                  "type": "integer"
+                }
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "Too many concurrent /api/v1/debug/wait requests (max 4)",
+                  "error_code": "too_many_waiters",
+                  "retryable": true
+                }
+              }
+            }
           },
           "501": {
             "$ref": "#/components/responses/DebuggerNotBuilt"
@@ -4603,25 +5687,30 @@
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "string"
+            },
+            "description": "Segment, 0..0xFFFF. Decimal, or hex with a 0x prefix.",
+            "example": "0x1000"
           },
           {
             "name": "offset",
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
-            }
+              "type": "string"
+            },
+            "description": "Offset, 0..0xFFFFFFFF. Decimal, or hex with a 0x prefix.",
+            "example": "0x100"
           },
           {
             "name": "count",
             "in": "path",
             "required": true,
             "schema": {
-              "type": "integer"
+              "type": "string"
             },
-            "description": "Bounded by disassemble.max_count in GET /dosbox/info's limits block."
+            "description": "Number of instructions, 1 up to disassemble.max_count in capabilities.disassemble.limits of GET /dosbox/info. Decimal, or hex with a 0x prefix.",
+            "example": "16"
           }
         ],
         "responses": {
@@ -4629,6 +5718,54 @@
             "description": "Decoded instructions. truncated is true when count instructions would have read past the end of emulated memory, or when an instruction after the first needs a byte in a page the guest has not mapped. An instruction that ends just before an unmapped page is still decoded.",
             "content": {
               "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "segment",
+                    "offset",
+                    "truncated",
+                    "instructions"
+                  ],
+                  "properties": {
+                    "segment": {
+                      "type": "integer"
+                    },
+                    "offset": {
+                      "type": "integer"
+                    },
+                    "truncated": {
+                      "type": "boolean"
+                    },
+                    "instructions": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "offset": {
+                            "type": "integer"
+                          },
+                          "length": {
+                            "type": "integer"
+                          },
+                          "text": {
+                            "type": "string"
+                          },
+                          "target": {
+                            "type": [
+                              "integer",
+                              "null"
+                            ],
+                            "description": "Target offset of a relative branch, else null."
+                          },
+                          "bytes": {
+                            "type": "string",
+                            "description": "The instruction bytes, base64-encoded."
+                          }
+                        }
+                      }
+                    }
+                  }
+                },
                 "example": {
                   "segment": 0,
                   "offset": 4660,
@@ -4684,9 +5821,10 @@
             "in": "query",
             "required": false,
             "schema": {
-              "type": "integer"
+              "type": "integer",
+              "minimum": 1
             },
-            "description": "Bounded by backtrace.max_frames in GET /dosbox/info's limits block; defaults to backtrace.default_frames."
+            "description": "1 up to backtrace.max_frames in capabilities.backtrace.limits of GET /dosbox/info; defaults to backtrace.default_frames. Out of range or not an integer is a 400."
           }
         ],
         "responses": {
@@ -4694,6 +5832,49 @@
             "description": "Frames from innermost outward. confidence is 'low' once BP stops looking like a real frame-pointer chain - real-mode DOS code has no guarantee it kept one at all.",
             "content": {
               "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "frames",
+                    "stopped_reason"
+                  ],
+                  "properties": {
+                    "frames": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "bp",
+                          "segment",
+                          "offset",
+                          "confidence"
+                        ],
+                        "properties": {
+                          "bp": {
+                            "type": "integer"
+                          },
+                          "segment": {
+                            "type": "integer"
+                          },
+                          "offset": {
+                            "type": "integer"
+                          },
+                          "confidence": {
+                            "type": "string",
+                            "enum": [
+                              "high",
+                              "low"
+                            ]
+                          }
+                        }
+                      }
+                    },
+                    "stopped_reason": {
+                      "type": "string",
+                      "description": "Why the walk ended, e.g. bp_zero, stack_read_fault or max_frames."
+                    }
+                  }
+                },
                 "example": {
                   "frames": [
                     {
@@ -4704,6 +5885,16 @@
                     }
                   ],
                   "stopped_reason": "bp_zero"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "max_frames is not an integer or is out of range. error_code is `invalid_argument`.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
                 }
               }
             }
@@ -4726,16 +5917,35 @@
             "description": "All currently registered breakpoints.",
             "content": {
               "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "breakpoints",
+                    "count"
+                  ],
+                  "properties": {
+                    "breakpoints": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/DebugBreakpoint"
+                      }
+                    },
+                    "count": {
+                      "type": "integer"
+                    }
+                  }
+                },
                 "example": {
                   "breakpoints": [
                     {
                       "id": 1,
                       "index": 0,
                       "type": "execute",
-                      "segment": 0,
+                      "segment": 4096,
                       "offset": 256,
                       "once": false,
                       "active": true,
+                      "unarmed_reason": null,
                       "hit_count": 0,
                       "ignore_count": 0,
                       "condition": null
@@ -4753,14 +5963,14 @@
             "$ref": "#/components/responses/DebuggerNotBuilt"
           }
         },
-        "description": "Breakpoints are disarmed for as long as the guest is stopped in the debugger and armed again on resume, so every entry reads `active: false` while paused. The one-shot breakpoint of run_to, step_over and step_out is not listed."
+        "description": "Breakpoints are disarmed for as long as the guest is stopped in the debugger and armed again on resume, so every entry reads `active: false` while paused, with unarmed_reason `paused`. While the guest runs, an execute breakpoint in a build without the heavy debugger can read `active: false` too: unarmed_reason says why (see DebugBreakpoint). The one-shot breakpoint of run_to, step_over and step_out is not listed, and neither are the debugger's own internal breakpoints."
       },
       "post": {
         "tags": [
           "Debug"
         ],
         "summary": "Add a breakpoint",
-        "description": "type is 'execute', 'interrupt', or 'memory'. execute/memory take segment+offset; interrupt takes int (0x00-0xFF) and optional ah/al (omit for wildcard). Optional: once (bool), ignore_count (int, mutually exclusive with once), condition (BreakpointCondition, mutually exclusive with once). memory breakpoints additionally need a heavy-debugger build - see capabilities.debugger in GET /dosbox/info - and return 501 otherwise even when C_DEBUGGER is on. memory breakpoints additionally accept an optional 'trigger' ('write', the default, or 'read'). segment:offset is resolved on the emulation thread the way the debugger itself resolves it (live CS base, descriptor base for a valid selector in protected mode, segment * 16 otherwise). In every CPU mode a location, or a memory condition's location, is rejected with 400 when base + offset runs past 4 GiB or, with paging off, past emulated memory; such an address used to wrap into low memory. At most 256 breakpoints can exist. A breakpoint added while the guest is running is armed at once and comes back with `active: true`; one added while paused comes back `active: false` and is armed by the next resume.",
+        "description": "type is 'execute', 'interrupt', or 'memory'. execute/memory take segment+offset; interrupt takes int (0x00-0xFF) and optional ah/al (omit for wildcard). Optional: once (bool), ignore_count (int, mutually exclusive with once), condition (BreakpointCondition, mutually exclusive with once). memory breakpoints additionally need a heavy-debugger build - see capabilities.debugger in GET /dosbox/info - and return 501 otherwise even when C_DEBUGGER is on. memory breakpoints additionally accept an optional 'trigger' ('write', the default, or 'read'). segment:offset is resolved on the emulation thread the way the debugger itself resolves it (live CS base, descriptor base for a valid selector in protected mode, segment * 16 otherwise). In every CPU mode a location, or a memory condition's location, is rejected with 400 when base + offset runs past 4 GiB or, with paging off, past emulated memory; such an address used to wrap into low memory. At most 256 breakpoints can exist. A breakpoint added while the guest is running is armed at once and comes back with `active: true`; one added while paused comes back `active: false` and is armed by the next resume. In a build without the heavy debugger an execute breakpoint is a 0xCC written over the instruction. One at an address in ROM is accepted but cannot fire (`unarmed_reason: read_only_memory`), and a host write over an armed one (PUT /memory, batch, freeze, Lua) leaves the trap in place: the written byte is what reads return and what stays once the breakpoint is disarmed, and the breakpoint keeps firing. capabilities.debugger.limits.exact_execute_breakpoints says whether execute breakpoints fire on every instruction with the core in use.",
         "operationId": "debugAddBreakpoint",
         "requestBody": {
           "required": true,
@@ -4827,21 +6037,43 @@
         },
         "responses": {
           "200": {
-            "description": "Created. Echoes back the stored breakpoint, including the id and index the engine assigned.",
+            "description": "Created. Echoes back the stored breakpoint, including the id and index the engine assigned. Added while the guest is stopped it reads `active: false`, `unarmed_reason: paused`.",
             "content": {
               "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/DebugBreakpoint"
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "status"
+                      ],
+                      "properties": {
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "ok"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                },
                 "example": {
-                  "status": "ok",
                   "id": 1,
                   "index": 0,
                   "type": "execute",
-                  "segment": 0,
+                  "segment": 4096,
                   "offset": 256,
                   "once": false,
                   "active": true,
+                  "unarmed_reason": null,
                   "hit_count": 0,
                   "ignore_count": 0,
-                  "condition": null
+                  "condition": null,
+                  "status": "ok"
                 }
               }
             }
@@ -4868,7 +6100,17 @@
             "$ref": "#/components/responses/Unauthorized"
           },
           "501": {
-            "$ref": "#/components/responses/DebuggerNotBuilt"
+            "description": "The debugger is not built into this binary, or type is `memory` and the build has no heavy debugger (see capabilities.debugger in GET /api/v1/dosbox/info).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "debug_breakpoints: debugger capability not built in this binary"
+                }
+              }
+            }
           }
         }
       },
@@ -4877,7 +6119,7 @@
           "Debug"
         ],
         "summary": "Delete breakpoints",
-        "description": "Body is optional. Specify exactly one of 'id' or 'index' to delete a single breakpoint; omit the body (or send an empty one) to delete all.",
+        "description": "Body is optional. Specify exactly one of 'id' or 'index' to delete a single breakpoint; omit the body (or send an empty one) to delete all. The debugger's own internal breakpoints cannot be deleted, whatever id is sent: that is a 404.",
         "operationId": "debugDeleteBreakpoints",
         "requestBody": {
           "required": false,
@@ -4905,6 +6147,27 @@
             "description": "Deleted. An empty body deletes all breakpoints (status 'cleared'); a body with 'id' or 'index' deletes just that one (status 'removed').",
             "content": {
               "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "cleared",
+                        "removed"
+                      ]
+                    },
+                    "id": {
+                      "type": "integer"
+                    },
+                    "index": {
+                      "type": "integer"
+                    }
+                  }
+                },
                 "example": {
                   "status": "removed",
                   "id": 1
@@ -4947,6 +6210,24 @@
             "description": "All currently registered watched variables.",
             "content": {
               "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "watches",
+                    "count"
+                  ],
+                  "properties": {
+                    "watches": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/DebugWatch"
+                      }
+                    },
+                    "count": {
+                      "type": "integer"
+                    }
+                  }
+                },
                 "example": {
                   "watches": [
                     {
@@ -5015,6 +6296,27 @@
             "description": "Created. Echoes back the stored watch, including its live value.",
             "content": {
               "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/DebugWatch"
+                    },
+                    {
+                      "type": "object",
+                      "required": [
+                        "status"
+                      ],
+                      "properties": {
+                        "status": {
+                          "type": "string",
+                          "enum": [
+                            "ok"
+                          ]
+                        }
+                      }
+                    }
+                  ]
+                },
                 "example": {
                   "status": "ok",
                   "name": "player_hp",
@@ -5083,6 +6385,24 @@
             "description": "Deleted. An empty body deletes all watches (status 'cleared'); a body with 'address' deletes all watches at that address (status 'removed').",
             "content": {
               "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status"
+                  ],
+                  "properties": {
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "cleared",
+                        "removed"
+                      ]
+                    },
+                    "address": {
+                      "type": "integer"
+                    }
+                  }
+                },
                 "example": {
                   "status": "removed",
                   "address": 4276334
@@ -5125,6 +6445,27 @@
             "description": "Tail of the debug log, up to script.max_log_tail_bytes.",
             "content": {
               "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "path",
+                    "truncated",
+                    "content"
+                  ],
+                  "properties": {
+                    "path": {
+                      "type": "string",
+                      "description": "Host path of the log file."
+                    },
+                    "truncated": {
+                      "type": "boolean",
+                      "description": "True when the file is longer than the tail returned."
+                    },
+                    "content": {
+                      "type": "string"
+                    }
+                  }
+                },
                 "example": {
                   "path": "/home/user/.local/share/dosbox-automation/lua-logs/demo.log",
                   "truncated": false,
@@ -5165,7 +6506,7 @@
           "Wait"
         ],
         "summary": "Long-poll for a condition",
-        "description": "One request, one wait: blocks the calling connection (never the emulation thread) until the condition named by 'for' is satisfied or timeout_ms elapses. 'for' is one of text, screen_change, frames, replay_done, memory, stopped, script_done, program, each taking its own extra fields - see the engine's wait.h for the full per-condition field list. reason on return is 'matched', 'timeout', 'emulator_stopped' (a frame-driven condition can't progress while paused), 'shutting_down', or 'error'. With webserver_token_scopes set, the route needs `read` plus the scope of whatever the condition observes: `media` for text and screen_change, `input` for replay_done, `debug` for stopped, `script` for script_done; frames, memory and program need nothing beyond `read`. A token without that scope gets 403 with error_code `insufficient_scope` once the body has parsed, and no wait is started.",
+        "description": "One request, one wait: blocks the calling connection (never the emulation thread) until the condition named by 'for' is satisfied or timeout_ms elapses. 'for' is one of text, screen_change, frames, replay_done, memory, stopped, script_done, program, each taking its own extra fields: text takes `pattern` (required, not empty) and `ignore_case`; screen_change takes `baseline_hash` (required) and `source`; frames takes `count` (required); memory takes `addr` and `value` (required), `width` and `op`; program takes an optional `pattern` and without one waits for the running program to change; replay_done, stopped and script_done take nothing. Every condition takes `timeout_ms`. The numeric fields (`timeout_ms`, `count`, `addr`, `width`, `value`) must be JSON integers in range: a float (2.0 and 1e3 included), a boolean, a string or a negative number is a 400, and `value` has to fit in `width` bytes, since a wider value could never be read back from the cell. reason on return is 'matched', 'timeout', 'emulator_stopped' (a frame-driven condition can't progress while paused), 'shutting_down', or 'error'. With webserver_token_scopes set, the route needs `read` plus the scope of whatever the condition observes: `media` for text and screen_change, `input` for replay_done, `debug` for stopped, `script` for script_done; frames, memory and program need nothing beyond `read`. A token without that scope gets 403 with error_code `insufficient_scope` once the body has parsed, and no wait is started.",
         "operationId": "waitFor",
         "requestBody": {
           "required": true,
@@ -5192,11 +6533,14 @@
                   },
                   "timeout_ms": {
                     "type": "integer",
-                    "description": "Bounded by wait.min_timeout_ms/max_timeout_ms in GET /dosbox/info's limits block."
+                    "minimum": 1,
+                    "maximum": 15000,
+                    "default": 5000,
+                    "description": "1..15000, default 5000 (wait.min_timeout_ms/max_timeout_ms/default_timeout_ms in capabilities.wait.limits of GET /dosbox/info). A JSON integer."
                   },
                   "pattern": {
                     "type": "string",
-                    "description": "'text'/'program' conditions."
+                    "description": "'text' condition (required, at most 256 bytes) and 'program' condition (optional)."
                   },
                   "ignore_case": {
                     "type": "boolean",
@@ -5216,11 +6560,15 @@
                   },
                   "count": {
                     "type": "integer",
-                    "description": "'frames' condition: how many frames from now."
+                    "minimum": 1,
+                    "maximum": 100000,
+                    "description": "'frames' condition, required: how many frames from now. A JSON integer."
                   },
                   "addr": {
                     "type": "integer",
-                    "description": "'memory' condition."
+                    "minimum": 0,
+                    "maximum": 4294967295,
+                    "description": "'memory' condition, required: linear address. A JSON integer."
                   },
                   "width": {
                     "type": "integer",
@@ -5229,11 +6577,13 @@
                       2,
                       4
                     ],
-                    "description": "'memory' condition, default 1."
+                    "description": "'memory' condition, default 1. A JSON integer."
                   },
                   "value": {
                     "type": "integer",
-                    "description": "'memory' condition."
+                    "minimum": 0,
+                    "maximum": 4294967295,
+                    "description": "'memory' condition, required. A JSON integer that fits `width`: 0..255 for 1, 0..65535 for 2, 0..4294967295 for 4."
                   },
                   "op": {
                     "type": "string",
@@ -5262,6 +6612,34 @@
             "description": "The wait ended, either satisfied or on timeout/error - both are 200, not an HTTP-level failure. Extra fields beyond satisfied/reason/for depend on which condition was requested (e.g. text_hash for 'text', frame for 'frames', value for 'memory').",
             "content": {
               "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "satisfied",
+                    "reason",
+                    "for"
+                  ],
+                  "additionalProperties": true,
+                  "properties": {
+                    "satisfied": {
+                      "type": "boolean"
+                    },
+                    "reason": {
+                      "type": "string",
+                      "enum": [
+                        "matched",
+                        "timeout",
+                        "emulator_stopped",
+                        "shutting_down",
+                        "error"
+                      ]
+                    },
+                    "for": {
+                      "type": "string",
+                      "description": "The condition that was waited on."
+                    }
+                  }
+                },
                 "example": {
                   "satisfied": true,
                   "reason": "matched",
@@ -5420,7 +6798,7 @@
         "name": "If-Match",
         "in": "header",
         "required": false,
-        "description": "Base64-encoded expected current bytes for an atomic compare-and-swap.",
+        "description": "Base64-encoded expected current bytes for an atomic compare-and-swap, optionally in double quotes. With token scopes set, sending it makes the write need the `read` scope too.",
         "schema": {
           "type": "string"
         }
@@ -5503,7 +6881,7 @@
         }
       },
       "Forbidden": {
-        "description": "Refused before routing. error_code is `forbidden_host` (Host header missing, repeated, malformed or not an accepted name), `forbidden_origin` (Origin header is not this request's own Host), `forbidden_fetch_site` (Sec-Fetch-Site is neither same-origin nor none on an API route) or `insufficient_scope` (the token lacks the scope the route needs, see webserver_token_scopes). Any route can return this. POST /api/v1/wait and POST /api/v1/batch decide their scope from the request body and so answer `insufficient_scope` from the handler, after the body has parsed.",
+        "description": "Refused before routing. error_code is `forbidden_host` (Host header missing, repeated, malformed or not an accepted name), `forbidden_origin` (Origin header is not this request's own Host), `forbidden_fetch_site` (Sec-Fetch-Site is neither same-origin nor none on an API route) or `insufficient_scope` (the token lacks the scope the route needs, see webserver_token_scopes). Any route can return this. POST /api/v1/wait and POST /api/v1/batch decide their scope from the request body and so answer `insufficient_scope` from the handler, after the body has parsed. PUT /api/v1/memory decides it from the path and the If-Match header.",
         "content": {
           "application/json": {
             "schema": {
@@ -5820,8 +7198,10 @@
         "description": "One input event. Unknown fields are rejected with a 400 naming the allowed fields for the event type.",
         "properties": {
           "t": {
-            "type": "integer",
-            "description": "Absolute position on the sequence timeline in milliseconds (recording format). Mutually exclusive with 'delay_ms'."
+            "type": "number",
+            "minimum": 0,
+            "maximum": 86400000,
+            "description": "Absolute position on the sequence timeline in milliseconds (recording format). A JSON number, fractions allowed; recordings emit fractions. A boolean or a string is a 400. Mutually exclusive with 'delay_ms'."
           },
           "type": {
             "type": "string",
@@ -5834,7 +7214,7 @@
           },
           "key": {
             "type": "string",
-            "description": "Key name, e.g. KBD_enter. Required for key events and must be a string."
+            "description": "Key name, e.g. KBD_enter. Required for key events and must be a string. KBD_NONE is not a key and is rejected with 400 like any unknown name."
           },
           "pressed": {
             "type": "boolean",
@@ -5870,11 +7250,13 @@
           "delay_ms": {
             "type": "number",
             "minimum": 0,
-            "description": "Wait this many milliseconds after the previous event before firing (relative timing; the natural form for hand-written sequences). Mutually exclusive with 't'."
+            "description": "Wait this many milliseconds after the previous event before firing (relative timing; the natural form for hand-written sequences). A JSON number, fractions allowed; a boolean or a string is a 400. Mutually exclusive with 't'."
           },
           "frame": {
             "type": "integer",
-            "description": "Frame number for frame-locked replay (recording format), counted from the first frame rendered after the chain was armed. Give it on every event of the sequence or on none; a mix is a 400."
+            "minimum": 0,
+            "maximum": 1000000000,
+            "description": "Frame number for frame-locked replay (recording format), counted from the first frame rendered after the chain was armed. Must be a JSON integer in 0..1000000000 (capabilities.input.limits.max_event_frame): a float (2.0 and 1e3 included), a boolean or a string is a 400. Give it on every event of the sequence or on none; a mix is a 400."
           },
           "x_abs": {
             "type": "integer",
@@ -5957,7 +7339,11 @@
             ]
           },
           "key": {
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Key name for a key event, one that /input/sequence takes back. null stands for a key that has no name; recording leaves such keys out, so a dump does not normally contain one, and an event with a null key cannot be posted back. Never \"KBD_NONE\"."
           },
           "pressed": {
             "type": "boolean"
@@ -6019,7 +7405,8 @@
             "type": "array",
             "items": {
               "$ref": "#/components/schemas/InputEvent"
-            }
+            },
+            "description": "An empty array is accepted and schedules nothing: the answer is events_scheduled 0 and GET /input/replay/status goes on reporting the chain that ran last."
           },
           "recording": {
             "type": "string",
@@ -6434,7 +7821,11 @@
           },
           "type": {
             "type": "string",
-            "description": "M for middle, Z for last block."
+            "enum": [
+              "M",
+              "Z"
+            ],
+            "description": "The MCB type as a one-letter string: \"M\" for a block with more behind it, \"Z\" for the last block of the chain. Never the raw byte (77 or 90)."
           },
           "pspSegment": {
             "type": "integer",
@@ -6636,14 +8027,18 @@
         "type": "object",
         "properties": {
           "path": {
-            "type": "string",
-            "nullable": true,
+            "type": [
+              "string",
+              "null"
+            ],
             "description": "Canonical path of the listed directory, or null for the top-level bases view."
           },
           "parent": {
-            "type": "string",
-            "nullable": true,
-            "description": "Path one level up, still within some allowed base. Empty string means \"go back to the top-level bases view\"; null means there is no parent (already at the top-level view)."
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Path one level up, still within some allowed base. An empty string means the level above is the top-level bases view: ask for it by leaving the path parameter out, since `path=` with an empty value is a 403. null means there is no parent (already at the top-level view)."
           },
           "entries": {
             "type": "array",
@@ -6759,7 +8154,7 @@
             ]
           },
           "segment": {
-            "description": "mem_read/mem_write/mem_cas only. Register name (cs/ds/es/fs/gs/ss, resolved live at execution time) or a fixed paragraph value as a JSON integer 0..65535. Omit for a plain linear offset."
+            "description": "mem_read/mem_write/mem_cas only. Register name (cs/ds/es/fs/gs/ss, resolved live at execution time) or a fixed paragraph value as a JSON integer 0..65535. Omit for a plain linear offset. With token scopes set, a register name makes the batch need `read`, also for a mem_write."
           },
           "offset": {
             "type": "integer",
@@ -6885,8 +8280,10 @@
         }
       },
       "BreakpointCondition": {
-        "type": "object",
-        "nullable": true,
+        "type": [
+          "object",
+          "null"
+        ],
         "description": "Extra match condition on a breakpoint, evaluated only once the breakpoint's own location/int-ah-al already matched. Either register-based (register/op/value) or memory-based (segment/offset/width/op/value), never both. Absent or null means the breakpoint always stops.",
         "properties": {
           "op": {
@@ -6929,6 +8326,18 @@
       },
       "DebugBreakpoint": {
         "type": "object",
+        "description": "A breakpoint as the list and the add route report it.",
+        "required": [
+          "id",
+          "index",
+          "type",
+          "once",
+          "active",
+          "unarmed_reason",
+          "hit_count",
+          "ignore_count",
+          "condition"
+        ],
         "properties": {
           "id": {
             "type": "integer",
@@ -6966,16 +8375,39 @@
             "type": "integer",
             "description": "interrupt breakpoints only; DEBUG_BPINT_ANY (0x100) means wildcard."
           },
+          "trigger": {
+            "type": "string",
+            "enum": [
+              "write",
+              "read"
+            ],
+            "description": "memory breakpoints only: the access it fires on."
+          },
           "once": {
             "type": "boolean",
             "description": "Removed automatically after its first hit."
           },
           "active": {
             "type": "boolean",
-            "description": "Whether the breakpoint is armed right now. False for every breakpoint while the debugger is paused; true while the guest runs."
+            "description": "Whether the breakpoint is armed right now; true exactly when unarmed_reason is null. False for every breakpoint while the debugger is paused. For an execute breakpoint in a build without the heavy debugger, true means its 0xCC trap byte is in guest memory at this moment, so it can be false while the guest runs: see unarmed_reason."
+          },
+          "unarmed_reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              null,
+              "paused",
+              "page_not_present",
+              "read_only_memory",
+              "overwritten"
+            ],
+            "description": "Why the breakpoint is not armed, or null when it is. `paused`: nothing is armed while the guest is stopped; the resume arms it. The other three only occur for execute breakpoints in a build without the heavy debugger, which arms by writing a 0xCC over the instruction. `page_not_present`: the page is not mapped, or takes no write at the guest's privilege level; arming is retried while the guest runs. `read_only_memory`: the address is in ROM, so the trap byte does not stay and the breakpoint cannot fire in this build; this is reported while paused as well. `overwritten`: the guest has written over the trap byte (a program loaded there, code unpacked itself). The trap is not put back continuously, since the memory may hold data now; it is armed again when DOS loads a program and at the next resume from a stop."
           },
           "hit_count": {
-            "type": "integer"
+            "type": "integer",
+            "description": "Matches at this location so far, including the ones a condition or ignore_count passed over."
           },
           "ignore_count": {
             "type": "integer",
@@ -6988,7 +8420,7 @@
       },
       "DebugStop": {
         "type": "object",
-        "description": "A snapshot of emulator state at the moment execution paused - on a breakpoint hit, an explicit pause, or after a step.",
+        "description": "The state of the guest at the moment execution stopped: on a breakpoint hit, an explicit pause, after a step, or in an interrupt handler that overran its budget. Before the first stop of a session the record has stop_id 0 and reason never_stopped.",
         "properties": {
           "stop_id": {
             "type": "integer",
@@ -6996,29 +8428,46 @@
           },
           "reason": {
             "type": "string",
-            "description": "Why execution stopped, e.g. 'breakpoint', 'step', 'pause'."
+            "enum": [
+              "never_stopped",
+              "paused",
+              "breakpoint",
+              "step",
+              "irq_handler"
+            ],
+            "description": "Why execution stopped. `paused`: POST /debug/pause or the hotkey. `breakpoint`: a breakpoint matched and the `breakpoint` object says which; the one-shot breakpoint of run_to, step_over and step_out stops this way too, with `once: true`. `step`: a step finished. `irq_handler`: while the guest was stopped the debugger let a pending hardware interrupt run its handler, and the handler did not return within its budget (2,000,000 cycles or 50 ms); the guest is now stopped inside that handler, as a new stop. `never_stopped`: nothing has stopped yet."
           },
           "registers": {
             "$ref": "#/components/schemas/Registers"
           },
           "linear_eip": {
-            "type": "integer"
+            "type": "integer",
+            "description": "CS base + EIP."
           },
           "protected_mode": {
             "type": "boolean"
           },
           "core": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "normal",
+              "simple",
+              "full",
+              "dynamic"
+            ],
+            "description": "The CPU core in use at the stop."
           },
           "code_bytes": {
             "type": "string",
             "format": "byte",
-            "description": "A few bytes at CS:EIP, base64-encoded."
+            "description": "The 16 bytes at CS:EIP, base64-encoded."
           },
           "breakpoint": {
-            "nullable": true,
-            "type": "object",
-            "description": "The breakpoint that caused this stop, or null when the stop wasn't a breakpoint hit.",
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "The breakpoint that caused this stop, or null when the stop was not a breakpoint hit. All ten fields are always present; the ones that do not apply to the type are 0.",
             "properties": {
               "type": {
                 "type": "string",
@@ -7055,9 +8504,31 @@
               "hit_count": {
                 "type": "integer"
               }
-            }
+            },
+            "required": [
+              "type",
+              "segment",
+              "offset",
+              "int",
+              "ah",
+              "al",
+              "id",
+              "index",
+              "once",
+              "hit_count"
+            ]
           }
-        }
+        },
+        "required": [
+          "stop_id",
+          "reason",
+          "registers",
+          "linear_eip",
+          "protected_mode",
+          "core",
+          "code_bytes",
+          "breakpoint"
+        ]
       },
       "DriveMount": {
         "type": "object",
@@ -7081,6 +8552,45 @@
           "label": {
             "type": "string",
             "description": "Volume label (default '<LETTER>_DRIVE')."
+          }
+        }
+      },
+      "DebugWatch": {
+        "type": "object",
+        "required": [
+          "name",
+          "address",
+          "segment",
+          "offset",
+          "hasValue",
+          "value"
+        ],
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "address": {
+            "type": "integer",
+            "description": "Resolved linear address."
+          },
+          "segment": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "null when the watch has no segment:offset form."
+          },
+          "offset": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "hasValue": {
+            "type": "boolean"
+          },
+          "value": {
+            "type": "integer"
           }
         }
       }

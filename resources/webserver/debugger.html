@@ -148,6 +148,7 @@
     #token-status { font-size: 0.85em; color: var(--fg-dim); }
     #token-status.ok { color: var(--good); }
     #token-status.err { color: var(--bad); }
+    #action-status { font-size: 0.85em; color: var(--bad); }
     .hint { color: var(--fg-dim); font-size: 0.85em; margin: 0.3em 0 0; }
     .mem-out {
         font-family: var(--mono);
@@ -167,6 +168,7 @@
         <input type="password" id="token" placeholder="API token (see token file)" title="The full token is in &lt;config dir&gt;/webserver/api_token, or whatever DOSBOX_API_TOKEN was set to. The log only shows a short preview.">
         <button id="connect">Connect</button>
         <span id="token-status"></span>
+        <span id="action-status"></span>
     </div>
     <span id="status-pill" class="unknown">unknown</span>
     <span id="reason"></span>
@@ -259,6 +261,12 @@ const DisasmContextBefore = 6;
 
 let token = '';
 let lastStopId = 0;
+// instance_id of the engine process the page last talked to. Stop ids
+// start over in a new process.
+let instanceId = '';
+// Bumped by every refresh() so an older one that is still waiting for
+// an answer does not paint over a newer one.
+let refreshSeq = 0;
 // Bumped on every Connect so a poll loop started for an older token
 // stops instead of running next to the new one.
 let session = 0;
@@ -282,6 +290,7 @@ function api(path, opts) {
             const msg = (data && data.error) ? data.error : ('HTTP ' + res.status);
             const err = new Error(msg);
             err.status = res.status;
+            err.code = (data && data.error_code) || '';
             throw err;
         }
         return data;
@@ -330,7 +339,7 @@ function decField(id, name, fallback) {
 }
 
 // Runs a click handler so that bad input and failed requests both end
-// up in the status line.
+// up in the action line.
 function onClick(id, handler) {
     document.getElementById(id).addEventListener('click', () => {
         try {
@@ -346,42 +355,87 @@ function setStatusPill(debugging, reason) {
     const pill = document.getElementById('status-pill');
     pill.className = debugging ? 'paused' : 'running';
     pill.textContent = debugging ? 'paused' : 'running';
-    document.getElementById('reason').textContent = reason || '';
+    // The stop record outlives the stop, so its reason only describes
+    // the guest while it is still paused there.
+    document.getElementById('reason').textContent = debugging ? (reason || '') : '';
 }
 
+const RegisterOrder = ['eax', 'ebx', 'ecx', 'edx', 'esi', 'edi', 'esp', 'ebp',
+                       'eip', 'flags', 'cs', 'ds', 'es', 'ss', 'fs', 'gs'];
+// PUT /cpu/register takes the general and segment registers only.
+const ReadOnlyRegisters = ['eip', 'flags'];
+const registerInputs = {};
+
+function registerMax(name) {
+    return name.length <= 2 ? 0xffff : 0xffffffff;
+}
+
+function addRegisterInput(grid, name) {
+    const label = document.createElement('label');
+    label.textContent = name;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.dataset.reg = name;
+    if (ReadOnlyRegisters.includes(name)) {
+        input.readOnly = true;
+        input.title = 'hex, read-only: the API cannot write ' + name;
+    } else {
+        input.title = 'hex';
+        input.addEventListener('input', () => {
+            input.dataset.dirty = '1';
+            delete input.dataset.invalid;
+        });
+        input.addEventListener('change', () => writeRegister(name, input));
+        // Typed and put back, or left without a change: nothing gets
+        // sent, so the field must not stay frozen. "change" comes
+        // before "blur", a write or a typo is already marked by then.
+        input.addEventListener('blur', () => {
+            if (!input.dataset.pending && !input.dataset.invalid) {
+                delete input.dataset.dirty;
+            }
+        });
+    }
+    grid.appendChild(label);
+    grid.appendChild(input);
+    registerInputs[name] = input;
+    return input;
+}
+
+// The inputs are made once and only their values change afterwards. A
+// field the user is typing in is left alone until the edit is sent or
+// refused.
 function renderRegisters(regs) {
     const grid = document.getElementById('registers');
-    if (!regs) { grid.innerHTML = ''; return; }
-    const order = ['eax', 'ebx', 'ecx', 'edx', 'esi', 'edi', 'esp', 'ebp',
-                   'eip', 'flags', 'cs', 'ds', 'es', 'ss', 'fs', 'gs'];
-    grid.innerHTML = '';
-    for (const name of order) {
+    if (!regs) return;
+    for (const name of RegisterOrder) {
         if (!(name in regs)) continue;
-        const label = document.createElement('label');
-        label.textContent = name;
-        const input = document.createElement('input');
-        input.type = 'text';
-        input.title = 'hex';
+        const input = registerInputs[name] || addRegisterInput(grid, name);
+        if (input.dataset.dirty) continue;
         input.value = hex(regs[name], name.length <= 2 ? 4 : 8);
-        input.dataset.reg = name;
-        input.addEventListener('change', () => writeRegister(name, input.value));
-        grid.appendChild(label);
-        grid.appendChild(input);
     }
 }
 
-function writeRegister(name, valueStr) {
+function writeRegister(name, input) {
+    showActionError('');
     let value = 0;
     try {
-        value = hexValue(valueStr, name, name.length <= 2 ? 0xffff : 0xffffffff);
+        value = hexValue(input.value, name, registerMax(name));
     } catch (err) {
+        // Stays marked as edited so the typo can be fixed in place.
+        input.dataset.invalid = '1';
         showError(err);
         return;
     }
+    input.dataset.pending = '1';
+    const done = () => {
+        delete input.dataset.pending;
+        delete input.dataset.dirty;
+    };
     api('/api/v1/cpu/register', {
         method: 'PUT',
         body: { register: name, value },
-    }).then(refreshAll).catch(showError);
+    }).then(() => { done(); return refreshAll(); },
+            (err) => { done(); showError(err); return refresh().catch(() => {}); });
 }
 
 function renderBacktrace(frames) {
@@ -535,26 +589,63 @@ function showStatus(className, text) {
     status.textContent = text;
 }
 
-function showError(err) {
-    console.error(err);
-    showStatus('err', err.message || String(err));
+// The connection line above belongs to refresh() and the wait loop.
+// What the user's own action ran into goes to a second line that stays
+// until the next action, so a refresh cannot wipe it.
+function showActionError(text) {
+    document.getElementById('action-status').textContent = text;
 }
 
-// Statuses that retrying cannot fix: a rejected token, or a build
-// without the debugger.
+function showError(err) {
+    console.error(err);
+    showActionError(err.message || String(err));
+}
+
+document.addEventListener('click', (e) => {
+    if (e.target.closest && e.target.closest('button')) showActionError('');
+}, true);
+
+function isScopeError(err) {
+    return err.status === 403 && err.code === 'insufficient_scope';
+}
+
+// Statuses that retrying cannot fix: a rejected token, a token whose
+// scopes do not cover the debug routes, or a build without the
+// debugger.
 function isFatal(err) {
-    return err.status === 401 || err.status === 501;
+    return err.status === 401 || err.status === 501 || isScopeError(err);
 }
 
 function showStopped(err) {
     console.error(err);
-    showStatus('err', err.status === 401
-        ? 'unauthorized - check the token, then press Connect'
-        : (err.message || String(err)) + ' - stopped polling');
+    if (err.status === 401) {
+        showStatus('err', 'unauthorized - check the token, then press Connect');
+    } else if (isScopeError(err)) {
+        showStatus('err', (err.message || 'token scope too narrow') +
+            ' - this token cannot use the debugger, stopped polling');
+    } else {
+        showStatus('err', (err.message || String(err)) + ' - stopped polling');
+    }
+}
+
+// A restarted engine counts its stops from 1 again, so a wait for the
+// old process's last stop id would never return. dosbox/info carries
+// the per-process instance_id. A token that may not read it just skips
+// the check.
+async function checkInstance() {
+    const info = await api('/api/v1/dosbox/info').catch(() => null);
+    if (!info || !info.instance_id || info.instance_id === instanceId) return;
+    if (instanceId) {
+        lastStopId = 0;
+        knownStarts = { segment: -1, starts: [] };
+    }
+    instanceId = info.instance_id;
 }
 
 async function refresh() {
+    const seq = ++refreshSeq;
     const status = await api('/api/v1/debug/status');
+    if (seq !== refreshSeq) return;
     lastStopId = status.stop.stop_id;
     setStatusPill(status.debugging, status.stop.reason);
 
@@ -563,6 +654,7 @@ async function refresh() {
     // never touches it, so the panel would show a stale value right
     // after the user's own edit. cpu/state reads the CPU live instead.
     const cpuState = await api('/api/v1/cpu/state').catch(() => null);
+    if (seq !== refreshSeq) return;
     const regs = cpuState ? cpuState.registers : status.stop.registers;
     renderRegisters(regs);
 
@@ -575,6 +667,7 @@ async function refresh() {
         api('/api/v1/debug/breakpoints').catch(() => null),
         api('/api/v1/debug/watches').catch(() => null),
     ]);
+    if (seq !== refreshSeq) return;
     if (listing) renderDisasm(listing.dis, listing.eipLinear);
     if (bt) renderBacktrace(bt.frames);
     if (bps) renderBreakpoints(bps.breakpoints);
@@ -594,11 +687,21 @@ async function refreshAll() {
 // Long-polls debug/wait for the next stop. One loop per Connect, one
 // request at a time. Errors double the delay up to PollMaxBackoffMs so
 // a dead server is not hammered, and a rejected token ends the loop
-// until Connect is pressed again.
+// until Connect is pressed again. The first request that gets through
+// after a failure reloads everything: the engine may be a new process,
+// and the refresh puts "connected" back in place of the retry text.
 async function pollLoop(mySession) {
     let delayMs = PollIdleMs;
+    let resync = false;
     while (mySession === session) {
         try {
+            if (resync) {
+                await checkInstance();
+                if (mySession !== session) return;
+                await refresh();
+                if (mySession !== session) return;
+                resync = false;
+            }
             const res = await api(
                 `/api/v1/debug/wait?since_stop_id=${lastStopId}&timeout_ms=10000`);
             if (mySession !== session) return;
@@ -607,6 +710,7 @@ async function pollLoop(mySession) {
         } catch (err) {
             if (mySession !== session) return;
             if (isFatal(err)) { showStopped(err); return; }
+            resync = true;
             delayMs = Math.min(delayMs * 2, PollMaxBackoffMs);
             showStatus('err', (err.message || String(err)) +
                 ' - retrying in ' + Math.ceil(delayMs / 1000) + ' s');
@@ -618,12 +722,16 @@ async function pollLoop(mySession) {
 document.getElementById('connect').addEventListener('click', async () => {
     token = document.getElementById('token').value.trim();
     const mySession = ++session;
+    lastStopId = 0;
+    instanceId = '';
     try {
+        await checkInstance();
         await refresh();
     } catch (err) {
         if (mySession !== session) return;
         if (isFatal(err)) { showStopped(err); return; }
-        showError(err);
+        console.error(err);
+        showStatus('err', err.message || String(err));
     }
     if (mySession === session) pollLoop(mySession);
 });
@@ -639,7 +747,7 @@ async function stepRequest(path, body) {
     if (status === 'pending') {
         document.getElementById('reason').textContent = 'step still running';
     } else if (status && status !== 'ok') {
-        showStatus('err', status.replace(/_/g, ' '));
+        showActionError(status.replace(/_/g, ' '));
     }
 }
 
