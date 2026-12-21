@@ -142,8 +142,10 @@ struct BatchOpResult {
 	std::string data          = {};
 	std::string conflict_data = {};
 
-	// cpu_read
-	Registers registers = {};
+	// cpu_read: the registers and the emulated clock at the moment they
+	// were read, so samples from separate batches can be put in order
+	Registers registers     = {};
+	double emulated_time_ms = 0;
 
 	// cpu_write / port_read / port_write / freeze_set: the resulting
 	// or read-back value, one shared field since exactly one of these

@@ -8261,6 +8261,10 @@
             "type": "object",
             "description": "cpu_read only."
           },
+          "emulated_time_ms": {
+            "type": "number",
+            "description": "cpu_read only: the emulated clock in milliseconds when the registers were read. It is the scheduler's time, so it stands still while the guest is paused and does not follow the host clock."
+          },
           "value": {
             "type": "integer",
             "description": "cpu_write/port_read/port_write/freeze_set, when status is ok."

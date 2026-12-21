@@ -1932,6 +1932,11 @@ is right. Protocol 1.16.
   (`lua-debug-<ts>.2-<name>.log`) when two logs open in the same second.
 - **`is_shell`.** True only while a shell waits at its prompt, not during
   startup, batch files or a running program.
+- **Emulated time.** `dosbox.emulated_time_ms()` in Lua and
+  `emulated_time_ms` on a batch `cpu_read` result give the scheduler's
+  clock in milliseconds. It stands still while the guest is paused and
+  does not follow the host clock, so samples can be put in order and
+  spaced without wall-clock jitter.
 - **Lua sandbox (3.5).** What a script sees changed:
   - Only allowlisted library functions exist (base, string, table, math,
     coroutine, utf8). Gone: `load`, `loadfile`, `dofile`, `require`,

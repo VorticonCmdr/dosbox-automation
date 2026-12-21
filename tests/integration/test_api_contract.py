@@ -2271,3 +2271,16 @@ def test_recording_anchors_the_cursor_again_after_a_pause(dosbox):
     index = moves.index(anchors[1])
     assert moves[index + 1]["x_rel"] == 8
     assert "x_abs" not in moves[index + 1]
+
+
+def test_batch_cpu_read_carries_the_emulated_time(dosbox):
+    first = dosbox.batch([{"op": "cpu_read"}])
+    assert first.status_code == 200, first.text
+    time.sleep(0.3)
+    second = dosbox.batch([{"op": "cpu_read"}])
+    assert second.status_code == 200, second.text
+
+    t1 = first.json()["results"][0]["emulated_time_ms"]
+    t2 = second.json()["results"][0]["emulated_time_ms"]
+    assert isinstance(t1, float) and isinstance(t2, float)
+    assert t2 > t1 >= 0

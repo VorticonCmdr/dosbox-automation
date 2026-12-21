@@ -288,6 +288,16 @@ TEST_F(LuaApiTest, ScreenTextReturnsString)
 	EXPECT_EQ(state, Lua::ScriptState::Completed);
 }
 
+TEST_F(LuaApiTest, EmulatedTimeIsANumberThatNeverGoesBack)
+{
+	auto state = RunToCompletion(
+	        "local first = dosbox.emulated_time_ms()\n"
+	        "assert(math.type(first) == 'float')\n"
+	        "assert(first >= 0)\n"
+	        "assert(dosbox.emulated_time_ms() >= first)\n");
+	EXPECT_EQ(state, Lua::ScriptState::Completed);
+}
+
 TEST_F(LuaApiTest, ScreenMatchReturnsBoolean)
 {
 	auto state = RunToCompletion(

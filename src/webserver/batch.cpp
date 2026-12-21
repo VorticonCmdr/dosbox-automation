@@ -16,6 +16,7 @@
 #include "cpu/cpu.h"
 #include "cpu/registers.h"
 #include "hardware/memory.h"
+#include "hardware/pic.h"
 #include "hardware/port.h"
 
 #include <algorithm>
@@ -412,6 +413,7 @@ void BatchCommand::Execute()
 		}
 		case BatchOpType::CpuRead: {
 			result.registers.load();
+			result.emulated_time_ms = PIC_FullIndex();
 			result.status = BatchOpStatus::Ok;
 			break;
 		}
@@ -574,7 +576,8 @@ static json ResultToJson(const BatchOpResult& r)
 		break;
 	case BatchOpType::CpuRead:
 		if (r.status == BatchOpStatus::Ok) {
-			j["registers"] = r.registers;
+			j["registers"]        = r.registers;
+			j["emulated_time_ms"] = r.emulated_time_ms;
 		}
 		break;
 	case BatchOpType::CpuWrite:

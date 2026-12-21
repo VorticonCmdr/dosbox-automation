@@ -18,6 +18,7 @@
 #include "hardware/input/keyboard.h"
 #include "hardware/input/mouse.h"
 #include "hardware/memory.h"
+#include "hardware/pic.h"
 #include "ints/int10.h"
 #include "misc/logging.h"
 #include "webserver/guest_memory.h"
@@ -734,6 +735,18 @@ std::string ReadScreenText()
 	return ReadTextScreen().text;
 }
 
+// dosbox.emulated_time_ms() -> number
+//
+// The emulated clock, in milliseconds since the machine started. It is
+// the scheduler's own time, so it stands still while the guest is paused
+// and does not follow the host's clock. Reading it schedules nothing and
+// costs the guest no cycles.
+static int LuaEmulatedTimeMs(lua_State* L)
+{
+	lua_pushnumber(L, PIC_FullIndex());
+	return 1;
+}
+
 // dosbox.screen_text() -> string
 static int LuaScreenText(lua_State* L)
 {
@@ -1356,26 +1369,27 @@ void RegisterDosboxApi(lua_State* L, LuaCoroutine*, DebugLog* debug_log)
 	}
 
 	const luaL_Reg functions[] = {
-	        {          "key",          LuaKey},
-	        {         "type",         LuaType},
-	        {   "mouse_move",    LuaMouseMove},
-	        {  "mouse_click",   LuaMouseClick},
-	        {     "mem_read",      LuaMemRead},
-	        {    "mem_write",     LuaMemWrite},
-	        {"mem_read_byte",  LuaMemReadByte},
-	        {"mem_read_word",  LuaMemReadWord},
-	        {  "screen_text",   LuaScreenText},
-	        { "screen_match",  LuaScreenMatch},
-	        {"wait_for_text",  LuaWaitForText},
-	        { "is_text_mode",   LuaIsTextMode},
-	        {   "mount_lock",    LuaMountLock},
-	        {          "osd",          LuaOsd},
-	        {    "osd_clear",     LuaOsdClear},
-	        {"capture_start", LuaCaptureStart},
-	        { "capture_stop",  LuaCaptureStop},
-	        {          "log",          LuaLog},
-	        {     "debugmsg",     LuaDebugMsg},
-	        {        "abort",        LuaAbort},
+	        {             "key",            LuaKey},
+	        {            "type",           LuaType},
+	        {      "mouse_move",      LuaMouseMove},
+	        {     "mouse_click",     LuaMouseClick},
+	        {        "mem_read",        LuaMemRead},
+	        {       "mem_write",       LuaMemWrite},
+	        {   "mem_read_byte",    LuaMemReadByte},
+	        {   "mem_read_word",    LuaMemReadWord},
+	        {     "screen_text",     LuaScreenText},
+	        {"emulated_time_ms", LuaEmulatedTimeMs},
+	        {    "screen_match",    LuaScreenMatch},
+	        {   "wait_for_text",    LuaWaitForText},
+	        {    "is_text_mode",     LuaIsTextMode},
+	        {      "mount_lock",      LuaMountLock},
+	        {             "osd",            LuaOsd},
+	        {       "osd_clear",       LuaOsdClear},
+	        {   "capture_start",   LuaCaptureStart},
+	        {    "capture_stop",    LuaCaptureStop},
+	        {             "log",            LuaLog},
+	        {        "debugmsg",       LuaDebugMsg},
+	        {           "abort",          LuaAbort},
 	};
 	for (const auto& [name, function] : functions) {
 		PushGuardedFunction(L, function);

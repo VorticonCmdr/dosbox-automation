@@ -51,6 +51,19 @@ def test_log_does_not_error(dosbox):
     assert out["ok"] == "yes"
 
 
+def test_emulated_time_advances_with_the_guest(dosbox):
+    out = run_script(dosbox, (
+        "local before = dosbox.emulated_time_ms()\n"
+        "dosbox.wait_frames(10)\n"
+        "dosbox.output.before = before\n"
+        "dosbox.output.after = dosbox.emulated_time_ms()\n"
+    ))
+    assert out["before"] >= 0
+    # Ten frames are well over 100 ms of emulated time at any refresh
+    # rate the machine types offer.
+    assert out["after"] - out["before"] > 100
+
+
 def test_screen_text_returns_string(dosbox):
     out = run_script(dosbox, (
         "local t = dosbox.screen_text()\n"
