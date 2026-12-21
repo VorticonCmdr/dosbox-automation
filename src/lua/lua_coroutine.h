@@ -8,6 +8,9 @@
 #include "lua/lua_engine.h"
 #include "lua/text_input.h"
 
+#include "hardware/input/keyboard.h"
+
+#include <bitset>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -78,6 +81,13 @@ public:
 	// skipped_count is what type() returns once the queue has drained.
 	void QueueTypeInput(std::vector<KeyStroke> strokes, int skipped_count = 0);
 
+	// What dosbox.key and dosbox.osd leave behind is recorded here, so
+	// the end of the run can take it back: a key the script pressed and
+	// never released would repeat for as long as the emulator runs, and
+	// an overlay without a duration would never go away.
+	void NoteKey(KBD_KEYS key, bool pressed);
+	void NoteOsd(bool persistent);
+
 	// Override the wall-clock ceiling (default 30s); tests use a short value.
 	void SetWallCeiling(std::chrono::steady_clock::duration ceiling)
 	{
@@ -116,9 +126,17 @@ private:
 	static constexpr auto DefaultWallCeiling = std::chrono::seconds(30);
 	std::chrono::steady_clock::duration wall_ceiling = DefaultWallCeiling;
 
+	std::bitset<KBD_LAST> held_keys = {};
+	bool persistent_osd             = false;
+
 	static int StartThread(lua_State* L);
 	bool FailStart(const std::string& reason);
 	void Cleanup();
+
+	// Releases what the run still holds in the emulator. Called when the
+	// script completes, fails or is stopped; does nothing the second
+	// time.
+	void EndRun();
 	bool CheckWaitForText();
 
 	// Drop queued type() keys and resume the script. Shared by the

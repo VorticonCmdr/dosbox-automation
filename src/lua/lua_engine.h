@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -40,6 +41,26 @@ std::string ErrorString(lua_State* L, int idx);
 using ProtectedFn = int (*)(lua_State* L);
 ScriptResult CallProtected(lua_State* L, ProtectedFn fn, void* arg);
 
+// Adds units of work to the instruction count of the script that runs in
+// L and checks both limits. Once a limit has tripped this raises the
+// limit error in L and does not return, so it has the same rules as any
+// other call that can raise: nothing with a destructor in scope.
+//
+// The count hook only sees VM instructions. Whatever does its work inside
+// a C function accounts for it here, before the work starts.
+void ChargeWork(lua_State* L, int64_t units);
+
+// Raises the limit error in L when a limit has tripped, in whichever
+// thread that happened. Called wherever control comes back to a thread
+// that was waiting on another one or on a protected call, so that no
+// thread runs script code after the trip.
+void RaiseIfLimitTripped(lua_State* L);
+
+class LuaEngine;
+
+// The engine that owns L, or nullptr for a state no engine has set up.
+LuaEngine* EngineFromState(lua_State* L);
+
 class LuaEngine {
 public:
 	static constexpr size_t DefaultMemoryCapBytes    = 16 * 1024 * 1024;
@@ -52,6 +73,31 @@ public:
 
 	static constexpr int64_t DefaultInstructionLimit = 1000000;
 	static constexpr int64_t DefaultWallClockLimitMs = 5000;
+
+	// VM instructions between two runs of the count hook, in every
+	// thread. The hook is the only place the wall clock is looked at
+	// while plain Lua code runs, and one instruction is not always
+	// cheap: joining or comparing two strings, or turning a string of
+	// digits into a number, takes time in proportion to their length
+	// (about 9 ms for the longest string MaxBlockBytes allows). The
+	// interval times that is how far a script can overrun the wall
+	// clock limit without calling a single library function.
+	static constexpr int HookInterval = 16;
+
+	// Largest single block a running script can allocate. This caps
+	// the length of a string, the size of a table part and the depth
+	// of the stack, and with them what one VM instruction or one
+	// library call can cost. 2 MB holds two joined memory reads of the
+	// largest size the API returns (1 MB each).
+	static constexpr size_t MaxStringBytes = 2 * 1024 * 1024;
+	static constexpr size_t MaxBlockBytes  = MaxStringBytes + 64 * 1024;
+
+	// A script that has not compiled after this long is refused. The
+	// parser cannot be interrupted, but it asks for its input in pieces
+	// and the clock is checked between them. The largest body the API
+	// accepts compiles in a few milliseconds unless it is built to be
+	// slow (deeply nested functions with hundreds of locals each).
+	static constexpr int64_t CompileTimeLimitMs = 250;
 
 	explicit LuaEngine(size_t memory_cap = DefaultMemoryCapBytes);
 	~LuaEngine();
@@ -67,7 +113,13 @@ public:
 	// worked. On failure the current state and its loaded script are
 	// untouched. The compiled chunk has to fit in CompileBudgetBytes;
 	// once loaded, the script runs under the full cap.
-	ScriptResult ReplaceScript(const std::string& source, const std::string& name);
+	//
+	// hash_seed seeds the string hash of the new state. The order pairs()
+	// walks string keys in depends on it, so a caller that wants two runs
+	// to behave the same passes the same value. Without one the seed is
+	// random: a script cannot prepare keys that collide.
+	ScriptResult ReplaceScript(const std::string& source, const std::string& name,
+	                           std::optional<uint32_t> hash_seed = std::nullopt);
 
 	// ReplaceScript with the source of the loaded script: the same script
 	// again, in a state no earlier run has touched.
@@ -139,7 +191,12 @@ public:
 	// error message if a limit was exceeded. A tripped limit is
 	// sticky: every later call returns the same message until the
 	// timers are reset or a new script is loaded.
-	const char* CheckLimits(int instruction_count);
+	const char* CheckLimits(int64_t instruction_count);
+
+	int64_t InstructionsExecuted() const
+	{
+		return instructions_executed;
+	}
 
 	// The limit that ended the current script, or nullptr. The script's
 	// own error object is not reliable for this; it can be replaced
@@ -154,7 +211,13 @@ private:
 		size_t current = 0;
 		size_t peak    = 0;
 		size_t cap     = DefaultMemoryCapBytes;
+		// Off while a chunk compiles: the parser's arrays for a
+		// 256 KB source can be larger than any block a running
+		// script needs.
+		size_t block_cap = NoBlockCap;
 	};
+
+	static constexpr size_t NoBlockCap = static_cast<size_t>(-1);
 
 	// A lua_State with the allocator bookkeeping it points into. The
 	// two are created and replaced together.
@@ -176,6 +239,7 @@ private:
 	bool state_used               = false;
 	std::string loaded_source     = {};
 	std::string loaded_name       = {};
+	std::optional<uint32_t> loaded_hash_seed = {};
 	int64_t instruction_limit     = 0;
 	int64_t instructions_executed = 0;
 	int64_t wall_clock_limit_ms   = DefaultWallClockLimitMs;
@@ -183,7 +247,8 @@ private:
 	bool has_loaded_script        = false;
 	const char* limit_error       = nullptr;
 
-	StateHandle NewState(size_t cap);
+	StateHandle NewState(size_t cap,
+	                     std::optional<uint32_t> hash_seed = std::nullopt);
 	void AdoptState(StateHandle fresh);
 	void DestroyState();
 	void RearmLimits();

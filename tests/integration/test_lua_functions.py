@@ -214,8 +214,9 @@ def test_mem_read_returns_correct_length(dosbox):
     assert out["len"] == 16
 
 
-def test_mount_lock(dosbox):
-    out = run_script(dosbox, (
+def test_mount_lock(dosbox_e2e):
+    # The lock is one-way, so not on the shared instance
+    out = run_script(dosbox_e2e().client, (
         "dosbox.mount_lock()\n"
         "dosbox.output.locked = 'yes'\n"
     ))
@@ -333,3 +334,60 @@ def test_quadratic_pattern_is_rejected_before_it_runs(dosbox):
     err = error_of(dosbox, "string.find(string.rep('a', 65536), '.-b')")
     assert "too complex" in err
 
+
+
+def test_key_none_is_an_unknown_key_and_the_emulator_survives(dosbox):
+    # KBD_NONE is a value of the key enum but no key. Pressing it ended
+    # the emulator in the keyboard code.
+    assert "unknown key name" in error_of(dosbox, "dosbox.key('KBD_NONE', true)")
+    assert dosbox.script_status().status_code == 200
+
+
+def test_key_held_by_a_script_is_released_when_it_ends(dosbox):
+    # Held past the end of the script, the key repeats at the prompt
+    # for as long as the emulator runs.
+    run_script(dosbox, (
+        "dosbox.key('KBD_z', true)\n"
+        "dosbox.wait_frames(5)\n"
+    ))
+    # Longer than the typematic delay, so a held key has started to
+    # repeat by now.
+    time.sleep(1.5)
+    first = dosbox.screen_text().json()["text"].count("z")
+    time.sleep(1.0)
+    second = dosbox.screen_text().json()["text"].count("z")
+    assert second == first
+
+    # Leave a clean prompt for the next test.
+    run_script(dosbox, "dosbox.key('KBD_esc', true) dosbox.key('KBD_esc', false)\n")
+
+
+def test_trim_idioms_work_on_a_whole_screen(dosbox):
+    # These were refused above a few hundred bytes of subject.
+    out = run_script(dosbox, (
+        "local text = dosbox.screen_text()\n"
+        "local trimmed = string.match(text, '^%s*(.-)%s*$')\n"
+        "local stripped = string.gsub(text, '%s+$', '')\n"
+        "local lines = 0\n"
+        "for line in string.gmatch(text, '[^\\n]+') do lines = lines + 1 end\n"
+        "dosbox.output.len = #text\n"
+        "dosbox.output.same = trimmed == string.gsub(stripped, '^%s+', '')\n"
+        "dosbox.output.lines = lines\n"
+    ))
+    assert out["len"] >= 2000
+    assert out["same"] is True
+    assert out["lines"] >= 25
+
+
+def test_big_library_calls_are_refused_or_charged(dosbox):
+    # One C call used to run for as long as it liked.
+    assert "too many elements" in error_of(dosbox, (
+        "local t = table.pack(string.byte(string.rep('x', 40000), 1, -1)) "
+        "table.move(t, 1, 40000, 40001) "
+        "table.sort(t)"))
+    assert "too many elements" in error_of(
+        dosbox, "table.move({}, 1, math.maxinteger, 1)")
+    assert "result too long" in error_of(
+        dosbox, "string.rep('', math.maxinteger)")
+    assert "result too long" in error_of(
+        dosbox, "string.rep('x', 16 * 1024 * 1024)")

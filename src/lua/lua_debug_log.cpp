@@ -11,7 +11,9 @@
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
+#include <string_view>
 #include <system_error>
+#include <vector>
 
 namespace Lua {
 
@@ -45,6 +47,95 @@ std::string EscapeControlChars(const std::string_view text)
 	return out;
 }
 
+namespace {
+
+constexpr std::string_view LogNamePrefix = "lua-debug-";
+constexpr std::string_view LogNameSuffix = ".log";
+
+// Entries looked at in the log directory. It is ours and holds a handful
+// of files; the bound is for a directory someone has filled with other
+// things.
+constexpr int MaxScannedEntries = 4096;
+
+struct OldLog {
+	std::filesystem::path path              = {};
+	std::filesystem::file_time_type written = {};
+	int64_t bytes                           = 0;
+};
+
+// The debug logs in directory, oldest first.
+std::vector<OldLog> ListDebugLogs(const std::string& directory)
+{
+	std::vector<OldLog> logs;
+
+	std::error_code ec;
+	std::filesystem::directory_iterator it(directory, ec);
+	const std::filesystem::directory_iterator end;
+
+	for (int scanned = 0; !ec && it != end && scanned < MaxScannedEntries;
+	     it.increment(ec), ++scanned) {
+		const auto name = it->path().filename().string();
+		if (!name.starts_with(LogNamePrefix) ||
+		    !name.ends_with(LogNameSuffix)) {
+			continue;
+		}
+
+		// symlink_status: a link with a matching name is not a
+		// log, and what it points to is not ours to delete.
+		std::error_code entry_ec;
+		if (!std::filesystem::is_regular_file(it->symlink_status(entry_ec)) ||
+		    entry_ec) {
+			continue;
+		}
+		const auto bytes = it->file_size(entry_ec);
+		if (entry_ec) {
+			continue;
+		}
+		const auto written = it->last_write_time(entry_ec);
+		if (entry_ec) {
+			continue;
+		}
+		logs.push_back({it->path(), written, static_cast<int64_t>(bytes)});
+	}
+
+	std::sort(logs.begin(), logs.end(), [](const OldLog& a, const OldLog& b) {
+		return a.written != b.written ? a.written < b.written
+		                              : a.path < b.path;
+	});
+	return logs;
+}
+
+} // namespace
+
+size_t PruneDebugLogs(const std::string& directory, const size_t max_logs,
+                      const int64_t max_bytes)
+{
+	const auto logs = ListDebugLogs(directory);
+
+	int64_t total = 0;
+	for (const auto& log : logs) {
+		total += log.bytes;
+	}
+
+	size_t kept    = logs.size();
+	size_t removed = 0;
+	for (const auto& log : logs) {
+		if (kept <= max_logs && total <= max_bytes) {
+			break;
+		}
+		// A file that cannot be removed (open in another instance
+		// on Windows) still counts as gone here, or the loop would
+		// delete every newer log in its place.
+		std::error_code ec;
+		if (std::filesystem::remove(log.path, ec) && !ec) {
+			++removed;
+		}
+		--kept;
+		total -= log.bytes;
+	}
+	return removed;
+}
+
 DebugLog::~DebugLog()
 {
 	Close();
@@ -62,6 +153,9 @@ bool DebugLog::Open(const std::string& directory, const std::string& script_name
 	if (ec) {
 		return false;
 	}
+
+	// Room for the log about to be written, at its largest.
+	PruneDebugLogs(directory, MaxKeptLogs - 1, MaxKeptLogBytes - MaxFileBytes);
 
 	const auto now    = std::chrono::system_clock::now();
 	const auto time_t = std::chrono::system_clock::to_time_t(now);

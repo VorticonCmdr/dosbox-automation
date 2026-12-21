@@ -75,10 +75,10 @@ def test_script_stop_while_running(dosbox):
     assert r.status_code == 200
 
 
-def test_script_status_idle(dosbox):
-    # After stop, state should be idle.
-    time.sleep(0.3)
-    r = dosbox.script_status()
+def test_script_status_idle(dosbox_e2e):
+    # An instance that has run no script yet, so the test does not
+    # depend on what ran before it.
+    r = dosbox_e2e().client.script_status()
     assert r.status_code == 200
     assert r.json()["state"] == "idle"
 
@@ -326,7 +326,7 @@ def test_second_start_of_a_debug_script_gets_its_own_log(dosbox):
 
 def test_huge_error_message_is_capped_in_status(dosbox):
     time.sleep(2.1)
-    dosbox.script_load("error(string.rep('x', 4 * 1024 * 1024))",
+    dosbox.script_load("error(string.rep('x', 1024 * 1024))",
                        name="huge-error")
     dosbox.script_start()
     data = dosbox.wait_script_done()
@@ -366,3 +366,183 @@ def test_script_load_rejects_malformed_utf8(dosbox):
         headers={"Content-Type": "text/plain"},
     )
     assert r.status_code == 400
+
+
+def slow_to_compile(nesting, uses):
+    # Each use of the global is looked up through the 199 locals of
+    # every enclosing function, so the parser does nesting * 199 * uses
+    # name comparisons.
+    names = ",".join(f"v{i}" for i in range(199))
+    head = f"local {names}\nlocal function f()\n" * nesting
+    return head + "x=" + "+".join(["x"] * uses) + "\n" + "end\n" * nesting
+
+
+def test_script_that_compiles_too_slowly_is_cut_off(dosbox):
+    # 160 levels and 85000 uses took 2.6 to 7.7 s to compile before the
+    # deadline existed.
+    time.sleep(2.1)
+    source = slow_to_compile(160, 20000)
+    assert len(source) < 256 * 1024
+
+    t0 = time.time()
+    r = dosbox.script_load(source, name="slow-compile")
+    elapsed = time.time() - t0
+
+    assert r.status_code == 400
+    assert "too long to compile" in r.json()["error"]
+    assert elapsed < 1.5
+
+    # The emulator is fine and nothing was loaded.
+    assert dosbox.script_status().json()["state"] in ("idle", "completed", "error", "loaded")
+
+
+def test_slow_failed_load_is_followed_by_a_pause(dosbox):
+    # A failed load gets its rate limit slot back after 100 ms, which
+    # made a script that compiles slowly and then fails a way to keep
+    # the emulation thread busy without pause.
+    time.sleep(2.1)
+    r1 = dosbox.script_load(slow_to_compile(160, 20000) + "(((", name="slow-bad")
+    assert r1.status_code == 400
+
+    time.sleep(0.3)
+    r2 = dosbox.script_load("dosbox.log('next')", name="next")
+    assert r2.status_code == 429
+    assert int(r2.headers["Retry-After"]) >= 1
+
+    # A quick failure still gets the slot back as before.
+    time.sleep(2.1)
+    assert dosbox.script_load("not lua (((", name="typo").status_code == 400
+    time.sleep(0.3)
+    assert dosbox.script_load("dosbox.log('fixed')", name="fixed").status_code == 200
+
+
+def test_start_backs_off_after_an_expensive_start(dosbox):
+    # A start that follows a run compiles the script again. Roughly
+    # 40 ms here; the pause after it is nine times that.
+    time.sleep(2.1)
+    r = dosbox.script_load(slow_to_compile(50, 4000) + "dosbox.output.ok = true\n",
+                           name="slow-start")
+    assert r.status_code == 200, r.text
+
+    assert dosbox.script_start().status_code == 200
+    assert dosbox.wait_script_done()["state"] == "completed"
+
+    # The second start compiles.
+    assert dosbox.script_start().status_code == 200
+    assert dosbox.wait_script_done()["state"] == "completed"
+
+    r = dosbox.script_start()
+    assert r.status_code == 429
+    assert r.json()["error"] == "too many requests"
+    assert int(r.headers["Retry-After"]) >= 1
+
+    # The refused start changed nothing, and after the pause it works.
+    assert dosbox.script_status().json()["state"] == "completed"
+    time.sleep(2.1)
+    assert dosbox.script_start().status_code == 200
+    assert dosbox.wait_script_done()["state"] == "completed"
+
+
+def test_quick_starts_are_not_paced(dosbox):
+    time.sleep(2.1)
+    assert dosbox.script_load("dosbox.output.ok = true", name="quick").status_code == 200
+    for _run in range(10):
+        assert dosbox.script_start().status_code == 200
+        assert dosbox.wait_script_done()["state"] == "completed"
+
+
+def test_script_load_accepts_a_byte_order_mark(dosbox):
+    # Editors on Windows put one at the start of UTF-8 files. It passed
+    # validation and then failed to compile.
+    time.sleep(2.1)
+    r = dosbox.script_load("\ufeffdosbox.output.ok = 'yes'\n", name="bom")
+    assert r.status_code == 200, r.text
+    assert dosbox.script_start().status_code == 200
+    data = dosbox.wait_script_done()
+    assert data["state"] == "completed"
+    assert data["output"]["ok"] == "yes"
+
+
+def test_output_strings_that_look_like_numbers_stay_strings(dosbox):
+    time.sleep(2.1)
+    dosbox.script_load(
+        "dosbox.output.version = '1.10'\n"
+        "dosbox.output.hex = '0x10'\n"
+        "dosbox.output.zeros = '00123'\n"
+        "dosbox.output.number = 42\n"
+        "dosbox.output.float = 1.5\n",
+        name="output-types",
+    )
+    dosbox.script_start()
+    out = dosbox.wait_script_done()["output"]
+    assert out["version"] == "1.10"
+    assert out["hex"] == "0x10"
+    assert out["zeros"] == "00123"
+    assert out["number"] == 42 and isinstance(out["number"], int)
+    assert out["float"] == 1.5
+
+
+def test_old_debug_logs_are_pruned(dosbox):
+    # Every start of a debug script writes a log of its own.
+    time.sleep(2.1)
+    dosbox.script_load("dosbox.debugmsg('run')", name="prune", debug=True)
+
+    log_dir = None
+    for _run in range(24):
+        r = dosbox.script_start()
+        if r.status_code == 429:
+            time.sleep(int(r.headers["Retry-After"]))
+            assert dosbox.script_start().status_code == 200
+        assert dosbox.wait_script_done()["state"] == "completed"
+        log_dir = os.path.dirname(dosbox.script_status().json()["log_path"])
+
+    logs = [name for name in os.listdir(log_dir)
+            if name.startswith("lua-debug-") and name.endswith(".log")]
+    assert 1 <= len(logs) <= 16
+
+    # The newest is the one status points at.
+    assert os.path.exists(dosbox.script_status().json()["log_path"])
+
+
+def test_print_is_traced_in_the_debug_log(dosbox):
+    # print() used to write straight to the emulator's stdout. It now
+    # goes where dosbox.log goes, so a debug run shows it in the trace.
+    time.sleep(2.1)
+    dosbox.script_load("print('hello', 42)\nprint('a\\nb')\n", name="print", debug=True)
+    dosbox.script_start()
+    assert dosbox.wait_script_done()["state"] == "completed"
+
+    content = dosbox.script_log().json()["content"]
+    assert 'print("hello\\t42")' in content
+    assert 'print("a\\nb")' in content
+
+
+def test_runaway_coroutines_stop_with_the_script(dosbox):
+    # 60 coroutines, each sorting in a loop with a C comparator. After
+    # the limit tripped each could be resumed for another slice; all of
+    # it together ran for 23 to 52 s.
+    time.sleep(2.1)
+    dosbox.script_load(
+        "local t = table.pack(string.byte(string.rep('\\1\\200\\50\\7', 2500), 1, -1))\n"
+        "local function body()\n"
+        "  coroutine.yield()\n"
+        "  for i = 1, 100000 do table.sort(t, math.ult) end\n"
+        "end\n"
+        "local threads = {}\n"
+        "for i = 1, 60 do\n"
+        "  threads[i] = coroutine.create(body)\n"
+        "  coroutine.resume(threads[i])\n"
+        "end\n"
+        "for i = 1, 60 do pcall(coroutine.resume, threads[i]) end\n"
+        "dosbox.output.survived = true\n",
+        name="threads",
+    )
+    t0 = time.time()
+    dosbox.script_start()
+    data = dosbox.wait_script_done(timeout=20)
+    elapsed = time.time() - t0
+
+    assert data["state"] == "error"
+    assert "limit exceeded" in data["error"]
+    assert "survived" not in (data.get("output") or {})
+    assert elapsed < 3

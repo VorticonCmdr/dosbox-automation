@@ -7,6 +7,7 @@
 #include "lua/lua_coroutine.h"
 #include "lua/lua_debug_log.h"
 #include "lua/lua_guard.h"
+#include "lua/lua_sandbox.h"
 #include "lua/text_input.h"
 
 #include "capture/capture.h"
@@ -67,9 +68,11 @@ static uint64_t CurrentFrame(lua_State* L)
 }
 
 // -- Key name map (shared with webserver/input.cpp) --
+//
+// KBD_NONE is not in it: it names no key, and the keyboard code exits
+// the emulator when asked to press one it has no scan code for.
 
 static const std::unordered_map<std::string, KBD_KEYS> key_name_map = {
-        {        "KBD_NONE",         KBD_NONE},
         {           "KBD_1",            KBD_1},
         {           "KBD_2",            KBD_2},
         {           "KBD_3",            KBD_3},
@@ -291,6 +294,7 @@ static int LuaKey(lua_State* L)
 
 	const auto frame = CurrentFrame(L);
 	auto* dl         = GetDebugLog(L);
+	auto* co         = GetCoroutine(L);
 
 	RunGuarded(L, "key", [&] {
 		if (pressed) {
@@ -298,6 +302,9 @@ static int LuaKey(lua_State* L)
 		}
 
 		KEYBOARD_AddKey(*key, pressed);
+		if (co) {
+			co->NoteKey(*key, pressed);
+		}
 
 		if (dl && dl->IsOpen()) {
 			dl->Trace(frame,
@@ -506,6 +513,9 @@ static int LuaMemRead(lua_State* L)
 	const auto len = static_cast<size_t>(requested);
 
 	ValidateMemRange(L, addr, len);
+
+	// The guard has charged the arguments; the bytes read come on top.
+	ChargeWork(L, static_cast<int64_t>(len) / Sandbox::BytesPerUnit);
 
 	const auto seg   = static_cast<int>(lua_tointeger(L, 1));
 	const auto off   = static_cast<int>(lua_tointeger(L, 2));
@@ -1026,7 +1036,7 @@ static void ShowOsd(const OsdRequest& request, const std::string_view text)
 {
 	OSD::TextOverlay overlay;
 	overlay.text         = text.substr(0, MaxOsdTextBytes);
-	overlay.tag          = "lua-osd";
+	overlay.tag          = ScriptOsdTag;
 	overlay.color        = request.color;
 	overlay.position     = request.position;
 	overlay.size         = request.size;
@@ -1117,9 +1127,13 @@ static int LuaOsd(lua_State* L)
 
 	const auto frame = CurrentFrame(L);
 	auto* dl         = GetDebugLog(L);
+	auto* co         = GetCoroutine(L);
 
 	RunGuarded(L, "osd", [&] {
 		ShowOsd(request, text_view);
+		if (co) {
+			co->NoteOsd(request.expire_frame < 0);
+		}
 
 		if (dl && dl->IsOpen()) {
 			dl->Trace(frame,
@@ -1137,9 +1151,13 @@ static int LuaOsdClear(lua_State* L)
 {
 	const auto frame = CurrentFrame(L);
 	auto* dl         = GetDebugLog(L);
+	auto* co         = GetCoroutine(L);
 
 	RunGuarded(L, "osd_clear", [&] {
-		OSD::OsdManager::Instance().ClearByTag("lua-osd");
+		OSD::OsdManager::Instance().ClearByTag(ScriptOsdTag);
+		if (co) {
+			co->NoteOsd(false);
+		}
 
 		if (dl && dl->IsOpen()) {
 			dl->Trace(frame, "dosbox.osd_clear()");
@@ -1182,6 +1200,46 @@ static int LuaLog(lua_State* L)
 			          "dosbox.log(\"%.*s\")",
 			          TraceLength(msg_view),
 			          msg);
+		}
+	});
+
+	return 0;
+}
+
+// print(...)
+int LuaPrint(lua_State* L)
+{
+	// One byte more than a log line holds, so the logger can tell
+	// that the text was cut.
+	std::array<char, MaxLogMessageBytes + 1> text = {};
+	size_t used                                   = 0;
+
+	const int count = lua_gettop(L);
+	for (int i = 1; i <= count && used < text.size(); ++i) {
+		if (i > 1) {
+			text[used++] = '\t';
+		}
+		// Not copied as a whole: an argument can be megabytes long.
+		size_t len        = 0;
+		const char* piece = luaL_tolstring(L, i, &len);
+		const auto taken  = std::min(len, text.size() - used);
+		std::copy_n(piece, taken, text.data() + used);
+		used += taken;
+		lua_pop(L, 1);
+	}
+	const std::string_view msg_view(text.data(), used);
+
+	const auto frame = CurrentFrame(L);
+	auto* dl         = GetDebugLog(L);
+
+	RunGuarded(L, "print", [&] {
+		LogScriptMessage(msg_view);
+
+		if (dl && dl->IsOpen()) {
+			dl->Trace(frame,
+			          "print(\"%.*s\")",
+			          TraceLength(msg_view),
+			          msg_view.data());
 		}
 	});
 
@@ -1320,7 +1378,7 @@ void RegisterDosboxApi(lua_State* L, LuaCoroutine*, DebugLog* debug_log)
 	        {        "abort",        LuaAbort},
 	};
 	for (const auto& [name, function] : functions) {
-		lua_pushcfunction(L, function);
+		PushGuardedFunction(L, function);
 		lua_setfield(L, -2, name);
 	}
 

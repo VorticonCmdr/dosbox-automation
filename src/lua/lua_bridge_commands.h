@@ -27,6 +27,32 @@
 
 namespace Lua {
 
+// Spaces out an operation by what it cost the emulation thread. One that
+// kept the thread busy is followed by a pause several times as long, so
+// repeating it cannot take more than a fraction of the thread's time.
+// One that was quick is not held up at all.
+//
+// Not synchronized: used on the emulation thread only.
+class BusyBackoff {
+public:
+	using Clock = std::chrono::steady_clock;
+
+	// How long until the next run is accepted; zero when it is now.
+	std::chrono::milliseconds RetryAfter(Clock::time_point now = Clock::now()) const;
+
+	void NoteBusy(Clock::duration busy, Clock::time_point now = Clock::now());
+
+	// The pause for an operation that was busy this long.
+	static std::chrono::milliseconds PauseFor(Clock::duration busy);
+
+	static constexpr int64_t QuickMs    = 5;
+	static constexpr int64_t Factor     = 9;
+	static constexpr int64_t MaxPauseMs = 2000;
+
+private:
+	Clock::time_point next_allowed = {};
+};
+
 class ScriptManager {
 public:
 	static ScriptManager& Instance();
@@ -46,6 +72,10 @@ public:
 	ScriptParams& Params()
 	{
 		return params;
+	}
+	BusyBackoff& StartBackoff()
+	{
+		return start_backoff;
 	}
 
 	// Opens a new debug log when the loaded script asked for one,
@@ -70,6 +100,7 @@ private:
 	LuaCoroutine coroutine{engine};
 	DebugLog debug_log;
 	ScriptParams params;
+	BusyBackoff start_backoff;
 
 	ScriptManager(const ScriptManager&)            = delete;
 	ScriptManager& operator=(const ScriptManager&) = delete;
@@ -77,18 +108,29 @@ private:
 
 class ScriptRateLimiter {
 public:
-	// Takes the slot when it is free.
-	bool ShouldReject(int64_t& retry_after_ms);
+	// Names one accepted load. Never zero.
+	using Ticket = uint64_t;
 
-	// Gives back the slot the last accepted call took, for a load that
-	// never reached the emulation thread.
-	void Refund();
+	// Takes the slot when it is free and returns the ticket for it.
+	// Otherwise retry_after_ms says when to come back.
+	std::optional<Ticket> TryAcquire(int64_t& retry_after_ms);
+
+	// Gives back the slot of a load that never reached the emulation
+	// thread.
+	//
+	// Both refunds act on the load the ticket was issued for and on no
+	// other, once. A load that times out in the queue can still be
+	// refunded after a later one has been accepted; that must not hand
+	// out the later one's slot.
+	void Refund(Ticket ticket);
 
 	// Same for a load the engine refused, a compile error mostly: the
 	// caller wants to fix the script and try again, not sit out the
-	// full interval. Each attempt still cost a compile, so a short
-	// interval since it was accepted stays in force.
-	void RefundFailedLoad();
+	// full interval. A short interval since it was accepted stays in
+	// force, and a load that kept the emulation thread busy for busy
+	// before it failed is followed by BusyBackoff's pause, so a script
+	// built to compile slowly and then fail cannot be sent in a loop.
+	void RefundFailedLoad(Ticket ticket, std::chrono::milliseconds busy);
 
 	static constexpr int64_t MinIntervalMs        = 2000;
 	static constexpr int64_t FailedLoadIntervalMs = 100;
@@ -102,8 +144,9 @@ private:
 	Clock::time_point previous_next_allowed = {};
 	Clock::time_point accepted_at           = {};
 
-	// A slot is given back once, whichever refund comes first.
-	bool refundable = false;
+	Ticket last_ticket = 0;
+	// The ticket whose slot can still be given back, or zero.
+	Ticket refundable_ticket = 0;
 	std::mutex mtx;
 };
 
@@ -112,6 +155,9 @@ public:
 	LuaLoadCommand(std::string source, ScriptParams params);
 	void Execute() override;
 	static void Post(const httplib::Request& req, httplib::Response& res);
+
+	// How long Execute kept the emulation thread.
+	std::chrono::milliseconds busy = {};
 
 private:
 	std::string source;
@@ -122,6 +168,10 @@ class LuaStartCommand : public Webserver::Command {
 public:
 	void Execute() override;
 	static void Post(const httplib::Request& req, httplib::Response& res);
+
+	// Set, with error, when the start was refused for coming too soon
+	// after an expensive one.
+	std::chrono::milliseconds retry_after = {};
 };
 
 class LuaStopCommand : public Webserver::Command {

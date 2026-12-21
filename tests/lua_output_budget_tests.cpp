@@ -441,6 +441,51 @@ TEST_F(LuaStatusCommandOutputTest, ReportsOutputAndLeavesTruncatedFalseWhenSmall
 	EXPECT_FALSE(cmd.result.output_truncated);
 }
 
+// A value is reported with the type it has. lua_isnumber is true for any
+// string that reads as a number, which turned "1.10" into 1.1.
+TEST_F(LuaStatusCommandOutputTest, StringsThatLookLikeNumbersStayStrings)
+{
+	ASSERT_EQ(RunToCompletion("dosbox.output.version = '1.10'\n"
+	                          "dosbox.output.hex = '0x10'\n"
+	                          "dosbox.output.zeros = '00123'\n"
+	                          "dosbox.output.exp = '1e3'\n"
+	                          "dosbox.output.spaced = ' 42 '\n"
+	                          "dosbox.output.integer = 42\n"
+	                          "dosbox.output.float = 1.5\n"
+	                          "dosbox.output.whole_float = 3.0\n"),
+	          Lua::ScriptState::Completed);
+
+	Lua::LuaStatusCommand cmd;
+	cmd.Execute();
+
+	for (const auto& [name, text] : {
+	             std::pair{"version",  "1.10"},
+	             std::pair{    "hex",  "0x10"},
+	             std::pair{  "zeros", "00123"},
+	             std::pair{    "exp",   "1e3"},
+	             std::pair{ "spaced",  " 42 "}
+        }) {
+		const auto* node = Find(cmd.result.output, name);
+		ASSERT_NE(node, nullptr) << name;
+		EXPECT_EQ(node->kind, Lua::LuaOutputNode::Kind::String) << name;
+		EXPECT_EQ(node->string_value, text) << name;
+	}
+
+	const auto* integer = Find(cmd.result.output, "integer");
+	ASSERT_NE(integer, nullptr);
+	EXPECT_EQ(integer->kind, Lua::LuaOutputNode::Kind::Int);
+	EXPECT_EQ(integer->int_value, 42);
+
+	const auto* number = Find(cmd.result.output, "float");
+	ASSERT_NE(number, nullptr);
+	EXPECT_NE(number->kind, Lua::LuaOutputNode::Kind::String);
+	EXPECT_NE(number->kind, Lua::LuaOutputNode::Kind::Int);
+
+	const auto* whole = Find(cmd.result.output, "whole_float");
+	ASSERT_NE(whole, nullptr);
+	EXPECT_NE(whole->kind, Lua::LuaOutputNode::Kind::String);
+}
+
 TEST_F(LuaStatusCommandOutputTest, ReportsOutputTruncatedWhenTheBudgetIsExceeded)
 {
 	std::string script = "for i = 1, " +

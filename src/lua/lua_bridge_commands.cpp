@@ -13,6 +13,7 @@
 #include "misc/logging.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
 #include <optional>
 #include <utility>
@@ -101,9 +102,36 @@ void ScriptManager::ReapStalledWaits()
 	ReportStateTransition(coroutine.CurrentFrame(), prev_state, coroutine.State());
 }
 
+// -- BusyBackoff --
+
+std::chrono::milliseconds BusyBackoff::PauseFor(const Clock::duration busy)
+{
+	using std::chrono::milliseconds;
+
+	if (busy < milliseconds(QuickMs)) {
+		return milliseconds(0);
+	}
+	const auto busy_ms = std::chrono::ceil<milliseconds>(busy);
+	return std::min(busy_ms * Factor, milliseconds(MaxPauseMs));
+}
+
+std::chrono::milliseconds BusyBackoff::RetryAfter(const Clock::time_point now) const
+{
+	if (now >= next_allowed) {
+		return std::chrono::milliseconds(0);
+	}
+	// Rounded up: a caller told to wait 0 ms would be rejected again.
+	return std::chrono::ceil<std::chrono::milliseconds>(next_allowed - now);
+}
+
+void BusyBackoff::NoteBusy(const Clock::duration busy, const Clock::time_point now)
+{
+	next_allowed = std::max(next_allowed, now + PauseFor(busy));
+}
+
 // -- ScriptRateLimiter --
 
-bool ScriptRateLimiter::ShouldReject(int64_t& retry_after_ms)
+std::optional<ScriptRateLimiter::Ticket> ScriptRateLimiter::TryAcquire(int64_t& retry_after_ms)
 {
 	std::lock_guard<std::mutex> lock(mtx);
 	const auto now = Clock::now();
@@ -113,32 +141,38 @@ bool ScriptRateLimiter::ShouldReject(int64_t& retry_after_ms)
 		const auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
 		        next_allowed - now);
 		retry_after_ms = remaining.count();
-		return true;
+		return std::nullopt;
 	}
 
 	previous_next_allowed = next_allowed;
 	next_allowed          = now + std::chrono::milliseconds(MinIntervalMs);
 	accepted_at           = now;
-	refundable            = true;
-	return false;
+	refundable_ticket     = ++last_ticket;
+	return last_ticket;
 }
 
-void ScriptRateLimiter::Refund()
+void ScriptRateLimiter::Refund(const Ticket ticket)
 {
 	std::lock_guard<std::mutex> lock(mtx);
-	if (std::exchange(refundable, false)) {
-		next_allowed = previous_next_allowed;
+	if (ticket == 0 || ticket != refundable_ticket) {
+		return;
 	}
+	refundable_ticket = 0;
+	next_allowed      = previous_next_allowed;
 }
 
-void ScriptRateLimiter::RefundFailedLoad()
+void ScriptRateLimiter::RefundFailedLoad(const Ticket ticket,
+                                         const std::chrono::milliseconds busy)
 {
 	std::lock_guard<std::mutex> lock(mtx);
-	if (std::exchange(refundable, false)) {
-		next_allowed = std::max(previous_next_allowed,
-		                        accepted_at + std::chrono::milliseconds(
-		                                              FailedLoadIntervalMs));
+	if (ticket == 0 || ticket != refundable_ticket) {
+		return;
 	}
+	refundable_ticket = 0;
+	next_allowed      = std::max(
+	        {previous_next_allowed,
+		 accepted_at + std::chrono::milliseconds(FailedLoadIntervalMs),
+		 Clock::now() + BusyBackoff::PauseFor(busy)});
 }
 
 // -- LuaLoadCommand --
@@ -158,9 +192,21 @@ void LuaLoadCommand::Execute()
 		return;
 	}
 
+	// A load with a seed asks for a run that can be repeated. The order
+	// pairs() walks string keys in is part of that, so the string hash
+	// is seeded from it too; without a seed it is random.
+	std::optional<uint32_t> hash_seed = {};
+	if (params.seed) {
+		const auto seed = static_cast<uint64_t>(*params.seed);
+		hash_seed       = static_cast<uint32_t>(seed ^ (seed >> 32));
+	}
+
 	// Compile first. A script that does not compile leaves the loaded
 	// one, its parameters and its log as they were.
-	auto result = mgr.Engine().ReplaceScript(source, params.name);
+	const auto begin = std::chrono::steady_clock::now();
+	auto result = mgr.Engine().ReplaceScript(source, params.name, hash_seed);
+	busy = std::chrono::ceil<std::chrono::milliseconds>(
+	        std::chrono::steady_clock::now() - begin);
 	if (!result.ok) {
 		error = result.error;
 		return;
@@ -218,7 +264,8 @@ void LuaLoadCommand::Post(const httplib::Request& req, httplib::Response& res)
 	// succeeded anyway.
 	static ScriptRateLimiter rate_limiter;
 	int64_t retry_after_ms = 0;
-	if (rate_limiter.ShouldReject(retry_after_ms)) {
+	const auto ticket      = rate_limiter.TryAcquire(retry_after_ms);
+	if (!ticket) {
 		res.status = 429;
 		res.set_header("Retry-After",
 		               std::to_string((retry_after_ms + 999) / 1000));
@@ -234,12 +281,12 @@ void LuaLoadCommand::Post(const httplib::Request& req, httplib::Response& res)
 	} catch (...) {
 		// The emulation thread never ran the load (paused, stalled,
 		// queue full). The caller should be able to retry right away.
-		rate_limiter.Refund();
+		rate_limiter.Refund(*ticket);
 		throw;
 	}
 
 	if (!cmd.error.empty()) {
-		rate_limiter.RefundFailedLoad();
+		rate_limiter.RefundFailedLoad(*ticket, cmd.busy);
 		res.status = 400;
 		json err;
 		err["error"] = cmd.error;
@@ -270,7 +317,19 @@ void LuaStartCommand::Execute()
 		return;
 	}
 
-	if (!mgr.Coroutine().Start(&mgr.Log())) {
+	// A start can be expensive: one that follows an earlier run compiles
+	// the script again. Nothing else limits how often it is called.
+	retry_after = mgr.StartBackoff().RetryAfter();
+	if (retry_after.count() > 0) {
+		error = "too many requests";
+		return;
+	}
+
+	const auto begin   = std::chrono::steady_clock::now();
+	const bool started = mgr.Coroutine().Start(&mgr.Log());
+	mgr.StartBackoff().NoteBusy(std::chrono::steady_clock::now() - begin);
+
+	if (!started) {
 		error = mgr.Coroutine().ErrorMessage().empty()
 		              ? "failed to create coroutine"
 		              : mgr.Coroutine().ErrorMessage();
@@ -309,6 +368,16 @@ void LuaStartCommand::Post(const httplib::Request&, httplib::Response& res)
 {
 	LuaStartCommand cmd;
 	cmd.WaitForCompletion(5000);
+
+	if (cmd.retry_after.count() > 0) {
+		res.status = 429;
+		res.set_header("Retry-After",
+		               std::to_string((cmd.retry_after.count() + 999) / 1000));
+		json err;
+		err["error"] = cmd.error;
+		Webserver::send_json(res, err);
+		return;
+	}
 
 	if (!cmd.error.empty()) {
 		res.status = 400;
@@ -426,8 +495,9 @@ LuaOutputNode LuaTableToNode(lua_State* L, int idx, int depth, LuaOutputBudget& 
 			continue;
 		}
 
-		// Check order matters: lua_isstring returns true for numbers
-		// due to coercion, so check specific types first. String
+		// The exact type decides, not what the value converts to:
+		// lua_isnumber is true for "1.10" and lua_isstring for 42,
+		// and a string must come back as the string it is. String
 		// values are deliberately NOT copied into value.string_value
 		// yet - only lua_tolstring'd for a pointer and length, an O(1)
 		// peek into Lua's own buffer - so an oversized string can be
@@ -447,7 +517,7 @@ LuaOutputNode LuaTableToNode(lua_State* L, int idx, int depth, LuaOutputBudget& 
 		} else if (lua_isinteger(L, -1)) {
 			value.kind      = LuaOutputNode::Kind::Int;
 			value.int_value = lua_tointeger(L, -1);
-		} else if (lua_isnumber(L, -1)) {
+		} else if (lua_type(L, -1) == LUA_TNUMBER) {
 			value.kind         = LuaOutputNode::Kind::Double;
 			value.double_value = lua_tonumber(L, -1);
 		} else if (lua_type(L, -1) == LUA_TSTRING) {

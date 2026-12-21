@@ -634,7 +634,7 @@ TEST_F(LuaCoroutineTest, ScriptThatFillsMemoryDoesNotBreakTheNextStart)
 
 TEST_F(LuaCoroutineTest, HugeErrorMessageIsTruncated)
 {
-	engine.LoadScript("error(string.rep('x', 4 * 1024 * 1024))", "huge-error");
+	engine.LoadScript("error(string.rep('x', 1024 * 1024))", "huge-error");
 	coroutine.Start();
 
 	EXPECT_EQ(coroutine.DispatchFrame(1), Lua::ScriptState::Error);

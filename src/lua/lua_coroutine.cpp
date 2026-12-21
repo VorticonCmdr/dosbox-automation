@@ -5,6 +5,7 @@
 #include "lua/lua_coroutine.h"
 #include "lua/lua_api.h"
 #include "lua/lua_debug_log.h"
+#include "lua/lua_sandbox.h"
 
 #include "gui/osd/osd.h"
 #include "hardware/input/keyboard.h"
@@ -58,14 +59,9 @@ void LuaCoroutine::Cleanup()
 	coroutine_ref = 0;
 	coroutine     = nullptr;
 
-	// The "wait:" overlay has no expiry; without the wait it belongs to
-	// nothing would ever remove it.
-	if (waiting_for_text) {
-		OSD_ClearCommand();
-	}
+	EndRun();
 
 	wait_until_frame        = 0;
-	waiting_for_text        = false;
 	wait_text_wall_deadline = {};
 	wait_text_pattern.clear();
 	wait_text_pattern_lower.clear();
@@ -74,6 +70,41 @@ void LuaCoroutine::Cleanup()
 	type_wall_deadline = {};
 	type_skipped_count = 0;
 	error_msg.clear();
+}
+
+void LuaCoroutine::EndRun()
+{
+	// The "wait:" overlay has no expiry; without the wait it belongs to
+	// nothing would ever remove it.
+	if (std::exchange(waiting_for_text, false)) {
+		OSD_ClearCommand();
+	}
+
+	// An overlay with a duration is left to run out: a script's last
+	// message is often shown that way.
+	if (std::exchange(persistent_osd, false)) {
+		OSD::OsdManager::Instance().ClearByTag(ScriptOsdTag);
+	}
+
+	for (size_t key = 0; key < held_keys.size(); ++key) {
+		if (held_keys.test(key)) {
+			KEYBOARD_AddKey(static_cast<KBD_KEYS>(key), false);
+		}
+	}
+	held_keys.reset();
+}
+
+void LuaCoroutine::NoteKey(const KBD_KEYS key, const bool pressed)
+{
+	const auto index = static_cast<size_t>(key);
+	if (index < held_keys.size()) {
+		held_keys.set(index, pressed);
+	}
+}
+
+void LuaCoroutine::NoteOsd(const bool persistent)
+{
+	persistent_osd = persistent;
 }
 
 const char* LuaCoroutine::YieldRefusal(lua_State* L) const
@@ -213,10 +244,10 @@ int LuaCoroutine::StartThread(lua_State* L)
 		lua_setglobal(L, "dosbox");
 	}
 
-	lua_pushcfunction(L, LuaWaitFrames);
+	PushGuardedFunction(L, LuaWaitFrames);
 	lua_setfield(L, -2, "wait_frames");
 
-	lua_pushcfunction(L, LuaFrame);
+	PushGuardedFunction(L, LuaFrame);
 	lua_setfield(L, -2, "frame");
 
 	lua_pop(L, 1);
@@ -309,13 +340,17 @@ ScriptState LuaCoroutine::ResumeWith(const int nargs)
 	if (const auto* limit_error = engine.LimitError()) {
 		state     = ScriptState::Error;
 		error_msg = limit_error;
+		EndRun();
 		return state;
 	}
 
 	if (status == LUA_YIELD) {
 		state = ScriptState::Yielded;
 		lua_pop(coroutine, nresults);
-	} else if (status == LUA_OK) {
+		return state;
+	}
+
+	if (status == LUA_OK) {
 		state = ScriptState::Completed;
 		lua_pop(coroutine, nresults);
 	} else {
@@ -323,6 +358,7 @@ ScriptState LuaCoroutine::ResumeWith(const int nargs)
 		error_msg = ErrorString(coroutine, -1);
 		lua_pop(coroutine, 1);
 	}
+	EndRun();
 
 	return state;
 }

@@ -4,6 +4,8 @@ target_sources(dosboxcommon PRIVATE
   lua_coroutine.cpp
   lua_debug_log.cpp
   lua_engine.cpp
+  lua_sandbox.cpp
+  pattern_cost.cpp
   script_validator.cpp
   text_input.cpp
 )

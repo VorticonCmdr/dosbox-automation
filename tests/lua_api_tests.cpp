@@ -9,9 +9,14 @@
 #include "webserver/input.h"
 #include "webserver/webserver.h"
 
+#include "gui/osd/osd.h"
 #include "hardware/input/keyboard.h"
 
+#include <chrono>
 #include <cstdint>
+#include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <optional>
 #include <set>
 #include <string>
@@ -828,6 +833,310 @@ TEST(LuaLogEscaping, ControlCharactersCannotStartANewLine)
 
 	const auto escaped = Lua::EscapeControlChars("x\nLUA: forged line");
 	EXPECT_EQ(escaped.find('\n'), std::string::npos);
+}
+
+// -- key(): names the keyboard has no key for --
+
+// KBD_NONE is in the key enum but is no key: pressing it ends the
+// emulator in the keyboard code.
+TEST_F(LuaApiTest, KeyNoneIsNotAKeyName)
+{
+	for (const char* name : {"KBD_NONE", "KBD_LAST", "KBD_none", "NONE", ""}) {
+		captured_keys.clear();
+		const auto state = RunToCompletion(std::string("dosbox.key('") +
+		                                   name + "', true)");
+		EXPECT_EQ(state, Lua::ScriptState::Error) << name;
+		EXPECT_NE(coroutine.ErrorMessage().find("unknown key name"),
+		          std::string::npos)
+		        << coroutine.ErrorMessage();
+		EXPECT_TRUE(captured_keys.empty()) << name;
+	}
+}
+
+// Every value a name can stand for lies strictly between the two enum
+// bounds, which is the range the scan code tables cover.
+TEST_F(LuaApiTest, EveryKeyNameMapsToARealKey)
+{
+	const std::vector<std::string> names = {
+	        "KBD_1",           "KBD_0",
+	        "KBD_q",           "KBD_m",
+	        "KBD_f1",          "KBD_f12",
+	        "KBD_esc",         "KBD_tab",
+	        "KBD_backspace",   "KBD_enter",
+	        "KBD_space",       "KBD_leftalt",
+	        "KBD_rightalt",    "KBD_leftctrl",
+	        "KBD_rightctrl",   "KBD_leftgui",
+	        "KBD_rightgui",    "KBD_leftshift",
+	        "KBD_rightshift",  "KBD_capslock",
+	        "KBD_scrolllock",  "KBD_numlock",
+	        "KBD_grave",       "KBD_minus",
+	        "KBD_equals",      "KBD_backslash",
+	        "KBD_leftbracket", "KBD_rightbracket",
+	        "KBD_semicolon",   "KBD_quote",
+	        "KBD_oem102",      "KBD_period",
+	        "KBD_comma",       "KBD_slash",
+	        "KBD_abnt1",       "KBD_printscreen",
+	        "KBD_pause",       "KBD_insert",
+	        "KBD_home",        "KBD_pageup",
+	        "KBD_delete",      "KBD_end",
+	        "KBD_pagedown",    "KBD_left",
+	        "KBD_up",          "KBD_down",
+	        "KBD_right",       "KBD_kp1",
+	        "KBD_kp0",         "KBD_kpdivide",
+	        "KBD_kpmultiply",  "KBD_kpminus",
+	        "KBD_kpplus",      "KBD_kpenter",
+	        "KBD_kpperiod",
+	};
+	std::string script;
+	for (const auto& name : names) {
+		script += "dosbox.key('" + name + "', true) dosbox.key('" +
+		          name + "', false)\n";
+	}
+	KEYBOARD_ClrBuffer();
+	ASSERT_EQ(RunToCompletion(script), Lua::ScriptState::Completed)
+	        << coroutine.ErrorMessage();
+
+	ASSERT_EQ(captured_keys.size(), names.size() * 2);
+	for (const auto& [key, pressed] : captured_keys) {
+		EXPECT_GT(key, static_cast<int>(KBD_NONE));
+		EXPECT_LT(key, static_cast<int>(KBD_LAST));
+	}
+}
+
+// -- What a script holds is let go when it ends --
+
+// Whether key is down according to the events the hook has seen.
+bool IsHeld(const KBD_KEYS key)
+{
+	bool held = false;
+	for (const auto& [code, pressed] : captured_keys) {
+		if (code == static_cast<int>(key)) {
+			held = pressed;
+		}
+	}
+	return held;
+}
+
+TEST_F(LuaApiTest, KeysHeldAtCompletionAreReleased)
+{
+	ASSERT_EQ(RunToCompletion("dosbox.key('KBD_leftshift', true)\n"
+	                          "dosbox.key('KBD_a', true)\n"
+	                          "dosbox.key('KBD_b', true)\n"
+	                          "dosbox.key('KBD_b', false)\n"),
+	          Lua::ScriptState::Completed);
+
+	EXPECT_FALSE(IsHeld(KBD_leftshift));
+	EXPECT_FALSE(IsHeld(KBD_a));
+
+	// One release each, none for the key the script let go itself.
+	int releases = 0;
+	for (const auto& [code, pressed] : captured_keys) {
+		releases += pressed ? 0 : 1;
+	}
+	EXPECT_EQ(releases, 3);
+}
+
+TEST_F(LuaApiTest, KeysHeldWhenTheScriptFailsAreReleased)
+{
+	ASSERT_EQ(RunToCompletion("dosbox.key('KBD_leftctrl', true)\n"
+	                          "error('gave up')\n"),
+	          Lua::ScriptState::Error);
+	EXPECT_FALSE(IsHeld(KBD_leftctrl));
+}
+
+TEST_F(LuaApiTest, KeysHeldWhenALimitTripsAreReleased)
+{
+	engine.SetInstructionLimit(5000);
+	ASSERT_EQ(RunToCompletion("dosbox.key('KBD_leftalt', true)\n"
+	                          "while true do end\n"),
+	          Lua::ScriptState::Error);
+	EXPECT_NE(coroutine.ErrorMessage().find("instruction limit"),
+	          std::string::npos);
+	EXPECT_FALSE(IsHeld(KBD_leftalt));
+}
+
+TEST_F(LuaApiTest, KeysHeldWhenTheScriptIsStoppedAreReleased)
+{
+	LoadAndStart(
+	        "dosbox.key('KBD_space', true)\n"
+	        "dosbox.wait_frames(1000)\n");
+	ASSERT_EQ(coroutine.DispatchFrame(1), Lua::ScriptState::Yielded);
+	// Still held across the wait: that is what holding a key is for.
+	EXPECT_TRUE(IsHeld(KBD_space));
+
+	coroutine.Stop();
+	EXPECT_FALSE(IsHeld(KBD_space));
+
+	// Nothing is released twice by the next run.
+	captured_keys.clear();
+	ASSERT_EQ(RunToCompletion("return 1"), Lua::ScriptState::Completed);
+	EXPECT_TRUE(captured_keys.empty());
+}
+
+class CountingDrawContext final : public OSD::DrawContext {
+public:
+	void FillRect(const OSD::Rect&, const OSD::Color&) override
+	{
+		++rects;
+	}
+	int OutputWidth() override
+	{
+		return 640;
+	}
+	int OutputHeight() override
+	{
+		return 400;
+	}
+
+	int rects = 0;
+};
+
+// Rectangles the overlays draw at frame; zero when nothing is shown.
+int DrawnRects(const uint64_t frame)
+{
+	CountingDrawContext ctx;
+	OSD::OsdManager::Instance().Render(frame, ctx);
+	return ctx.rects;
+}
+
+class LuaOsdLifetimeTest : public LuaApiTest {
+protected:
+	void SetUp() override
+	{
+		LuaApiTest::SetUp();
+		OSD::OsdManager::Instance().ClearAll();
+		ASSERT_EQ(DrawnRects(1), 0);
+	}
+
+	void TearDown() override
+	{
+		OSD::OsdManager::Instance().ClearAll();
+		LuaApiTest::TearDown();
+	}
+};
+
+// An overlay without a duration has nothing to remove it but the script.
+TEST_F(LuaOsdLifetimeTest, PersistentOverlayGoesWhenTheScriptCompletes)
+{
+	LoadAndStart(
+	        "dosbox.osd('status: working')\n"
+	        "dosbox.wait_frames(3)\n");
+	ASSERT_EQ(coroutine.DispatchFrame(1), Lua::ScriptState::Yielded);
+	EXPECT_GT(DrawnRects(2), 0);
+
+	Lua::ScriptState state = Lua::ScriptState::Yielded;
+	for (uint64_t frame = 2; frame < 10 && state == Lua::ScriptState::Yielded;
+	     ++frame) {
+		state = coroutine.DispatchFrame(frame);
+	}
+	ASSERT_EQ(state, Lua::ScriptState::Completed);
+	EXPECT_EQ(DrawnRects(10), 0);
+}
+
+TEST_F(LuaOsdLifetimeTest, PersistentOverlayGoesWhenTheScriptFailsOrIsStopped)
+{
+	ASSERT_EQ(RunToCompletion("dosbox.osd('about to fail') error('x')"),
+	          Lua::ScriptState::Error);
+	EXPECT_EQ(DrawnRects(2), 0);
+
+	LoadAndStart("dosbox.osd('waiting') dosbox.wait_frames(1000)");
+	ASSERT_EQ(coroutine.DispatchFrame(1), Lua::ScriptState::Yielded);
+	EXPECT_GT(DrawnRects(2), 0);
+	coroutine.Stop();
+	EXPECT_EQ(DrawnRects(2), 0);
+
+	engine.SetInstructionLimit(5000);
+	ASSERT_EQ(RunToCompletion("dosbox.osd('spinning') while true do end"),
+	          Lua::ScriptState::Error);
+	EXPECT_EQ(DrawnRects(2), 0);
+}
+
+// A last message shown for a few seconds is the common use and stays.
+TEST_F(LuaOsdLifetimeTest, TimedOverlayOutlivesTheScriptUntilItExpires)
+{
+	ASSERT_EQ(RunToCompletion("dosbox.osd('done', {duration = 50})"),
+	          Lua::ScriptState::Completed);
+	EXPECT_GT(DrawnRects(2), 0);
+	EXPECT_EQ(DrawnRects(1000), 0);
+}
+
+TEST_F(LuaOsdLifetimeTest, OverlayOfAnotherOwnerIsLeftAlone)
+{
+	OSD::TextOverlay other;
+	other.text = "recording";
+	other.tag  = "someone-else";
+	OSD::OsdManager::Instance().ShowText(other);
+	const auto before = DrawnRects(1);
+	ASSERT_GT(before, 0);
+
+	ASSERT_EQ(RunToCompletion("dosbox.osd('mine')"), Lua::ScriptState::Completed);
+	EXPECT_EQ(DrawnRects(2), before);
+}
+
+// -- print() --
+
+TEST_F(LuaApiTest, PrintGoesThroughTheScriptLogPath)
+{
+	Lua::DebugLog log;
+	const auto dir =
+	        std::filesystem::temp_directory_path() /
+	        ("lua_api_print_" +
+		 std::to_string(
+	                 std::chrono::steady_clock::now().time_since_epoch().count()));
+	ASSERT_TRUE(log.Open(dir.string(), "print"));
+
+	ASSERT_TRUE(engine.LoadScript("print('one', 2, nil, true, 1.5)\n"
+	                              "print()\n"
+	                              "print('line\\nLUA: forged', '\\27[2J')\n"
+	                              "print(string.rep('x', 1000000), string.rep('y', 1000000))\n"
+	                              "print({})\n",
+	                              "print")
+	                    .ok);
+	ASSERT_TRUE(coroutine.Start(&log));
+	ASSERT_EQ(coroutine.DispatchFrame(1), Lua::ScriptState::Completed)
+	        << coroutine.ErrorMessage();
+	log.Close();
+
+	std::string content;
+	{
+		std::ifstream in(log.FilePath(), std::ios::binary);
+		content.assign(std::istreambuf_iterator<char>(in),
+		               std::istreambuf_iterator<char>());
+	}
+	std::filesystem::remove_all(dir);
+
+	EXPECT_NE(content.find("print(\"one\\t2\\tnil\\ttrue\\t1.5\")"),
+	          std::string::npos)
+	        << content;
+	EXPECT_NE(content.find("print(\"\")"), std::string::npos);
+	// Escaped like dosbox.log: no way to start a line of its own.
+	EXPECT_NE(content.find("line\\nLUA: forged\\t\\x1b[2J"), std::string::npos);
+	EXPECT_NE(content.find("print(\"table: "), std::string::npos);
+	// The megabytes are cut, not written.
+	EXPECT_LT(content.size(), 16u * 1024);
+}
+
+TEST_F(LuaApiTest, PrintAndWarnWriteNothingToStandardOutput)
+{
+	testing::internal::CaptureStdout();
+	const auto state = RunToCompletion(
+	        "print('PRINT-SENTINEL')\n"
+	        "warn('@on')\n"
+	        "warn('WARN-', 'SENTINEL')\n"
+	        "io = nil\n");
+	const auto written = testing::internal::GetCapturedStdout();
+	EXPECT_EQ(state, Lua::ScriptState::Completed) << coroutine.ErrorMessage();
+
+	// A log line carries a prefix; a line with the bare text would be
+	// the stock print.
+	EXPECT_EQ(("\n" + written).find("\nPRINT-SENTINEL\n"), std::string::npos)
+	        << written;
+	EXPECT_EQ(written.find("WARN-SENTINEL"), std::string::npos) << written;
+}
+
+TEST_F(LuaApiTest, PrintWorksWithoutTheDosboxTable)
+{
+	EXPECT_TRUE(engine.RunScript("print('plain engine', 1)", "bare-print").ok);
 }
 
 // --- InputType expansion tests ---

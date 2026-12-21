@@ -21,6 +21,13 @@ class DebugLog;
 // dosbox table and coroutine context are set up.
 void RegisterDosboxApi(lua_State* L, LuaCoroutine* coroutine, DebugLog* debug_log);
 
+// Tag of the overlay dosbox.osd shows. There is one at a time.
+inline constexpr const char* ScriptOsdTag = "lua-osd";
+
+// The script's print(): its arguments as text, joined by tabs, written
+// where dosbox.log writes, with the same length cap and escaping.
+int LuaPrint(lua_State* L);
+
 // Bounds for reading the text screen. The column and row counts come
 // from the BIOS data area, which the guest controls, so they are clamped
 // to the largest text mode there is (132 columns, 60 rows) before use.
