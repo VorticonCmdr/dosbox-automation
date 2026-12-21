@@ -52,6 +52,15 @@ void MOUSEDOS_InjectAbsoluteMoved(const float x_rel, const float y_rel,
 // next update; if both kinds were injected since then, the position
 // wins, as the relative part is still counted in the mickeys.
 // Exposed for testing.
+// Where an injected relative movement is kept until the driver applies
+// it. Normally with the rest of the pending movement. While an injected
+// position waits to be applied, the movement starts from that position
+// and has to be applied after it: lumped in with the pending movement it
+// would move the mickey counters and leave the cursor where the position
+// put it. Exposed for testing.
+enum class MouseDosRelativeTarget { PendingMovement, AfterPendingPosition };
+MouseDosRelativeTarget MOUSEDOS_SelectInjectedRelativeTarget(bool is_position_pending);
+
 enum class MouseDosMoveMode { Relative, Absolute };
 MouseDosMoveMode MOUSEDOS_SelectMoveMode(const bool use_relative,
                                          const bool force_relative,

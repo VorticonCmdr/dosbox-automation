@@ -149,14 +149,24 @@ static struct {
 	float x_abs = 0.0f;
 	float y_abs = 0.0f;
 
+	// Relative movement injected while an injected position was still
+	// waiting to be applied (force_absolute_next). It starts from that
+	// position, so move_cursor() applies it after it. Added to x_rel
+	// instead it would only reach the mickey counters: applying the
+	// position overwrites the cursor.
+	float x_rel_after_abs = 0.0f;
+	float y_rel_after_abs = 0.0f;
+
 	// Wheel movement
 	float delta_wheel = 0.0f;
 
 	void ResetCounters()
 	{
-		x_rel       = 0.0f;
-		y_rel       = 0.0f;
-		delta_wheel = 0.0f;
+		x_rel           = 0.0f;
+		y_rel           = 0.0f;
+		x_rel_after_abs = 0.0f;
+		y_rel_after_abs = 0.0f;
+		delta_wheel     = 0.0f;
 	}
 
 	void ResetPendingEvents()
@@ -1381,11 +1391,22 @@ static uint8_t move_cursor()
 		                     pending.y_rel,
 		                     pending.x_abs,
 		                     pending.y_abs);
+
+		// A relative movement injected behind the position, before
+		// this call got to apply it. In immediate mode each of the two
+		// is applied as it comes in; this gives the same result.
+		if (pending.x_rel_after_abs != 0.0f ||
+		    pending.y_rel_after_abs != 0.0f) {
+			move_cursor_captured(pending.x_rel_after_abs,
+			                     pending.y_rel_after_abs);
+		}
 	}
 
 	// Pending relative movement is now consumed
-	pending.x_rel = 0.0f;
-	pending.y_rel = 0.0f;
+	pending.x_rel           = 0.0f;
+	pending.y_rel           = 0.0f;
+	pending.x_rel_after_abs = 0.0f;
+	pending.y_rel_after_abs = 0.0f;
 
 	// Make sure cursor stays in the range defined by application
 	limit_coordinates();
@@ -1589,6 +1610,12 @@ void MOUSEDOS_NotifyMoved(const float x_rel, const float y_rel,
 	}
 }
 
+MouseDosRelativeTarget MOUSEDOS_SelectInjectedRelativeTarget(const bool is_position_pending)
+{
+	return is_position_pending ? MouseDosRelativeTarget::AfterPendingPosition
+	                           : MouseDosRelativeTarget::PendingMovement;
+}
+
 MouseDosMoveMode MOUSEDOS_SelectMoveMode(const bool use_relative,
                                          const bool force_relative,
                                          const bool force_absolute)
@@ -1623,8 +1650,16 @@ void MOUSEDOS_InjectRelativeMoved(const float x_rel, const float y_rel)
 	// Do not access 'state' here in Windows 386 Enhanced mode,
 	// it might lead to crashes as the VM context is unspecified here!
 
-	pending.x_rel = MOUSE_ClampRelativeMovement(pending.x_rel + x_rel);
-	pending.y_rel = MOUSE_ClampRelativeMovement(pending.y_rel + y_rel);
+	const auto target = MOUSEDOS_SelectInjectedRelativeTarget(force_absolute_next);
+	if (target == MouseDosRelativeTarget::AfterPendingPosition) {
+		pending.x_rel_after_abs = MOUSE_ClampRelativeMovement(
+		        pending.x_rel_after_abs + x_rel);
+		pending.y_rel_after_abs = MOUSE_ClampRelativeMovement(
+		        pending.y_rel_after_abs + y_rel);
+	} else {
+		pending.x_rel = MOUSE_ClampRelativeMovement(pending.x_rel + x_rel);
+		pending.y_rel = MOUSE_ClampRelativeMovement(pending.y_rel + y_rel);
+	}
 
 	force_relative_next = true;
 	trigger_injected_move();
@@ -1636,10 +1671,17 @@ void MOUSEDOS_InjectAbsoluteMoved(const float x_rel, const float y_rel,
 	// Do not access 'state' here in Windows 386 Enhanced mode,
 	// it might lead to crashes as the VM context is unspecified here!
 
-	pending.x_rel = MOUSE_ClampRelativeMovement(pending.x_rel + x_rel);
-	pending.y_rel = MOUSE_ClampRelativeMovement(pending.y_rel + y_rel);
-	pending.x_abs = x_abs;
-	pending.y_abs = y_abs;
+	// This position replaces one that is still waiting, and with it
+	// what was to be applied on top of that one: the cursor ends up
+	// here either way. The movement still counts as mickeys.
+	pending.x_rel = MOUSE_ClampRelativeMovement(
+	        pending.x_rel + pending.x_rel_after_abs + x_rel);
+	pending.y_rel = MOUSE_ClampRelativeMovement(
+	        pending.y_rel + pending.y_rel_after_abs + y_rel);
+	pending.x_rel_after_abs = 0.0f;
+	pending.y_rel_after_abs = 0.0f;
+	pending.x_abs           = x_abs;
+	pending.y_abs           = y_abs;
 
 	force_absolute_next = true;
 	trigger_injected_move();
@@ -1714,8 +1756,10 @@ bool MOUSEDOS_SetPosition(const uint16_t x, const uint16_t y)
 	// apply that stale delta on top of the position just set here the
 	// next time it runs, silently displacing the cursor away from what
 	// was just reported as applied.
-	pending.x_rel = 0.0f;
-	pending.y_rel = 0.0f;
+	pending.x_rel           = 0.0f;
+	pending.y_rel           = 0.0f;
+	pending.x_rel_after_abs = 0.0f;
+	pending.y_rel_after_abs = 0.0f;
 
 	// The same goes for an injected movement that has not been applied
 	// yet: its position would undo the warp.

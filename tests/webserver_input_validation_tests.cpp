@@ -282,6 +282,91 @@ TEST(EventToJsonTest, KeyEventSerializesTypeKeyAndPressed)
 	EXPECT_EQ(j.at("pressed"), true);
 }
 
+// -- Key names --
+//
+// KBD_NONE is in the enum and has no scancode: KEYBOARD_AddKey ends the
+// emulator when it gets it. Nothing that takes a key name may map to it
+// and nothing that prints one may print it.
+
+using Webserver::IsInjectableKey;
+using Webserver::KeyFromName;
+using Webserver::KeyName;
+
+TEST(KeyNamesTest, KbdNoneIsNotAKey)
+{
+	EXPECT_FALSE(KeyFromName("KBD_NONE").has_value());
+	EXPECT_FALSE(KeyName(static_cast<int>(KBD_NONE)).has_value());
+	EXPECT_FALSE(IsInjectableKey(static_cast<int>(KBD_NONE)));
+}
+
+TEST(KeyNamesTest, OutOfRangeValuesAreNotKeys)
+{
+	for (const int key : {-1,
+	                      static_cast<int>(KBD_LAST),
+	                      static_cast<int>(KBD_LAST) + 1,
+	                      1000,
+	                      std::numeric_limits<int>::min(),
+	                      std::numeric_limits<int>::max()}) {
+		EXPECT_FALSE(IsInjectableKey(key)) << key;
+		EXPECT_FALSE(KeyName(key).has_value()) << key;
+	}
+	for (const auto* name :
+	     {"", "KBD_", "KBD_LAST", "kbd_a", "KBD_A", "a", "KBD_a "}) {
+		EXPECT_FALSE(KeyFromName(name).has_value()) << name;
+	}
+}
+
+// The table and the enum agree, and every key in it has a scancode. A
+// key added to the enum without one would abort this test the way it
+// would abort the emulator.
+TEST(KeyNamesTest, EveryKeyHasANameThatMapsBackAndAScancode)
+{
+	for (int key = static_cast<int>(KBD_NONE) + 1;
+	     key < static_cast<int>(KBD_LAST);
+	     ++key) {
+		ASSERT_TRUE(IsInjectableKey(key)) << key;
+		const auto name = KeyName(key);
+		ASSERT_TRUE(name.has_value()) << key;
+		EXPECT_TRUE(name->starts_with("KBD_")) << *name;
+		EXPECT_EQ(KeyFromName(*name), key) << *name;
+
+		const auto make_code =
+		        KEYBOARD_GetScanCode1(static_cast<KBD_KEYS>(key), true);
+		EXPECT_FALSE(make_code.empty()) << *name;
+		// Pause has no break code; asking for it must still not abort
+		KEYBOARD_GetScanCode1(static_cast<KBD_KEYS>(key), false);
+	}
+}
+
+// A dump is a valid /input/sequence body. A name for a key that has
+// none could only be one the route refuses (or worse, takes).
+TEST(EventToJsonTest, AKeyWithoutANameIsNotGivenOne)
+{
+	for (const int key :
+	     {static_cast<int>(KBD_NONE), static_cast<int>(KBD_LAST), -5}) {
+		InputEvent ev;
+		ev.type = InputEvent::Type::Key;
+		ev.key  = key;
+
+		const auto j = EventToJson(ev);
+		EXPECT_TRUE(j.at("key").is_null()) << j.dump();
+		EXPECT_EQ(j.dump().find("KBD_NONE"), std::string::npos);
+	}
+}
+
+TEST(ExpandTextToEventsTest, NoByteExpandsToAKeyThatCannotBeInjected)
+{
+	std::string every_byte = {};
+	for (int c = 0; c < 256; ++c) {
+		every_byte += static_cast<char>(c);
+	}
+	const auto events = Webserver::ExpandTextToEvents(every_byte, 30.0);
+	EXPECT_FALSE(events.empty());
+	for (const auto& ev : events) {
+		EXPECT_TRUE(IsInjectableKey(ev.key)) << ev.key;
+	}
+}
+
 // -- RecordingStore --
 
 namespace RecordingStore = Webserver::RecordingStore;

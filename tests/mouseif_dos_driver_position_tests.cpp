@@ -74,6 +74,16 @@ TEST(MouseDosMoveMode, ThePositionWinsWhenBothWereInjected)
 	          MouseDosMoveMode::Absolute);
 }
 
+// The position wins the mode, but a relative move injected behind it is
+// not dropped: it is kept apart and applied on top of the position.
+TEST(MouseDosMoveMode, ARelativeMoveBehindAPendingPositionIsKeptApart)
+{
+	EXPECT_EQ(MOUSEDOS_SelectInjectedRelativeTarget(true),
+	          MouseDosRelativeTarget::AfterPendingPosition);
+	EXPECT_EQ(MOUSEDOS_SelectInjectedRelativeTarget(false),
+	          MouseDosRelativeTarget::PendingMovement);
+}
+
 // -- Pointer position in draw area units and back --
 
 TEST(MousePositionScaling, EdgesMapToZeroAndOne)

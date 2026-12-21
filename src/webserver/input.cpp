@@ -4,6 +4,7 @@
 
 #include "input.h"
 #include "bridge.h"
+#include "private/json_int.h"
 #include "webserver.h"
 
 #include "gui/osd/osd.h"
@@ -26,6 +27,8 @@
 #include <mutex>
 #include <optional>
 #include <queue>
+#include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 
 using json = nlohmann::json;
@@ -142,8 +145,28 @@ static bool parse_mouse_delta(const json& event, const std::string& field_name,
 	return true;
 }
 
+// Every key the keyboard can send. KBD_NONE is not one of them: it has
+// no scancode, and KEYBOARD_AddKey ends the emulator when asked for it
+// (E_Exit in KEYBOARD_GetScanCode1).
+// An event's 'frame': a JSON integer in range or a 400. get<int64_t>()
+// would cut 2.7 down to 2, and converting 1e30 is undefined behaviour.
+// On failure writes the 400 response itself and returns false.
+static bool parse_event_frame(const json& value, httplib::Response& res, uint64_t& out)
+{
+	try {
+		out = static_cast<uint64_t>(JsonIntInRange(
+		        value, "'frame'", 0, static_cast<int64_t>(MaxEventFrame)));
+		return true;
+	} catch (const std::invalid_argument& e) {
+		res.status = 400;
+		json err;
+		err["error"] = e.what();
+		send_json(res, err);
+		return false;
+	}
+}
+
 static const std::unordered_map<std::string, KBD_KEYS> key_name_map = {
-        {        "KBD_NONE",         KBD_NONE},
         {           "KBD_1",            KBD_1},
         {           "KBD_2",            KBD_2},
         {           "KBD_3",            KBD_3},
@@ -352,13 +375,32 @@ bool IsValidMouseDelta(const double delta)
 	return std::isfinite(delta) && std::abs(delta) <= MaxMouseDelta;
 }
 
+bool IsInjectableKey(const int key)
+{
+	return key > static_cast<int>(KBD_NONE) && key < static_cast<int>(KBD_LAST);
+}
+
+std::optional<int> KeyFromName(const std::string_view name)
+{
+	const auto it = key_name_map.find(std::string(name));
+	if (it == key_name_map.end()) {
+		return std::nullopt;
+	}
+	return static_cast<int>(it->second);
+}
+
 static void inject_input_event(const InputEvent& ev)
 {
 	in_replay_dispatch = true;
 
 	switch (ev.type) {
 	case InputEvent::Type::Key:
-		KEYBOARD_AddKey(static_cast<KBD_KEYS>(ev.key), ev.pressed);
+		// Every way in checks the key already. Checked here as well
+		// because a miss is not a lost keystroke but the end of the
+		// emulator.
+		if (IsInjectableKey(ev.key)) {
+			KEYBOARD_AddKey(static_cast<KBD_KEYS>(ev.key), ev.pressed);
+		}
 		break;
 	case InputEvent::Type::MouseMove:
 		if (ev.has_abs) {
@@ -414,6 +456,11 @@ static void forget_left_held(const InputEvent& release)
 
 static void dispatch_input_event(const InputEvent& ev, HeldInputs& held)
 {
+	if (ev.type == InputEvent::Type::Key && !IsInjectableKey(ev.key)) {
+		LOG_WARNING("REPLAY: dropped an event for key %d, which is no key",
+		            ev.key);
+		return;
+	}
 	inject_input_event(ev);
 	held.Track(ev);
 	if (!ev.pressed) {
@@ -489,6 +536,27 @@ static std::optional<double> frame_backpressure_since_ms;
 
 // Guarded by frame_replay_mutex.
 static HeldInputs frame_held;
+
+// A release that did not come from a chain: the real keyboard or mouse,
+// or a Lua script. The guest has seen the key go up, so no set may go on
+// listing it as held, a running chain's included. Otherwise status keeps
+// showing it and a cancel sends a second release.
+//
+// Emulation thread, from the input hooks. Those return early while a
+// chain dispatches (in_replay_dispatch), so none of the three mutexes is
+// held on the way in. One at a time, as everywhere but GetStatus.
+static void forget_held_everywhere(const InputEvent& release)
+{
+	{
+		std::lock_guard<std::mutex> lock(pending_mutex);
+		pending_held.Track(release);
+	}
+	{
+		std::lock_guard<std::mutex> lock(frame_replay_mutex);
+		frame_held.Track(release);
+	}
+	forget_left_held(release);
+}
 
 // Which engine most recently had *any* state-changing event - armed a
 // chain, dispatched, finished, stalled-out, or was cancelled - read
@@ -681,6 +749,13 @@ void InputSequenceCommand::ExecutePicBased()
 		return;
 	}
 
+	// Nothing to queue (an empty 'events', or text with no character
+	// the layout has a key for): the totals, timing and held keys of
+	// the chain that ran last are still what status has to report.
+	if (events.empty()) {
+		return;
+	}
+
 	for (auto& ev : events) {
 		pending_events.push(ev);
 	}
@@ -718,6 +793,11 @@ void InputSequenceCommand::ExecuteFrameBased()
 
 	if (frame_replay_active) {
 		error = "Replay already in progress";
+		return;
+	}
+
+	// As in ExecutePicBased: a stored recording can be empty.
+	if (events.empty()) {
 		return;
 	}
 
@@ -948,6 +1028,17 @@ void InputSequenceCommand::Post(const httplib::Request& req, httplib::Response& 
 			send_json(res, err);
 			return;
 		}
+		// get<double>() takes true for 1.0
+		for (const auto* name : {"t", "delay_ms"}) {
+			if (jev.contains(name) && !jev[name].is_number()) {
+				res.status = 400;
+				json err;
+				err["error"] = std::string("'") + name +
+				               "' must be a number";
+				send_json(res, err);
+				return;
+			}
+		}
 		if (jev.contains("t")) {
 			ev.t_ms = jev["t"].get<double>();
 			if (!IsValidEventTimeMs(ev.t_ms)) {
@@ -987,27 +1078,17 @@ void InputSequenceCommand::Post(const httplib::Request& req, httplib::Response& 
 			ev.t_ms = cumulative_t_ms;
 		}
 		if (jev.contains("frame")) {
-			// nlohmann silently reinterprets a negative literal as
-			// its unsigned bit pattern on a direct get<uint64_t>(),
-			// so the sign has to be checked before that conversion.
-			const auto frame_val = jev["frame"].get<int64_t>();
-			if (!IsValidEventFrame(frame_val)) {
-				res.status = 400;
-				json err;
-				err["error"] = "'frame' must be between 0 and " +
-				               std::to_string(MaxEventFrame);
-				send_json(res, err);
+			if (!parse_event_frame(jev["frame"], res, ev.frame)) {
 				return;
 			}
-			ev.frame = static_cast<uint64_t>(frame_val);
 			++events_with_frame;
 		}
 
 		if (type_str == "key") {
 			ev.type = InputEvent::Type::Key;
-			// A key event that names no key used to go through as
-			// KBD_NONE: accepted, counted as scheduled, and typed
-			// nothing.
+			// A key event has to name a key. Without this check it
+			// would be queued with key 0, which is KBD_NONE, and
+			// that is no key at all: see key_name_map.
 			if (!jev.contains("key") || !jev["key"].is_string()) {
 				res.status = 400;
 				json err;
@@ -1016,15 +1097,19 @@ void InputSequenceCommand::Post(const httplib::Request& req, httplib::Response& 
 				return;
 			}
 			const auto key_name = jev["key"].get<std::string>();
-			auto it             = key_name_map.find(key_name);
-			if (it == key_name_map.end()) {
+			const auto key      = KeyFromName(key_name);
+			if (!key) {
 				res.status = 400;
 				json err;
-				err["error"] = "Unknown key: " + key_name;
+				// The name is the caller's own, but it can be
+				// megabytes long
+				constexpr size_t MaxEchoedNameLength = 64;
+				err["error"] = "Unknown key: " +
+				               key_name.substr(0, MaxEchoedNameLength);
 				send_json(res, err);
 				return;
 			}
-			ev.key     = static_cast<int>(it->second);
+			ev.key     = *key;
 			ev.pressed = jev.value("pressed", true);
 		} else if (type_str == "mouse_move") {
 			ev.type = InputEvent::Type::MouseMove;
@@ -1219,6 +1304,15 @@ static const std::unordered_map<int, std::string> key_id_to_name = [] {
 	return m;
 }();
 
+std::optional<std::string> KeyName(const int key)
+{
+	const auto it = key_id_to_name.find(key);
+	if (it == key_id_to_name.end()) {
+		return std::nullopt;
+	}
+	return it->second;
+}
+
 static double rec_elapsed_ms_precise()
 {
 	return PIC_FullIndex() - rec_start_pic_ms;
@@ -1273,8 +1367,15 @@ void StopRecordingCommand::Execute()
 void InputRecording::Pause()
 {
 	std::lock_guard<std::mutex> lock(rec_mutex);
-	if (rec_active) {
-		rec_paused = !rec_paused;
+	if (!rec_active) {
+		return;
+	}
+	rec_paused = !rec_paused;
+	if (!rec_paused) {
+		// Nothing was recorded while paused, and the cursor did not
+		// stay where the last recorded move left it. The moves that
+		// follow only replay onto the same pixels from a fresh anchor.
+		rec_cursor_anchor_pending = true;
 	}
 }
 
@@ -1330,6 +1431,11 @@ double InputRecording::DurationMs()
 
 void InputRecording::OnKeyEvent(int key, bool pressed)
 {
+	// What cannot be replayed is not recorded, so a dump never holds
+	// an event that /input/sequence would refuse.
+	if (!IsInjectableKey(key)) {
+		return;
+	}
 	std::lock_guard<std::mutex> lock(rec_mutex);
 	if (!rec_active || rec_paused || !RecordingHasRoom()) {
 		return;
@@ -1429,8 +1535,10 @@ void InputRecording::OnMouseMove(const MouseMoveHookEvent& move)
 	// a movement, and takes no part in this.
 	if (!rec_buffer.empty()) {
 		auto& last = rec_buffer.back();
-		if (last.type == InputEvent::Type::MouseMove &&
-		    last.frame == frame && !last.has_abs) {
+		// Not across a pending anchor: the move before it was made
+		// before the pause.
+		if (last.type == InputEvent::Type::MouseMove && last.frame == frame &&
+		    !last.has_abs && !rec_cursor_anchor_pending) {
 			MergeRecordedMove(last, move, t_ms);
 			return;
 		}
@@ -1486,11 +1594,11 @@ static void hook_keyboard(int key, bool pressed)
 		return;
 	}
 	if (!pressed) {
-		// The user, or a script, let go of a key a sequence left held
+		// The user, or a script, let go of a key a sequence holds
 		InputEvent release;
 		release.type = InputEvent::Type::Key;
 		release.key  = key;
-		forget_left_held(release);
+		forget_held_everywhere(release);
 	}
 	InputRecording::OnKeyEvent(key, pressed);
 }
@@ -1514,7 +1622,7 @@ static void hook_mouse_button(int button_id, bool pressed)
 			InputEvent release;
 			release.type   = InputEvent::Type::MouseButton;
 			release.button = it->second;
-			forget_left_held(release);
+			forget_held_everywhere(release);
 		}
 		InputRecording::OnMouseButton(it->second, pressed);
 	}
@@ -1545,8 +1653,12 @@ json EventToJson(const InputEvent& ev)
 	switch (ev.type) {
 	case InputEvent::Type::Key: {
 		j["type"] = "key";
-		auto it   = key_id_to_name.find(ev.key);
-		j["key"] = (it != key_id_to_name.end()) ? it->second : "KBD_NONE";
+		// No name stands in for a key that has none: any name put
+		// here has to be one /input/sequence takes back. Recording
+		// drops such keys (OnKeyEvent), so this is null only for an
+		// event built by hand.
+		const auto name = KeyName(ev.key);
+		j["key"]        = name ? json(*name) : json(nullptr);
 		j["pressed"] = ev.pressed;
 		break;
 	}
@@ -1835,11 +1947,6 @@ void RecordingStoreHandlers::Delete(const httplib::Request& req,
 	send_json(res, j);
 }
 
-static std::string key_name(const int key)
-{
-	const auto it = key_id_to_name.find(key);
-	return (it != key_id_to_name.end()) ? it->second : "KBD_NONE";
-}
 
 // Adds the names of what `held` holds, skipping the ones already there.
 static void append_held_names(const HeldInputs& held, std::vector<std::string>& keys,
@@ -1852,7 +1959,10 @@ static void append_held_names(const HeldInputs& held, std::vector<std::string>& 
 		}
 	};
 	for (const auto key : held.Keys()) {
-		append_new(keys, key_name(key));
+		// Only dispatched keys are tracked, and those have names
+		if (const auto name = KeyName(key)) {
+			append_new(keys, *name);
+		}
 	}
 	for (const auto& button : held.Buttons()) {
 		append_new(buttons, button);

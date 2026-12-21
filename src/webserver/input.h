@@ -210,6 +210,19 @@ std::optional<uint64_t> ReplayRelativeFrame(uint64_t armed_at_frame,
 inline constexpr double MaxMouseDelta = 32767.0;
 bool IsValidMouseDelta(double delta);
 
+// The keys /input/sequence takes and a recording dump names: "KBD_a",
+// "KBD_enter" and so on, mapped to their KBD_KEYS value and back.
+// KBD_NONE has no name here. It is not a key, and KEYBOARD_AddKey ends
+// the emulator when handed it, so nothing that takes a key name may let
+// it through and nothing that prints one may print it.
+// Exposed for testing.
+std::optional<int> KeyFromName(std::string_view name);
+std::optional<std::string> KeyName(int key);
+
+// True for the KBD_KEYS values KEYBOARD_AddKey has a scancode for, which
+// is all of them but KBD_NONE. Exposed for testing.
+bool IsInjectableKey(int key);
+
 // Bounds for an event's position on the replay timeline and a
 // frame-relative event's target frame, see MaxEventTimeMs and
 // MaxEventFrame. Rejects NaN too. Exposed for testing.

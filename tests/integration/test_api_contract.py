@@ -7,9 +7,14 @@ indicates cherry-pick damage.
 
 import base64
 import json
+import re
+import socket
 import struct
+import subprocess
+import threading
 import time
 from io import BytesIO
+from urllib.parse import urlsplit
 
 import pytest
 from PIL import Image
@@ -224,11 +229,13 @@ def test_input_mouse_move_x_abs_warps_and_ignores_x_rel(dosbox):
             break
         time.sleep(0.1)
     assert r.status_code == 200
-    time.sleep(0.3)
-    pos = dosbox.mouse_position().json()
-    if pos["driver_started"]:
-        assert pos["x"] == 96
-        assert pos["y"] == 48
+    wait_replay_finished(dosbox)
+    pos = _wait_mouse_position(dosbox, lambda p: (p["x"], p["y"]) == (96, 48))
+    # The shell's built-in mouse driver is up on this instance; without
+    # it there would be no position to check and the test would say nothing.
+    assert pos["driver_started"] is True
+    assert pos["x"] == 96
+    assert pos["y"] == 48
 
 
 # ---------------------------------------------------------------------------
@@ -451,18 +458,21 @@ def test_mouse_position_shape(dosbox):
 def test_mouse_set_position_round_trips(dosbox):
     # Multiples of 8 sidestep the driver's own position granularity
     # masking (see get_pos_x/get_pos_y) so the landed position is exact.
+    assert dosbox.mouse_position().json()["driver_started"] is True
+
+    # Start from somewhere else, so landing on the target is the call's doing.
+    assert dosbox.mouse_set_position(200, 104).status_code == 200
+    assert dosbox.mouse_position().json()["x"] == 200
+
     r = dosbox.mouse_set_position(96, 48)
-    assert r.status_code == 200
+    assert r.status_code == 200, r.text
     data = r.json()
-    if data.get("status") == "ok":
-        assert data["x"] == 96
-        assert data["y"] == 48
-        assert dosbox.mouse_position().json()["x"] == 96
-        assert dosbox.mouse_position().json()["y"] == 48
-    else:
-        # Driver never started in this environment - refused, not
-        # silently accepted.
-        assert r.status_code == 409
+    assert data["status"] == "ok"
+    assert data["x"] == 96
+    assert data["y"] == 48
+    pos = dosbox.mouse_position().json()
+    assert pos["x"] == 96
+    assert pos["y"] == 48
 
 
 def test_mouse_set_position_clamps_out_of_screen_range(dosbox):
@@ -521,8 +531,7 @@ def test_mouse_set_position_does_not_leave_a_stale_relative_delta(dosbox):
     time.sleep(0.3)
 
     pos = dosbox.mouse_position().json()
-    if not pos["driver_started"]:
-        return
+    assert pos["driver_started"] is True
     assert pos["x"] == 400
     assert pos["y"] == 104
 
@@ -1308,7 +1317,9 @@ def test_event_array_at_limit(dosbox):
 def test_drive_swap_no_path_leak(dosbox):
     r = dosbox.drive_swap("A", "/tmp/does-not-exist-ever.img")
     assert r.status_code == 400
-    assert "/tmp" not in r.json().get("image", "")
+    assert r.json().get("error_code") == "outside_whitelist", r.text
+    assert "/tmp" not in r.text
+    assert "does-not-exist-ever" not in r.text
 
 
 # ---------------------------------------------------------------------------
@@ -1878,3 +1889,385 @@ def test_recording_anchors_the_cursor_ahead_of_the_first_mouse_event(dosbox):
         wait_replay_finished(dosbox)
     finally:
         dosbox.recording_delete("it-anchor-1")
+
+
+# ---------------------------------------------------------------------------
+# Keys without a scancode, strict numbers, replay status
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("name", ["KBD_NONE", "KBD_LAST", "kbd_none", ""])
+def test_input_key_without_a_scancode_is_rejected(dosbox, name):
+    # KBD_NONE was in the key table and ended the emulator when dispatched.
+    for pressed in (True, False):
+        r = dosbox.input_sequence(
+            [{"type": "key", "key": name, "pressed": pressed}])
+        assert r.status_code == 400, r.text
+        assert "Unknown key" in r.json()["error"]
+    wait_replay_finished(dosbox)
+    assert dosbox.status().status_code == 200
+
+
+def test_input_key_without_a_scancode_is_rejected_behind_valid_events(dosbox):
+    before = dosbox.replay_status().json()
+    r = dosbox.input_sequence([
+        {"type": "key", "key": "KBD_a", "pressed": True, "frame": 0},
+        {"type": "key", "key": "KBD_NONE", "pressed": True, "frame": 1},
+    ])
+    assert r.status_code == 400
+    # Nothing of it was queued
+    assert dosbox.replay_status().json()["total"] == before["total"]
+    assert dosbox.status().status_code == 200
+
+
+@pytest.mark.parametrize("frame", [
+    "2.7", "2.0", "1e30", "-1e30", "1e400", "true", '"3"', "null", "[3]",
+    "-1", "1000000001", "18446744073709551616",
+])
+def test_input_frame_must_be_a_plain_integer(dosbox, frame):
+    # 2.7 used to be cut down to 2; converting 1e30 is undefined behaviour.
+    r = dosbox.input_sequence_raw(
+        '{"events": [{"type": "key", "key": "KBD_a", "frame": %s}]}' % frame)
+    assert r.status_code == 400, r.text
+    assert dosbox.status().status_code == 200
+
+
+@pytest.mark.parametrize("field", ["t", "delay_ms"])
+@pytest.mark.parametrize("value", ["true", '"5"', "null", "[5]", "{}"])
+def test_input_time_must_be_a_number(dosbox, field, value):
+    r = dosbox.input_sequence_raw(
+        '{"events": [{"type": "key", "key": "KBD_a", "%s": %s}]}'
+        % (field, value))
+    assert r.status_code == 400, r.text
+    assert field in r.json()["error"]
+
+
+def test_a_request_that_queues_nothing_leaves_the_replay_status_alone(dosbox):
+    r = dosbox.input_sequence([
+        {"type": "key", "key": "KBD_leftshift", "pressed": True, "t": 0},
+        {"type": "key", "key": "KBD_leftshift", "pressed": False, "t": 20},
+    ])
+    assert r.status_code == 200, r.text
+    finished = wait_replay_finished(dosbox)
+    assert finished["total"] == 2
+    assert finished["dispatched"] == 2
+
+    r = dosbox.input_sequence([])
+    assert r.status_code == 200, r.text
+    # Not one character of this maps to a key
+    r = dosbox._post("/api/v1/input/type", json={"text": "\u0001\u0002\u20ac"})
+    assert r.status_code == 200, r.text
+
+    after = dosbox.replay_status().json()
+    assert after["active"] is False
+    assert after["total"] == 2
+    assert after["dispatched"] == 2
+    assert after["engine"] == finished["engine"]
+
+
+# ---------------------------------------------------------------------------
+# Wait: strict numbers
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("body", [
+    {"for": "memory", "addr": 0x500, "value": 0, "width": 2.9},
+    {"for": "memory", "addr": 0x500, "value": 0, "width": "2"},
+    {"for": "memory", "addr": 0x500, "value": 0, "width": True},
+    {"for": "memory", "addr": 0x500, "value": 0, "width": 3},
+    {"for": "memory", "addr": 0x500, "value": 0, "width": 0},
+    {"for": "memory", "addr": 1280.5, "value": 0},
+    {"for": "memory", "addr": -1, "value": 0},
+    {"for": "memory", "addr": 1e30, "value": 0},
+    {"for": "memory", "addr": 0x500, "value": 0.5},
+    {"for": "memory", "addr": 0x500, "value": 256},
+    {"for": "memory", "addr": 0x500, "value": 65536, "width": 2},
+    {"for": "memory", "addr": 0x500, "value": 0, "timeout_ms": 100.5},
+    {"for": "memory", "addr": 0x500, "value": 0, "timeout_ms": "100"},
+    {"for": "memory", "addr": 0x500, "value": 0, "timeout_ms": 1e30},
+    {"for": "frames", "count": 1.5},
+    {"for": "frames", "count": True},
+    {"for": "frames", "count": 1e30},
+    {"for": "frames", "count": 0},
+])
+def test_wait_numbers_must_be_plain_integers_in_range(dosbox, body):
+    r = dosbox._post("/api/v1/wait", json=body)
+    assert r.status_code == 400, r.text
+    assert "error" in r.json()
+
+
+def test_wait_memory_still_takes_valid_integers(dosbox):
+    data = dosbox.memory_read(0x500, 2).content
+    value = data[0] | (data[1] << 8)
+    r = dosbox._post("/api/v1/wait", json={
+        "for": "memory", "addr": 0x500, "value": value, "width": 2,
+        "timeout_ms": 1000})
+    assert r.status_code == 200, r.text
+    assert r.json()["satisfied"] is True
+
+
+# ---------------------------------------------------------------------------
+# DOS internals, frame errors, directory browser
+# ---------------------------------------------------------------------------
+
+def test_dos_internals_mcb_type_is_a_letter(dosbox):
+    r = dosbox.dos_internals()
+    assert r.status_code == 200
+    blocks = r.json()["memoryMap"]
+    assert blocks
+    for block in blocks:
+        assert block["type"] in ("M", "Z"), block
+    # The chain ends with the one Z block
+    assert [b["type"] for b in blocks].count("Z") == 1
+    assert blocks[-1]["type"] == "Z"
+
+
+@pytest.mark.parametrize("params", [
+    {"format": "gif"},
+    {"format": "png", "crop_x": "0", "crop_y": "0",
+     "crop_w": "100000", "crop_h": "8"},
+    {"format": "png", "scale": "0"},
+    {"format": "jpeg", "quality": "abc"},
+])
+def test_frame_error_carries_no_etag(dosbox, params):
+    r = dosbox._get("/api/v1/video/frame", params=params)
+    assert r.status_code == 400, r.text
+    assert "ETag" not in r.headers
+
+
+def test_mount_directories_empty_path_is_not_the_list_of_bases(dosbox):
+    listing = dosbox._get("/api/v1/mount/directories")
+    assert listing.status_code == 200
+
+    # An empty value is a path like any other, and it is outside.
+    r = dosbox._get("/api/v1/mount/directories", params={"path": ""})
+    assert r.status_code == 403, r.text
+    assert "entries" not in r.json()
+
+
+# ---------------------------------------------------------------------------
+# Directory mounts made through the API
+# ---------------------------------------------------------------------------
+
+def _dir_free_bytes(client, drive):
+    client.wait_shell()
+    wait_replay_finished(client)
+    assert client.type_string(f"cls\ndir {drive}:\n", delay_ms=40).status_code == 200
+    wait_replay_finished(client)
+    deadline = time.monotonic() + 10
+    text = ""
+    while time.monotonic() < deadline:
+        text = client.screen_text().json().get("text", "")
+        lines = [line for line in text.splitlines() if line.strip()]
+        # The listing ends with the free space, in whatever language the
+        # host is set to, and the prompt comes back after it.
+        if (len(lines) > 3 and lines[0].rstrip().endswith(f"dir {drive}:")
+                and lines[-1].rstrip().endswith(">")):
+            match = re.search(r"\d[\d.,' ]*\d|\d", lines[-2].split(")")[-1])
+            assert match, text
+            return int(re.sub(r"\D", "", match.group(0)))
+        time.sleep(0.1)
+    pytest.fail(f"no listing after dir {drive}:\n{text}")
+
+
+def test_api_mounted_directory_reports_free_space(dosbox_e2e, tmp_path):
+    # Mounted with a zero geometry, INT 21h AH=36h said 0 bytes free and
+    # installers refused the drive.
+    data_dir = tmp_path / "data"
+    data_dir.mkdir()
+    (data_dir / "HELLO.TXT").write_text("hi")
+
+    inst = dosbox_e2e(allowed_bases=[data_dir],
+                      autoexec_lines=[f'mount e "{data_dir}"'])
+    client = inst.client
+    r = client.drive_mount("D", str(data_dir))
+    assert r.status_code == 200, r.text
+
+    api_free = _dir_free_bytes(client, "d")
+    assert api_free > 0
+    # The same as a drive the guest's own MOUNT made
+    assert _dir_free_bytes(client, "e") == api_free
+
+
+# ---------------------------------------------------------------------------
+# Shutdown with a client that will not go away
+# ---------------------------------------------------------------------------
+
+def _connect(client):
+    target = urlsplit(client.base_url)
+    return socket.create_connection((target.hostname, target.port), timeout=5)
+
+
+def _trickle(sock, stop):
+    try:
+        while not stop.wait(0.2):
+            sock.sendall(b"a")
+    except OSError:
+        pass
+
+
+def _shutdown_seconds(inst):
+    started = time.monotonic()
+    assert inst.client.shutdown().status_code == 200
+    try:
+        inst.proc.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        pytest.fail("the emulator was still running 20 s after shutdown")
+    return time.monotonic() - started
+
+
+# Each read of a request has its own timeout, so a client sending a byte
+# now and then was never timed out, and quitting waited on it for good.
+def test_a_trickling_client_does_not_hold_up_shutdown(dosbox_e2e):
+    inst = dosbox_e2e()
+    stop = threading.Event()
+    socks = []
+    threads = []
+    try:
+        for _ in range(4):
+            sock = _connect(inst.client)
+            sock.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX: ")
+            thread = threading.Thread(target=_trickle, args=(sock, stop))
+            thread.start()
+            socks.append(sock)
+            threads.append(thread)
+        # One that sends nothing at all, and one in the middle of a body
+        socks.append(_connect(inst.client))
+        body = _connect(inst.client)
+        body.sendall(b"POST /api/v1/input/sequence HTTP/1.1\r\n"
+                     b"Host: 127.0.0.1\r\n"
+                     b"Content-Length: 1000\r\n\r\n{")
+        socks.append(body)
+        time.sleep(0.5)
+
+        assert _shutdown_seconds(inst) < 3.0
+    finally:
+        stop.set()
+        for thread in threads:
+            thread.join(timeout=2)
+        for sock in socks:
+            sock.close()
+
+
+def test_a_client_that_does_not_read_does_not_hold_up_shutdown(dosbox_e2e):
+    inst = dosbox_e2e()
+    token = inst.client.session.headers["Authorization"]
+    socks = []
+    try:
+        for _ in range(4):
+            sock = _connect(inst.client)
+            # Small receive buffer, many large answers, none of it read
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            request = (
+                "GET /api/v1/memory/0?len=1048576 HTTP/1.1\r\n"
+                "Host: 127.0.0.1\r\n"
+                f"Authorization: {token}\r\n\r\n"
+            ).encode()
+            sock.sendall(request * 8)
+            socks.append(sock)
+        time.sleep(0.5)
+
+        assert _shutdown_seconds(inst) < 3.0
+    finally:
+        for sock in socks:
+            sock.close()
+
+
+def test_stalled_connections_do_not_starve_other_clients(dosbox_e2e):
+    inst = dosbox_e2e()
+    socks = []
+    try:
+        for _ in range(16):
+            sock = _connect(inst.client)
+            sock.sendall(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nX: ")
+            socks.append(sock)
+        started = time.monotonic()
+        assert inst.client.status().status_code == 200
+        assert time.monotonic() - started < 2.0
+    finally:
+        for sock in socks:
+            sock.close()
+
+
+# ---------------------------------------------------------------------------
+# Releases that come from outside the running chain
+# ---------------------------------------------------------------------------
+
+def _run_script(client, source, name):
+    # One load every two seconds is all the server takes
+    deadline = time.monotonic() + 10
+    r = client.script_load(source, name=name)
+    while r.status_code == 429 and time.monotonic() < deadline:
+        time.sleep(0.25)
+        r = client.script_load(source, name=name)
+    assert r.status_code == 200, r.text
+    assert client.script_start().status_code == 200
+    client.wait_script_done()
+
+
+@pytest.mark.parametrize("timing", [
+    ({"delay_ms": 0}, {"delay_ms": 20000}),
+    ({"frame": 0}, {"frame": 4000}),
+])
+def test_a_release_from_a_script_clears_what_a_running_chain_holds(dosbox, timing):
+    # Only the set of a finished chain was cleared: a running one went on
+    # listing the key and released it a second time when cancelled.
+    dosbox.replay_cancel()
+    first, last = timing
+    r = dosbox.input_sequence([
+        {"type": "key", "key": "KBD_leftalt", "pressed": True, **first},
+        {"type": "key", "key": "KBD_leftalt", "pressed": False, **last},
+    ])
+    assert r.status_code == 200, r.text
+    try:
+        deadline = time.monotonic() + 5
+        data = {}
+        while time.monotonic() < deadline:
+            data = dosbox.replay_status().json()
+            if data["held"]["keys"]:
+                break
+            time.sleep(0.02)
+        assert data["held"]["keys"] == ["KBD_leftalt"]
+        assert data["active"] is True
+
+        _run_script(dosbox, 'dosbox.key("KBD_leftalt", false)', "let-go")
+
+        data = dosbox.replay_status().json()
+        assert data["active"] is True
+        assert data["dispatched"] == 1
+        assert data["held"]["keys"] == []
+    finally:
+        r = dosbox.replay_cancel()
+    assert r.status_code == 200
+    assert dosbox.replay_status().json()["held"]["keys"] == []
+
+
+def test_recording_anchors_the_cursor_again_after_a_pause(dosbox):
+    if not dosbox.mouse_position().json()["driver_started"]:
+        pytest.skip("INT 33h driver not started, there is no cursor to anchor")
+
+    assert dosbox.mouse_set_position(64, 48).status_code == 200
+    dosbox.recording_start()
+    try:
+        _run_script(dosbox, "dosbox.mouse_move(8, 0)", "before-pause")
+
+        r = dosbox.recording_pause()
+        assert r.status_code == 200
+        assert r.json()["status"] == "paused"
+        # Not recorded: the cursor is somewhere else when recording resumes
+        assert dosbox.mouse_set_position(320, 160).status_code == 200
+        resumed_at = dosbox.mouse_position().json()
+        r = dosbox.recording_pause()
+        assert r.json()["status"] == "recording"
+
+        _run_script(dosbox, "dosbox.mouse_move(8, 0)", "after-pause")
+    finally:
+        r = dosbox.recording_stop()
+    assert r.status_code == 200
+    moves = [e for e in r.json()["events"] if e["type"] == "mouse_move"]
+    anchors = [e for e in moves if "x_abs" in e]
+    assert len(anchors) == 2, moves
+    assert (anchors[1]["x_abs"], anchors[1]["y_abs"]) == (
+        resumed_at["x"], resumed_at["y"])
+    # Ahead of the move it anchors, which is its own event
+    index = moves.index(anchors[1])
+    assert moves[index + 1]["x_rel"] == 8
+    assert "x_abs" not in moves[index + 1]

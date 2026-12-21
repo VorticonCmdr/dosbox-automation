@@ -425,7 +425,7 @@ int PostSequenceStatus(const std::string& body)
 
 TEST(InputSequencePost, RejectsKeyEventWithoutAKey)
 {
-	// Used to be scheduled as KBD_NONE: a 200 that typed nothing.
+	// Used to be queued with key 0, which is KBD_NONE
 	EXPECT_EQ(PostSequenceStatus(R"({"events": [{"type": "key"}]})"), 400);
 	EXPECT_EQ(PostSequenceStatus(R"({"events": [{"pressed": true}]})"), 400);
 }
@@ -587,6 +587,86 @@ TEST(InputSequencePost, PositionFieldsBelongToMouseMovesOnly)
 	EXPECT_EQ(PostSequenceStatus(
 	                  R"({"events": [{"type": "mouse_button", "host_x_abs": 1}]})"),
 	          400);
+}
+
+// KBD_NONE has no scancode. Dispatched, it ended the emulator with
+// E_Exit("Missing key in codeset 1"); the name used to be in the table.
+TEST(InputSequencePost, RejectsTheKeyThatIsNoKey)
+{
+	for (const auto* name : {"KBD_NONE",
+	                         "KBD_LAST",
+	                         "kbd_none",
+	                         "KBD_none",
+	                         "KBD_NONE ",
+	                         " KBD_NONE",
+	                         "",
+	                         "KBD_",
+	                         "0"}) {
+		for (const auto* pressed : {"true", "false"}) {
+			const auto body = std::string(R"({"events": [{"type": "key", "key": ")") +
+			                  name + R"(", "pressed": )" + pressed +
+			                  "}]}";
+			EXPECT_EQ(PostSequenceStatus(body), 400) << body;
+		}
+	}
+	const auto error = PostSequenceError(
+	        R"({"events": [{"type": "key", "key": "KBD_NONE"}]})");
+	EXPECT_NE(error.find("Unknown key"), std::string::npos) << error;
+
+	// Behind valid events as well: nothing of the sequence is queued
+	EXPECT_EQ(PostSequenceStatus(R"({"events": [
+	        {"type": "key", "key": "KBD_a"},
+	        {"type": "key", "key": "KBD_NONE"}]})"),
+	          400);
+}
+
+TEST(InputSequencePost, AnUnknownKeyNameIsNotEchoedInFull)
+{
+	const auto body  = R"({"events": [{"type": "key", "key": ")" +
+	                   std::string(100000, 'A') + R"("}]})";
+	const auto error = PostSequenceError(body);
+	EXPECT_NE(error.find("Unknown key"), std::string::npos);
+	EXPECT_LT(error.size(), 200u);
+}
+
+// get<int64_t>() cut 2.7 down to 2, took true for 1 and has undefined
+// behaviour for a float out of range.
+TEST(InputSequencePost, RejectsAFrameThatIsNotAPlainInteger)
+{
+	for (const auto* frame : {"2.7",
+	                          "2.0",
+	                          "1e30",
+	                          "-1e30",
+	                          "1e2",
+	                          "true",
+	                          "\"3\"",
+	                          "null",
+	                          "[3]",
+	                          "{}",
+	                          "-1",
+	                          "18446744073709551615",
+	                          "1000000001"}) {
+		const auto body = std::string(R"({"events": [{"type": "key", "key": "KBD_a", "frame": )") +
+		                  frame + "}]}";
+		EXPECT_EQ(PostSequenceStatus(body), 400) << body;
+		EXPECT_NE(PostSequenceError(body).find("'frame'"), std::string::npos)
+		        << body;
+	}
+}
+
+TEST(InputSequencePost, RejectsATimeThatIsNotANumber)
+{
+	for (const auto* field : {"t", "delay_ms"}) {
+		for (const auto* value :
+		     {"true", "false", "\"5\"", "null", "[5]", "{}"}) {
+			const auto body = std::string(R"({"events": [{"type": "key", "key": "KBD_a", ")") +
+			                  field + "\": " + value + "}]}";
+			EXPECT_EQ(PostSequenceStatus(body), 400) << body;
+			EXPECT_NE(PostSequenceError(body).find(field),
+			          std::string::npos)
+			        << body;
+		}
+	}
 }
 
 } // namespace
