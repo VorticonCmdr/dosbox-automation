@@ -289,7 +289,7 @@ curl -H "Authorization: Bearer &lt;token&gt;" http://localhost:8386/api/v1/statu
             <div class="feature-card"><h3>Drives &amp; mounting</h3><p>List drives, swap floppy/CD images, mount a host directory, browse mountable directories/images, lock the mount config.</p></div>
             <div class="feature-card"><h3>Memory</h3><p>Allocate/free, search or pattern-scan a range, snapshot-and-diff to hunt a moving value, freeze addresses, raw read/write.</p></div>
             <div class="feature-card"><h3>CPU</h3><p>Read all registers/flags, write a single register.</p></div>
-            <div class="feature-card"><h3>DOS internals</h3><p>Walk the MCB chain, inspect live EMS/XMS driver state (handles, page mappings, A20/HMA/UMB).</p></div>
+            <div class="feature-card"><h3>DOS internals</h3><p>Walk the MCB chain, inspect live EMS/XMS driver state (handles, page mappings, A20/HMA/UMB). Journal a program's file reads and seeks with the CPU cycle budget around each call.</p></div>
             <div class="feature-card"><h3>Port I/O</h3><p>Read/write an x86 I/O port.</p></div>
             <div class="feature-card"><h3>Headless debugger</h3><p>Pause/continue/step/step-over/step-out/run-to, execute/interrupt/memory breakpoints, watched variables, disassembly, call-stack backtraces &mdash; all over the API, with or without the interactive window.</p></div>
             <div class="feature-card"><h3>Lua scripting</h3><p>Sandboxed scripts run inside the emulator with a <code>dosbox.*</code> API, gated by the same token scopes as the REST API.</p></div>
@@ -300,7 +300,7 @@ curl -H "Authorization: Bearer &lt;token&gt;" http://localhost:8386/api/v1/statu
     <section id="rest-api">
         <h2>REST API</h2>
         <p class="section-intro">
-            All 79 operations across 69 routes, extracted straight from
+            All 82 operations across 70 routes, extracted straight from
             <code>resources/webserver/openapi.json</code> and the route table in
             <code>src/webserver/webserver.cpp</code> &mdash; this list can't drift from the
             binary. The full interactive spec is at <code>/api.html</code> once the server is

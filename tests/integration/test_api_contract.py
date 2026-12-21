@@ -2093,6 +2093,14 @@ def test_api_mounted_directory_reports_free_space(dosbox_e2e, tmp_path):
 
 def _connect(client):
     target = urlsplit(client.base_url)
+    # The listen backlog is short, so a burst of connects on a busy host
+    # can get one reset before the server has accepted the earlier ones.
+    for _ in range(20):
+        try:
+            return socket.create_connection(
+                (target.hostname, target.port), timeout=5)
+        except ConnectionResetError:
+            time.sleep(0.05)
     return socket.create_connection((target.hostname, target.port), timeout=5)
 
 

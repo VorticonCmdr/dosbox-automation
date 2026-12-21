@@ -17,6 +17,7 @@ target_sources(dosboxcommon PRIVATE
   dos_code_page.cpp
   dos_devices.cpp
   dos_execute.cpp
+  dos_io_trace.cpp
   dos_ioctl.cpp
   dos_keyboard_layout.cpp
   dos_locale.cpp

@@ -14,6 +14,7 @@
 #include "private/debug_call.h"
 #include "private/disassemble.h"
 #include "private/dos.h"
+#include "private/dos_io_trace.h"
 #include "private/freeze.h"
 #include "private/memory.h"
 #include "private/memory_snapshot.h"
@@ -243,6 +244,12 @@ json BuildCapabilitiesBlock()
 	drive_limits["max_images_per_root"]   = MaxImagesPerRoot;
 	drive_limits["max_directory_entries"] = MaxDirEntriesPerListing;
 	j["drive"]   = ToJson(AlwaysOn("always available", drive_limits));
+
+	json dos_io_trace_limits;
+	dos_io_trace_limits["max_records"] = DosIoTrace::Recorder::MaxSamples;
+	dos_io_trace_limits["default_records"] = DosIoTrace::Recorder::DefaultLimit;
+	dos_io_trace_limits["max_page_records"] = MaxIoTracePageRecords;
+	j["dos_io_trace"] = ToJson(AlwaysOn("always available", dos_io_trace_limits));
 	j["capture"] = ToJson(AlwaysOn("always available"));
 	j["wait"]    = ToJson(AlwaysOn("always available", wait_limits));
 

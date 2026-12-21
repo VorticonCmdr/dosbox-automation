@@ -18,9 +18,12 @@
 
 #include "config/setup.h"
 #include "cpu/callback.h"
+#include "cpu/cpu.h"
+#include "cpu/paging.h"
 #include "cpu/registers.h"
 #include "dos/cdrom_image.h"
 #include "dos/dos_files.h"
+#include "dos/dos_io_trace.h"
 #include "dos/dos_locale.h"
 #include "dos/dos_mscdex.h"
 #include "dos/dos_windows.h"
@@ -64,6 +67,10 @@ constexpr auto EstimatedFileSeekIoOverheadInBytes     = 512;
 
 void DOS_NotifyBooting()
 {
+	// The booted system brings its own INT 21h, so nothing more would
+	// arrive. What was recorded stays readable.
+	DosIoTrace::recorder.Stop();
+
 	DOS_UninstallInterruptStacks();
 	is_guest_booted = true;
 	DOS_ClearLaunchedProgramNames();
@@ -520,6 +527,101 @@ static inline void overhead() {
 	return;
 }
 #endif
+
+static DiskSpeed configured_disk_speed(const DiskType disk_type)
+{
+	switch (disk_type) {
+	case DiskType::Floppy: return disk_settings.fdd_disk_speed;
+	case DiskType::CdRom: return disk_settings.cdrom_disk_speed;
+	case DiskType::HardDisk: return disk_settings.hdd_disk_speed;
+	}
+	return disk_settings.hdd_disk_speed;
+}
+
+// Same lookup as DOS_PerformDiskIoDelayByHandle(), so a sample names the
+// disk whose delay the call was charged with.
+static std::optional<DosIoTrace::Disk> io_trace_disk(const uint16_t reg_handle)
+{
+	const uint8_t handle = RealHandle(reg_handle);
+	if (handle == 0xff || !Files[handle]) {
+		return {};
+	}
+	const uint8_t drive = Files[handle]->GetDrive();
+	if (drive >= Drives.size() || !Drives[drive]) {
+		return {};
+	}
+	const auto type = DOS_GetDiskTypeFromMediaByte(Drives[drive]->GetMediaByte());
+	return DosIoTrace::Disk{drive, type, configured_disk_speed(type)};
+}
+
+// The INT 21h entry point is STI, this callback, IRET, so the caller's IP
+// and CS are still on top of the stack.
+//
+// Only pages the guest has already linked for direct reads are looked at.
+// Going through the paging layer for anything else could raise a page fault
+// in the guest, or run a device's read handler, for an access the guest
+// never made. It would also trip the debugger's memory read breakpoints.
+// The INT that got us here has just pushed these bytes, so in practice the
+// page is linked.
+static std::optional<DosIoTrace::Caller> io_trace_caller()
+{
+	// A protected mode caller has neither a real mode stack segment nor
+	// necessarily a 16-bit frame
+	if (cpu.pmode && !GETFLAG(VM)) {
+		return {};
+	}
+
+	std::array<uint8_t, 4> frame = {};
+	for (size_t i = 0; i < frame.size(); ++i) {
+		// SP wraps inside the stack segment, as it did for the pushes
+		const auto offset   = static_cast<uint16_t>(reg_sp + i);
+		const auto address  = PhysicalMake(SegValue(ss), offset);
+		const HostPt linked = get_tlb_read(address);
+		if (!linked) {
+			return {};
+		}
+		frame[i] = host_readb(linked + address);
+	}
+
+	DosIoTrace::Caller caller = {};
+	caller.ip = static_cast<uint16_t>(frame[0] | (frame[1] << 8));
+	caller.cs = static_cast<uint16_t>(frame[2] | (frame[3] << 8));
+	return caller;
+}
+
+// Empty unless a recording is running, which is all an untraced call pays
+static std::optional<DosIoTrace::Sample> begin_io_trace_sample(
+        const DosIoTrace::Kind kind, const uint32_t raw_request, const uint32_t request)
+{
+	if (!DosIoTrace::recorder.IsActive()) {
+		return {};
+	}
+	DosIoTrace::Sample sample = {};
+	sample.session_id         = DosIoTrace::recorder.SessionId();
+	sample.kind               = kind;
+	sample.seek_origin      = (kind == DosIoTrace::Kind::Seek) ? reg_al : 0;
+	sample.handle           = reg_bx;
+	sample.caller           = io_trace_caller();
+	sample.raw_request      = raw_request;
+	sample.request          = request;
+	sample.disk             = io_trace_disk(reg_bx);
+	sample.cycles_before_io = CPU_Cycles;
+	sample.cycle_left       = CPU_CycleLeft;
+	sample.pic_before_ms    = PIC_FullIndex();
+	return sample;
+}
+
+static void finish_io_trace_sample(DosIoTrace::Sample& sample,
+                                   const bool success, const uint32_t result,
+                                   const int cycles_before_modify)
+{
+	sample.success              = success;
+	sample.result               = result;
+	sample.cycles_before_modify = cycles_before_modify;
+	sample.cycles_after         = CPU_Cycles;
+	sample.pic_after_ms         = PIC_FullIndex();
+	DosIoTrace::recorder.Record(sample);
+}
 
 #define DOSNAMEBUF 256
 static Bitu DOS_21Handler(void) {
@@ -1125,8 +1227,10 @@ static Bitu DOS_21Handler(void) {
 	case 0x3f:		/* READ Read from file or device */
 		{ 
 			uint16_t toread=DOS_GetAmount();
+			auto io_sample = begin_io_trace_sample(DosIoTrace::Kind::Read, reg_cx, toread);
 			dos.echo=true;
-			if (DOS_ReadFile(reg_bx,dos_copybuf,&toread)) {
+			const bool read_ok = DOS_ReadFile(reg_bx,dos_copybuf,&toread);
+			if (read_ok) {
 			        DOS_PerformDiskIoDelayByHandle(toread, reg_bx);
 			        MEM_BlockWrite(SegPhys(ds)+reg_dx,dos_copybuf,toread);
 				reg_ax=toread;
@@ -1135,7 +1239,11 @@ static Bitu DOS_21Handler(void) {
 				reg_ax=dos.errorcode;
 				CALLBACK_SCF(true);
 			}
+			const int cycles_before_modify = CPU_Cycles;
 			modify_cycles(reg_ax);
+			if (io_sample) {
+				finish_io_trace_sample(*io_sample, read_ok, reg_ax, cycles_before_modify);
+			}
 			dos.echo=false;
 			break;
 		}
@@ -1166,7 +1274,9 @@ static Bitu DOS_21Handler(void) {
 	case 0x42:					/* LSEEK Set current file position */
 		{
 			uint32_t pos=(reg_cx<<16) + reg_dx;
-		        if (DOS_SeekFile(reg_bx, &pos, reg_al)) {
+			auto io_sample = begin_io_trace_sample(DosIoTrace::Kind::Seek, pos, pos);
+			const bool seek_ok = DOS_SeekFile(reg_bx, &pos, reg_al);
+		        if (seek_ok) {
 			        DOS_PerformDiskIoDelayByHandle(EstimatedFileSeekIoOverheadInBytes,
 			                                       reg_bx);
 			        reg_dx = (uint16_t)(pos >> 16);
@@ -1176,6 +1286,10 @@ static Bitu DOS_21Handler(void) {
 			        reg_ax=dos.errorcode;
 				CALLBACK_SCF(true);
 		        }
+			if (io_sample) {
+				// A seek is not charged by modify_cycles()
+				finish_io_trace_sample(*io_sample, seek_ok, seek_ok ? pos : reg_ax, CPU_Cycles);
+			}
 		        break;
 		}
 	case 0x43:					/* Get/Set file attributes */
@@ -1962,6 +2076,8 @@ void DOS_Init()
 
 void DOS_Destroy()
 {
+	DosIoTrace::recorder.Clear();
+
 	CDROM_Image_Destroy();
 	MSCDEX_Destroy();
 

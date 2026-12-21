@@ -79,6 +79,10 @@ CATEGORIES = {
         "Headless debugger: pause/continue/step and debug/call",
         ["test_debug_run.py", "test_debug_call.py"],
     ),
+    "dos": (
+        "DOS read and seek journal",
+        ["test_dos_io_trace.py"],
+    ),
     "helpers": (
         "Lua install-script generator unit tests, no live engine needed",
         ["test_e2e_helpers.py"],

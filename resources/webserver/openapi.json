@@ -53,7 +53,7 @@
     },
     {
       "name": "DOS",
-      "description": "Internal DOS data structures."
+      "description": "Internal DOS data structures, and a journal of file reads and seeks."
     },
     {
       "name": "I/O",
@@ -233,6 +233,9 @@
                         "drive": {
                           "type": "boolean"
                         },
+                        "dos_io_trace": {
+                          "type": "boolean"
+                        },
                         "capture": {
                           "type": "boolean"
                         },
@@ -285,6 +288,9 @@
                           "$ref": "#/components/schemas/Capability"
                         },
                         "drive": {
+                          "$ref": "#/components/schemas/Capability"
+                        },
+                        "dos_io_trace": {
                           "$ref": "#/components/schemas/Capability"
                         },
                         "capture": {
@@ -345,6 +351,7 @@
                     "disassemble": true,
                     "backtrace": true,
                     "drive": true,
+                    "dos_io_trace": true,
                     "capture": true,
                     "wait": true,
                     "batch": true
@@ -743,6 +750,270 @@
                       "lockCount": 0
                     }
                   ]
+                }
+              }
+            }
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/v1/dos/io_trace": {
+      "post": {
+        "tags": [
+          "DOS"
+        ],
+        "summary": "Start recording DOS file reads and seeks",
+        "operationId": "startDosIoTrace",
+        "description": "Starts a journal of the INT 21h file reads (AH=3Fh) and seeks (AH=42h) the guest makes, with the CPU cycle budget around each call. Recording does not change the guest. The journal is kept in memory, holds the first `limit` calls and counts later ones as dropped. Only calls through INT 21h are seen: the built-in shell and its commands call the DOS functions directly. An empty body or `{}` uses the default limit; any key other than `limit` is a 400. One recording at a time. The journal is lost at shutdown and on a machine reset; when the guest boots its own operating system the recording stops and its records stay readable. Limits are under capabilities.dos_io_trace in GET /api/v1/dosbox/info.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 4096,
+                    "default": 4096,
+                    "description": "Most records to keep. Must be a JSON integer."
+                  }
+                }
+              },
+              "example": {
+                "limit": 500
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Recording started.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/DosIoTraceStatus"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "status": {
+                          "type": "string"
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "status": "ok",
+                  "active": true,
+                  "limit": 500,
+                  "saved": 0,
+                  "dropped": 0,
+                  "session_id": 1
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "409": {
+            "description": "A recording is already active (error_code io_trace_active), or the guest has booted its own operating system (error_code guest_os_booted).",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                },
+                "example": {
+                  "error": "a recording is already active; DELETE it first",
+                  "error_code": "io_trace_active",
+                  "retryable": false
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "tags": [
+          "DOS"
+        ],
+        "summary": "Read the DOS read and seek journal",
+        "operationId": "getDosIoTrace",
+        "description": "Status of the recording and one page of its records, oldest first. A page holds at most 256 records; pass `next_since` as `since` to get the next one, until `next_since` equals `saved`. A `since` at or past `saved` returns no records. With no journal the counters are 0 and `records` is empty. Reading does not change the recording.",
+        "parameters": [
+          {
+            "name": "since",
+            "in": "query",
+            "description": "Sequence number of the first record to return.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 4096,
+              "default": 0
+            }
+          },
+          {
+            "name": "count",
+            "in": "query",
+            "description": "Most records to return.",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 256,
+              "default": 256
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Status and records.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "allOf": [
+                    {
+                      "$ref": "#/components/schemas/DosIoTraceStatus"
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "since": {
+                          "type": "integer",
+                          "description": "The `since` this page was read with."
+                        },
+                        "next_since": {
+                          "type": "integer",
+                          "description": "Sequence number after the last record returned."
+                        },
+                        "records": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/DosIoTraceRecord"
+                          }
+                        }
+                      }
+                    }
+                  ]
+                },
+                "example": {
+                  "active": true,
+                  "limit": 500,
+                  "saved": 2,
+                  "dropped": 0,
+                  "session_id": 1,
+                  "since": 0,
+                  "next_since": 2,
+                  "records": [
+                    {
+                      "sequence": 0,
+                      "kind": "read",
+                      "seek_origin": null,
+                      "handle": 5,
+                      "caller": {
+                        "cs": 485,
+                        "ip": 297
+                      },
+                      "raw_request": 1024,
+                      "request": 1024,
+                      "success": true,
+                      "result": 1024,
+                      "dos_error": null,
+                      "drive": "C",
+                      "disk_type": "hard_disk",
+                      "disk_speed": "maximum",
+                      "cycles_before_io": 71,
+                      "cycles_before_modify": 69,
+                      "cycles_after": 5,
+                      "cycle_left": 1656,
+                      "pic_before_ms": 647.424,
+                      "pic_after_ms": 647.446
+                    },
+                    {
+                      "sequence": 1,
+                      "kind": "seek",
+                      "seek_origin": 0,
+                      "handle": 5,
+                      "caller": {
+                        "cs": 485,
+                        "ip": 319
+                      },
+                      "raw_request": 256,
+                      "request": 256,
+                      "success": true,
+                      "result": 256,
+                      "dos_error": null,
+                      "drive": "C",
+                      "disk_type": "hard_disk",
+                      "disk_speed": "maximum",
+                      "cycles_before_io": 85,
+                      "cycles_before_modify": 85,
+                      "cycles_after": 85,
+                      "cycle_left": 1656,
+                      "pic_before_ms": 647.45,
+                      "pic_after_ms": 647.45
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      },
+      "delete": {
+        "tags": [
+          "DOS"
+        ],
+        "summary": "Stop recording and discard the journal",
+        "operationId": "deleteDosIoTrace",
+        "description": "Ends the recording, if one is running, and releases the journal. Read the records first: there is no way to get them back. Safe to call when nothing is recorded.",
+        "responses": {
+          "200": {
+            "description": "Journal discarded.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "status": {
+                      "type": "string"
+                    },
+                    "was_active": {
+                      "type": "boolean",
+                      "description": "Whether a recording was running."
+                    },
+                    "discarded": {
+                      "type": "integer",
+                      "description": "Records that were in the journal."
+                    },
+                    "session_id": {
+                      "type": "integer",
+                      "description": "The recording this ended, 0 if there never was one."
+                    }
+                  }
+                },
+                "example": {
+                  "status": "ok",
+                  "was_active": true,
+                  "discarded": 2,
+                  "session_id": 1
                 }
               }
             }
@@ -8595,6 +8866,158 @@
           },
           "value": {
             "type": "integer"
+          }
+        }
+      },
+      "DosIoTraceStatus": {
+        "type": "object",
+        "properties": {
+          "active": {
+            "type": "boolean",
+            "description": "Whether a recording is running."
+          },
+          "limit": {
+            "type": "integer",
+            "description": "Most records this recording keeps. 0 when there is no journal."
+          },
+          "saved": {
+            "type": "integer",
+            "description": "Records in the journal."
+          },
+          "dropped": {
+            "type": "integer",
+            "description": "Calls made after the journal was full. They are counted, not kept."
+          },
+          "session_id": {
+            "type": "integer",
+            "description": "Counts the recordings started since the engine process came up. 0 before the first one. Unchanged by DELETE."
+          }
+        }
+      },
+      "DosIoTraceRecord": {
+        "type": "object",
+        "description": "One INT 21h read (AH=3Fh) or seek (AH=42h) and the CPU cycle budget around it. See docs/dos-io-trace.md for how to read the numbers.",
+        "properties": {
+          "sequence": {
+            "type": "integer",
+            "description": "Position in the journal, from 0, without gaps."
+          },
+          "kind": {
+            "type": "string",
+            "enum": [
+              "read",
+              "seek"
+            ]
+          },
+          "seek_origin": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "AL of a seek as the guest passed it: 0 start, 1 current position, 2 end of file. null for a read."
+          },
+          "handle": {
+            "type": "integer",
+            "description": "BX, the file handle of the calling process."
+          },
+          "caller": {
+            "type": [
+              "object",
+              "null"
+            ],
+            "description": "Return address of the INT 21h, read from the interrupt frame. null when the frame could not be read without touching guest state (protected mode caller, or the stack page is not in the emulator's TLB).",
+            "properties": {
+              "cs": {
+                "type": "integer"
+              },
+              "ip": {
+                "type": "integer"
+              }
+            }
+          },
+          "raw_request": {
+            "type": "integer",
+            "description": "Read: CX, the bytes asked for. Seek: CX:DX, the offset."
+          },
+          "request": {
+            "type": "integer",
+            "description": "What the handler worked with. A read of more than 0xFFF1 bytes is cut down so that it ends inside the buffer's segment; otherwise equal to raw_request."
+          },
+          "success": {
+            "type": "boolean",
+            "description": "Whether the call succeeded (carry clear)."
+          },
+          "result": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Read: bytes read. Seek: new file position. null when the call failed."
+          },
+          "dos_error": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "DOS error code returned in AX when the call failed, else null."
+          },
+          "drive": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Drive letter behind the handle. null for a device or a handle that is not open."
+          },
+          "disk_type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "floppy",
+              "hard_disk",
+              "cdrom",
+              null
+            ],
+            "description": "null without a drive."
+          },
+          "disk_speed": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "enum": [
+              "maximum",
+              "fast",
+              "medium",
+              "slow",
+              null
+            ],
+            "description": "Configured speed for that disk type. null without a drive."
+          },
+          "cycles_before_io": {
+            "type": "integer",
+            "description": "CPU_Cycles on entry, before the file is touched. This is what is left of the current run slice, not of the millisecond."
+          },
+          "cycles_before_modify": {
+            "type": "integer",
+            "description": "CPU_Cycles after the file operation and its disk delay, before the handler charges for the bytes read."
+          },
+          "cycles_after": {
+            "type": "integer",
+            "description": "CPU_Cycles when the handler is done. For a read: cycles_before_modify - 4 * bytes if 4 * bytes + 5 is less than cycles_before_modify, else 5. For a seek: equal to cycles_before_modify."
+          },
+          "cycle_left": {
+            "type": "integer",
+            "description": "CPU_CycleLeft on entry: the part of the millisecond not handed to a slice yet."
+          },
+          "pic_before_ms": {
+            "type": "number",
+            "description": "Emulated time on entry, in milliseconds since the machine started."
+          },
+          "pic_after_ms": {
+            "type": "number",
+            "description": "Emulated time when the handler is done."
           }
         }
       }

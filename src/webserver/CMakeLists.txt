@@ -11,6 +11,7 @@ target_sources(dosboxcommon PRIVATE
   debug_events.cpp
   disassemble.cpp
   dos.cpp
+  dos_io_trace.cpp
   drive.cpp
   freeze.cpp
   input.cpp

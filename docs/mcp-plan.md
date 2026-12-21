@@ -1932,6 +1932,12 @@ is right. Protocol 1.16.
   (`lua-debug-<ts>.2-<name>.log`) when two logs open in the same second.
 - **`is_shell`.** True only while a shell waits at its prompt, not during
   startup, batch files or a running program.
+- **DOS read and seek journal.** New routes `POST`, `GET` and `DELETE
+  /api/v1/dos/io_trace` (scope `read`) record a guest program's INT 21h
+  reads and seeks with the CPU cycle budget around each call, up to 4096
+  records in memory, read back in pages of 256. Capability and feature
+  flag `dos_io_trace`. Bridge tools `dos_io_trace_start`,
+  `dos_io_trace_read` and `dos_io_trace_stop`. See `docs/dos-io-trace.md`.
 - **Emulated time.** `dosbox.emulated_time_ms()` in Lua and
   `emulated_time_ms` on a batch `cpu_read` result give the scheduler's
   clock in milliseconds. It stands still while the guest is paused and

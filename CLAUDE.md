@@ -60,6 +60,7 @@ python3 tests/run-e2e.py --category api        # API contract tests
 python3 tests/run-e2e.py --category lua        # Lua REST endpoint + function tests
 python3 tests/run-e2e.py --category capture    # ZMBV capture endpoint tests
 python3 tests/run-e2e.py --category debug      # headless debugger run control and debug/call
+python3 tests/run-e2e.py --category dos        # DOS read and seek journal
 python3 tests/run-e2e.py --category e2e        # manifest-driven installer automation
 python3 tests/run-e2e.py -c api -c mount       # several categories in one run
 python3 tests/run-e2e.py --exclude e2e         # everything but one category (what CI runs)
@@ -115,7 +116,7 @@ thread(s) via httplib). They never touch shared state directly.
 - Each API area has a `<name>.cpp`/`<name>.h` (or `private/<name>.h`) pair
   under `src/webserver/`: `backtrace`, `batch`, `capabilities`, `capture`,
   `control`, `cpu`, `debug`, `debug_call`, `debug_events`, `disassemble`,
-  `dos`, `drive`, `frame_tap`, `freeze`, `guest_memory`, `input`,
+  `dos`, `dos_io_trace`, `drive`, `frame_tap`, `freeze`, `guest_memory`, `input`,
   `instance_files`, `io_port`, `memory`, `memory_snapshot`, `video`, `wait`.
   Follow this
   pattern for new endpoint groups: a `*Command` (or `*Handlers`) struct with

@@ -8,6 +8,7 @@
 #include "webserver/input.h"
 #include "webserver/private/batch.h"
 #include "webserver/private/dos.h"
+#include "webserver/private/dos_io_trace.h"
 #include "webserver/private/freeze.h"
 #include "webserver/private/memory.h"
 #include "webserver/wait.h"
@@ -36,6 +37,7 @@ using Webserver::MaxBatchOps;
 using Webserver::MaxBatchReadBytes;
 using Webserver::MaxBatchWriteBytes;
 using Webserver::MaxInputEvents;
+using Webserver::MaxIoTracePageRecords;
 using Webserver::MaxMemoryTransferBytes;
 using Webserver::MaxMouseCoordinate;
 using Webserver::MaxPatternLen;
@@ -114,6 +116,7 @@ TEST(BuildCapabilitiesBlockTest, CoversEveryServedGroup)
 	                                "debugger",
 	                                "script",
 	                                "drive",
+	                                "dos_io_trace",
 	                                "capture",
 	                                "wait",
 	                                "batch"}) {
@@ -143,6 +146,13 @@ TEST(BuildCapabilitiesBlockTest, LimitsMatchTheSameNamedConstantsTheValidatorsUs
 
 	EXPECT_EQ(capabilities["freeze"]["limits"]["max_entries"],
 	          FreezeRegistry::MaxEntries);
+
+	EXPECT_EQ(capabilities["dos_io_trace"]["limits"]["max_records"],
+	          DosIoTrace::Recorder::MaxSamples);
+	EXPECT_EQ(capabilities["dos_io_trace"]["limits"]["default_records"],
+	          DosIoTrace::Recorder::DefaultLimit);
+	EXPECT_EQ(capabilities["dos_io_trace"]["limits"]["max_page_records"],
+	          MaxIoTracePageRecords);
 
 	EXPECT_EQ(capabilities["script"]["limits"]["max_body_bytes"],
 	          Lua::ScriptValidator::MaxBodySize);

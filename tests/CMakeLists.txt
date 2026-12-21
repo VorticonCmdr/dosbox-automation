@@ -8,6 +8,7 @@ add_executable(dosbox_tests
     bitops_tests.cpp
     cmd_move_tests.cpp
     dos_files_tests.cpp
+    dos_io_trace_tests.cpp
     dos_memory_struct_tests.cpp
     dosbox_test_fixture.h
     drives_tests.cpp
@@ -53,6 +54,7 @@ add_executable(dosbox_tests
     webserver_mem_scan_tests.cpp
     webserver_memory_snapshot_tests.cpp
     webserver_freeze_tests.cpp
+    webserver_dos_io_trace_tests.cpp
     webserver_dos_map_tests.cpp
     webserver_alloc_tests.cpp
     webserver_batch_tests.cpp
