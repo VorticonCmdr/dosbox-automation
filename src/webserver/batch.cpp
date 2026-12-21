@@ -284,7 +284,9 @@ bool BatchNeedsReadScope(const std::vector<BatchOp>& ops)
 		case BatchOpType::MemCas:
 		case BatchOpType::CpuRead:
 		case BatchOpType::PortRead: return true;
-		case BatchOpType::MemWrite:
+		// The answer carries the resolved address, and with it the
+		// base of a segment register
+		case BatchOpType::MemWrite: return op.segment != Segment::None;
 		case BatchOpType::CpuWrite:
 		case BatchOpType::PortWrite:
 		case BatchOpType::FreezeSet:

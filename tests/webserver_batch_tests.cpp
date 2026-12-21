@@ -620,6 +620,17 @@ TEST(BatchNeedsReadScope, MemCasCountsAsARead)
 	EXPECT_TRUE(BatchNeedsReadScope(OpsOfTypes({BatchOpType::MemCas})));
 }
 
+TEST(BatchNeedsReadScope, AWriteThroughASegmentRegisterCountsAsARead)
+{
+	// Its answer holds the resolved address, which gives the register's
+	// base away to a caller that may only write.
+	auto ops = OpsOfTypes({BatchOpType::MemWrite});
+	EXPECT_FALSE(BatchNeedsReadScope(ops));
+
+	ops[0].segment = Webserver::Segment::DS;
+	EXPECT_TRUE(BatchNeedsReadScope(ops));
+}
+
 TEST(BatchNeedsReadScope, PureWritesDoNot)
 {
 	using enum BatchOpType;

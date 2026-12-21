@@ -111,6 +111,16 @@ private:
 	bool page_not_present   = false;
 };
 
+// A memory write tells its caller about the guest in two cases, and
+// needs the read scope on top of the route's write scope then. With
+// If-Match it is a compare: the 412 answer carries the bytes found, and
+// even without them, hit or miss says what is there. With a segment
+// register as the base, the address echoed back, the out-of-range and
+// page-not-present messages, and which of them comes, all follow from
+// the register's value. A write to a linear or numeric-segment address
+// without If-Match answers with nothing the caller did not send.
+bool WriteMemoryNeedsReadScope(Segment base, bool has_if_match);
+
 class WriteMemoryCommand : public Command {
 public:
 	WriteMemoryCommand(const Segment base, const uint32_t offset,

@@ -2,6 +2,8 @@
 // License: GPL-2.0-or-later. Contact: dosbox-automation-project@trinity2k.net
 //
 
+#include "webserver/bridge.h"
+#include "webserver/private/memory.h"
 #include "webserver/wait.h"
 #include "webserver/webserver.h"
 
@@ -27,6 +29,8 @@ using Webserver::TokenScope;
 using Webserver::TokenScopeName;
 using Webserver::WaitCondition;
 using Webserver::WaitHandlers;
+using Webserver::WriteMemoryCommand;
+using Webserver::WriteMemoryNeedsReadScope;
 
 namespace {
 
@@ -321,6 +325,116 @@ TEST(WebserverWaitScope, MalformedRequestIsRejectedBeforeTheScopeCheck)
 	const ScopedGrant grant({});
 	EXPECT_THROW(PostWait(R"({"for":"bogus"})"), std::invalid_argument);
 	EXPECT_THROW(PostWait(R"({"for":"text"})"), std::invalid_argument);
+}
+
+// -- PUT /api/v1/memory under a write-only token --
+
+TEST(WebserverMemoryWriteScope, CompareOrRegisterBaseNeedsRead)
+{
+	using Webserver::Segment;
+
+	EXPECT_FALSE(WriteMemoryNeedsReadScope(Segment::None, false));
+	EXPECT_TRUE(WriteMemoryNeedsReadScope(Segment::None, true));
+	for (const auto base :
+	     {Segment::CS, Segment::SS, Segment::DS, Segment::ES, Segment::FS, Segment::GS}) {
+		EXPECT_TRUE(WriteMemoryNeedsReadScope(base, false));
+		EXPECT_TRUE(WriteMemoryNeedsReadScope(base, true));
+	}
+}
+
+void PutMemory(const std::optional<std::string>& segment,
+               const std::optional<std::string>& if_match)
+{
+	httplib::Request req;
+	req.method                = "PUT";
+	req.path_params["offset"] = "0x500";
+	if (segment) {
+		req.path_params["segment"] = *segment;
+	}
+	req.set_header("Content-Type", "application/octet-stream");
+	if (if_match) {
+		req.set_header("If-Match", *if_match);
+	}
+	req.body = "A";
+	httplib::Response res;
+	WriteMemoryCommand::Put(req, res);
+}
+
+// The leak this closes: the 412 body of a failed compare holds the bytes
+// at the address, so a token that may only write could read memory one
+// guess at a time. The refusal has to come before anything is queued.
+TEST(WebserverMemoryWriteScope, WriteOnlyTokenCannotCompare)
+{
+	const ScopedGrant grant({TokenScope::Write});
+
+	EXPECT_THROW(PutMemory(std::nullopt, "QQ=="), InsufficientScope);
+	EXPECT_THROW(PutMemory(std::nullopt, "\"QQ==\""), InsufficientScope);
+	EXPECT_THROW(PutMemory("0x40", "QQ=="), InsufficientScope);
+	// Empty and undecodable values are refused the same way, not
+	// passed on as an unconditional write or answered with a 400 that
+	// tells the two apart.
+	EXPECT_THROW(PutMemory(std::nullopt, ""), InsufficientScope);
+	EXPECT_THROW(PutMemory(std::nullopt, "!!!"), InsufficientScope);
+}
+
+TEST(WebserverMemoryWriteScope, WriteOnlyTokenCannotUseARegisterAsBase)
+{
+	const ScopedGrant grant({TokenScope::Write});
+
+	for (const auto* name : {"CS", "ds", "Es", "SS", "fs", "GS"}) {
+		EXPECT_THROW(PutMemory(name, std::nullopt), InsufficientScope)
+		        << name;
+	}
+}
+
+// A request that gets past the scope check goes on to the Bridge. Closed,
+// it refuses the command at once: no emulation thread runs here, and an
+// open one would hold the test for the full timeout.
+class ClosedBridge {
+public:
+	ClosedBridge()
+	{
+		Webserver::Bridge::Instance().Close();
+	}
+	~ClosedBridge()
+	{
+		Webserver::Bridge::Instance().Open();
+	}
+	ClosedBridge(const ClosedBridge&)            = delete;
+	ClosedBridge& operator=(const ClosedBridge&) = delete;
+};
+
+// What a write-only token may still do gets past the scope check and
+// fails later, with anything but InsufficientScope.
+TEST(WebserverMemoryWriteScope, WriteOnlyTokenCanWriteToAPlainAddress)
+{
+	const ScopedGrant grant({TokenScope::Write});
+	const ClosedBridge closed_bridge;
+
+	for (const auto& segment :
+	     {std::optional<std::string>(), std::optional<std::string>("0x40")}) {
+		try {
+			PutMemory(segment, std::nullopt);
+			FAIL() << "expected the closed Bridge to refuse the command";
+		} catch (const InsufficientScope&) {
+			FAIL() << "a plain write must not need the read scope";
+		} catch (const Webserver::BridgeNotPumping&) {
+		}
+	}
+}
+
+TEST(WebserverMemoryWriteScope, ReadAndWriteTokenPassesTheScopeCheck)
+{
+	const ScopedGrant grant({TokenScope::Read, TokenScope::Write});
+	const ClosedBridge closed_bridge;
+
+	try {
+		PutMemory("DS", "QQ==");
+		FAIL() << "expected the closed Bridge to refuse the command";
+	} catch (const InsufficientScope&) {
+		FAIL() << "read+write covers a compare on a register base";
+	} catch (const Webserver::BridgeNotPumping&) {
+	}
 }
 
 } // namespace

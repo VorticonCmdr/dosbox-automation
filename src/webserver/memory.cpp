@@ -281,11 +281,22 @@ void WriteMemoryCommand::Execute()
 	}
 }
 
+bool WriteMemoryNeedsReadScope(const Segment base, const bool has_if_match)
+{
+	return has_if_match || base != Segment::None;
+}
+
 void WriteMemoryCommand::Put(const httplib::Request& req, httplib::Response& res)
 {
 	Segment segment;
 	uint32_t offset;
 	parse_mem_addr(req, segment, offset);
+
+	// The route is registered under the write scope, which the
+	// pre-routing handler has checked already.
+	if (WriteMemoryNeedsReadScope(segment, req.has_header("If-Match"))) {
+		RequireScope(TokenScope::Read);
+	}
 
 	std::string data;
 
