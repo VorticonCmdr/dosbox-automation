@@ -8,7 +8,9 @@
 #include "bridge.h"
 #include "libs/http/http.h"
 
+#include "dos/dos_system.h"
 #include "dos/programs/mount_policy.h"
+#include "misc/cross.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -67,9 +69,20 @@ std::optional<char> ParseDriveLetter(std::string_view text);
 bool IsInsideAllowedRoots(const std::string& raw_path,
                           const std::vector<std::filesystem::path>& roots);
 
-// Whether localDrive can hold this base directory. It copies the path
-// into a fixed CROSS_LEN buffer and cuts off what does not fit, which
-// would mount some other directory than the one validated.
+// Longest base directory, trailing separator included, a directory mount
+// takes. localDrive keeps the base in a CROSS_LEN buffer and builds each
+// host file name in another one, base plus the DOS path, with
+// safe_strcat, which cuts off what does not fit without a word. A base
+// that fills the buffer would mount, and then every file under it would
+// resolve to the base or to a shortened name: some other file than the
+// one the guest asked for. The headroom is a full DOS path
+// (DOS_PATHLENGTH), so every 8.3 path below the base fits. Host names
+// longer than their 8.3 form can still run past it in a deep tree; that
+// limit is localDrive's own and applies to MOUNT as well.
+inline constexpr size_t MaxLocalDrivePathBytes = CROSS_LEN - 1 - DOS_PATHLENGTH;
+
+// Whether a directory mount can take this base directory, see
+// MaxLocalDrivePathBytes.
 //
 // Exposed for testing.
 bool FitsLocalDrivePath(std::string_view host_path);

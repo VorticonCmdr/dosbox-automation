@@ -63,6 +63,29 @@ private:
 	static drive_infos_t drive_infos;
 };
 
+// What a host directory mounted as a drive reports to the guest unless
+// told otherwise (MOUNT -size / -freesize). Used by MOUNT and by the
+// HTTP API's directory mount, so both hand the guest the same disk.
+//   512 * 32 * 32765 == ~500 MB total
+//   512 * 32 * 16000 == ~250 MB free
+struct LocalDriveGeometry {
+	uint16_t bytes_sector   = 512;
+	uint8_t sectors_cluster = 32;
+	uint16_t total_clusters = 32765;
+	uint16_t free_clusters  = 16000;
+};
+inline constexpr LocalDriveGeometry DefaultLocalDriveGeometry = {};
+
+// A directory on A: or B: counts as a floppy. The media byte is what
+// tells floppies and hard disks apart for the cache rescan, the disk
+// noise and the I/O timing.
+constexpr uint8_t DefaultLocalDriveMediaId(const char drive_letter)
+{
+	const auto is_floppy_letter = drive_letter == 'A' || drive_letter == 'a' ||
+	                              drive_letter == 'B' || drive_letter == 'b';
+	return is_floppy_letter ? MediaId::Floppy1_44MB : MediaId::HardDisk;
+}
+
 // Must be constructed with a shared_ptr as it uses weak_from_this()
 class localDrive : public DOS_Drive,
                    public std::enable_shared_from_this<localDrive> {

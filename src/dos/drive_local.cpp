@@ -576,6 +576,31 @@ localDrive::localDrive(const char* startdir, uint16_t _bytes_sector,
 	dirCache.SetBaseDir(basedir);
 }
 
+// Stores the last path so the disk noise can choose between sequential
+// and random access noises.
+//
+// A file can outlive its drive: MOUNT -u and a remount over the HTTP API
+// drop the drive without looking at open handles. The host file stays
+// open and the guest keeps reading and writing it, as it does for
+// seeking and closing. Only the noise is left out, there is no drive
+// left to make it.
+static void report_io_to_disk_noises(const std::weak_ptr<localDrive>& local_drive,
+                                     const std::string& path,
+                                     const DiskNoiseIoType io_type)
+{
+	const auto drive = local_drive.lock();
+	if (!drive) {
+		return;
+	}
+	DiskNoises* disk_noises = DiskNoises::GetInstance();
+	if (disk_noises != nullptr) {
+		disk_noises->SetLastIoPath(path,
+		                           io_type,
+		                           DOS_GetDiskTypeFromMediaByte(
+		                                   drive->GetMediaByte()));
+	}
+}
+
 bool localFile::Read(uint8_t* data, uint16_t* num_bytes)
 {
 	assert(file_handle != InvalidNativeFileHandle);
@@ -585,15 +610,7 @@ bool localFile::Read(uint8_t* data, uint16_t* num_bytes)
 		return false;
 	}
 
-	// Store last path to enable disk noise to choose sequential vs. random
-	// access noises
-	DiskNoises* disk_noises = DiskNoises::GetInstance();
-	if (disk_noises != nullptr) {
-		disk_noises->SetLastIoPath(path,
-		                           DiskNoiseIoType::Read,
-		                           DOS_GetDiskTypeFromMediaByte(
-		                                   local_drive.lock()->GetMediaByte()));
-	}
+	report_io_to_disk_noises(local_drive, path, DiskNoiseIoType::Read);
 
 	const auto ret = read_native_file(file_handle, data, *num_bytes);
 	*num_bytes     = check_cast<uint16_t>(ret.num_bytes);
@@ -637,15 +654,7 @@ bool localFile::Write(uint8_t* data, uint16_t* num_bytes)
 		return true;
 	}
 
-	// Store last path to enable disk noise to choose sequential vs. random
-	// access noises
-	DiskNoises* disk_noises = DiskNoises::GetInstance();
-	if (disk_noises != nullptr) {
-		disk_noises->SetLastIoPath(path,
-		                           DiskNoiseIoType::Write,
-		                           DOS_GetDiskTypeFromMediaByte(
-		                                   local_drive.lock()->GetMediaByte()));
-	}
+	report_io_to_disk_noises(local_drive, path, DiskNoiseIoType::Write);
 
 	// Otherwise we have some data to write
 	const auto ret = write_native_file(file_handle, data, *num_bytes);

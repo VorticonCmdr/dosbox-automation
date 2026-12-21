@@ -27,9 +27,13 @@
 #include "dos/programs/mount_policy.h"
 #include "dosbox_test_fixture.h"
 #include "hardware/memory.h"
+#include "ints/bios.h"
 #include "ints/bios_disk.h"
 #include "libs/json/json.h"
 #include "misc/cross.h"
+
+// As in webserver/drive.cpp: ints/bios.cpp has no header entry for it.
+void BIOS_SetEquipment(uint16_t equipment);
 
 namespace {
 
@@ -440,23 +444,86 @@ TEST(ParseDriveLetterTest, RejectsNonLetters)
 
 // -- FitsLocalDrivePath --
 
-TEST(FitsLocalDrivePathTest, LimitIsTheDriveBufferWithItsTerminator)
+TEST(FitsLocalDrivePathTest, LimitLeavesRoomForADosPathInTheDriveBuffer)
 {
+	static_assert(MaxLocalDrivePathBytes + DOS_PATHLENGTH + 1 == CROSS_LEN);
+
 	EXPECT_TRUE(FitsLocalDrivePath(""));
 	EXPECT_TRUE(FitsLocalDrivePath("/games/"));
-	EXPECT_TRUE(FitsLocalDrivePath(std::string(CROSS_LEN - 1, 'a')));
+	EXPECT_TRUE(FitsLocalDrivePath(std::string(MaxLocalDrivePathBytes, 'a')));
+	EXPECT_FALSE(FitsLocalDrivePath(std::string(MaxLocalDrivePathBytes + 1, 'a')));
+	EXPECT_FALSE(FitsLocalDrivePath(std::string(CROSS_LEN - 1, 'a')));
 	EXPECT_FALSE(FitsLocalDrivePath(std::string(CROSS_LEN, 'a')));
 	EXPECT_FALSE(FitsLocalDrivePath(std::string(CROSS_LEN * 4, 'a')));
 }
 
-TEST(FitsLocalDrivePathTest, APathThatFitsIsWhatTheDriveKeeps)
+// With a base that only just fit the buffer, localDrive cut the DOS name
+// off and every file resolved to the base directory or to some shorter
+// name.
+TEST(FitsLocalDrivePathTest, ALongestDosPathUnderALongestBaseIsNotCutShort)
 {
-	const auto longest = "/" + std::string(CROSS_LEN - 3, 'a') + "/";
+	const auto longest = "/" + std::string(MaxLocalDrivePathBytes - 2, 'a') + "/";
+	ASSERT_EQ(longest.size(), MaxLocalDrivePathBytes);
 	ASSERT_TRUE(FitsLocalDrivePath(longest));
 
-	const localDrive drive(
+	const auto drive = std::make_shared<localDrive>(
 	        longest.c_str(), 512, 32, 32765, 16000, MediaId::HardDisk, false);
-	EXPECT_EQ(drive.GetBasedir(), longest);
+	EXPECT_EQ(drive->GetBasedir(), longest);
+
+	// Eight levels of 8.3 names: as long as a DOS path gets
+	std::string dos_path = {};
+	while (dos_path.size() + 9 < DOS_PATHLENGTH - 12) {
+		dos_path += "DIRNAME8";
+		dos_path += CROSS_FILESPLIT;
+	}
+	dos_path += "FILENAME.EXT";
+	ASSERT_LT(dos_path.size(), static_cast<size_t>(DOS_PATHLENGTH));
+
+	const auto host_name = drive->MapDosToHostFilename(dos_path.c_str());
+	EXPECT_EQ(host_name.size(), longest.size() + dos_path.size());
+	EXPECT_TRUE(host_name.ends_with("FILENAME.EXT")) << host_name;
+}
+
+// -- What a directory mount reports to the guest --
+
+TEST(LocalDriveDefaultsTest, DirectoryOnAOrBIsAFloppyEverythingElseAHardDisk)
+{
+	for (const auto letter : {'A', 'a', 'B', 'b'}) {
+		EXPECT_EQ(DefaultLocalDriveMediaId(letter), MediaId::Floppy1_44MB)
+		        << letter;
+	}
+	for (char letter = 'C'; letter <= 'Z'; ++letter) {
+		EXPECT_EQ(DefaultLocalDriveMediaId(letter), MediaId::HardDisk)
+		        << letter;
+	}
+	EXPECT_EQ(DefaultLocalDriveMediaId('c'), MediaId::HardDisk);
+	EXPECT_EQ(DefaultLocalDriveMediaId('\0'), MediaId::HardDisk);
+}
+
+// The API used to mount with all zeros, which INT 21h AH=36h hands to the
+// guest as a disk with no space on it.
+TEST(LocalDriveDefaultsTest, DefaultGeometryReportsFreeSpace)
+{
+	const auto& geometry = DefaultLocalDriveGeometry;
+	const auto drive = std::make_shared<localDrive>("/",
+	                                                geometry.bytes_sector,
+	                                                geometry.sectors_cluster,
+	                                                geometry.total_clusters,
+	                                                geometry.free_clusters,
+	                                                DefaultLocalDriveMediaId('C'),
+	                                                false);
+
+	uint16_t bytes_sector   = 0;
+	uint8_t sectors_cluster = 0;
+	uint16_t total_clusters = 0;
+	uint16_t free_clusters  = 0;
+	ASSERT_TRUE(drive->AllocationInfo(
+	        &bytes_sector, &sectors_cluster, &total_clusters, &free_clusters));
+	EXPECT_EQ(bytes_sector, 512);
+	EXPECT_EQ(sectors_cluster, 32);
+	EXPECT_GT(free_clusters, 0);
+	EXPECT_GE(total_clusters, free_clusters);
+	EXPECT_EQ(drive->GetMediaByte(), MediaId::HardDisk);
 }
 
 // -- IsInsideAllowedRoots and the routes that rely on it --
@@ -688,6 +755,33 @@ TEST_F(MountDirectoriesTest, EveryOutsidePathGetsTheSameAnswer)
 		EXPECT_EQ(res.status, reference.status) << path.substr(0, 200);
 		EXPECT_EQ(res.body, reference.body) << path.substr(0, 200);
 	}
+}
+
+// Only a request without the parameter asks for the list of bases
+TEST_F(MountDirectoriesTest, EmptyPathIsOutsideLikeAnyOtherPath)
+{
+	const auto res = Get("");
+	EXPECT_EQ(res.status, 403);
+	EXPECT_EQ(nlohmann::json::parse(res.body).at("error_code").get<std::string>(),
+	          "outside_whitelist");
+	EXPECT_EQ(res.body, Get(OutsidePaths().front()).body);
+}
+
+TEST_F(MountDirectoriesTest, NoPathParameterListsTheBases)
+{
+	httplib::Request req;
+	httplib::Response res;
+	MountHandlers::GetDirectories(req, res);
+
+	EXPECT_EQ(res.status, -1) << res.body;
+	const auto j = nlohmann::json::parse(res.body);
+	EXPECT_TRUE(j.at("path").is_null());
+	// The bundled drives directory is a base too
+	const auto& entries = j.at("entries");
+	EXPECT_TRUE(std::ranges::any_of(entries, [&](const auto& entry) {
+		return entry.at("path").template get<std::string>() ==
+		       allowed.string();
+	})) << res.body;
 }
 
 TEST_F(MountDirectoriesTest, AnswerDoesNotEchoThePath)
@@ -1177,6 +1271,121 @@ TEST_F(DriveInstallTest, RejectedImageLeavesTheOldDriveInPlace)
 	EXPECT_EQ(MediaByteInTable(TestDriveIndex), MediaId::HardDisk);
 }
 
+// imageDisk counts every floppy image it opens into the BIOS equipment
+// word. An image that is then not installed must not stay counted.
+TEST_F(DriveInstallTest, RejectedFloppyImageLeavesTheBiosFloppyCountAlone)
+{
+	constexpr uint16_t FloppyBits = 0x00c1;
+	BIOS_SetEquipment(mem_readw(BIOS_CONFIGURATION) &
+	                  static_cast<uint16_t>(~FloppyBits));
+	const auto equipment_before = mem_readw(BIOS_CONFIGURATION);
+
+	// The size of a 1.44 MB floppy, and no file system on it
+	const auto blank_floppy = WriteImage("drive_install_test_blank.img", 2880, {});
+	ASSERT_FALSE(blank_floppy.empty());
+
+	EXPECT_EQ(InstallFatImage(TestDriveIndex, blank_floppy, true),
+	          DriveInstallResult::ImageRejected);
+
+	EXPECT_EQ(mem_readw(BIOS_CONFIGURATION), equipment_before);
+	EXPECT_EQ(Drives.at(TestDriveIndex), nullptr);
+}
+
+// -- Files that are still open when their drive goes away --
+//
+// MOUNT -u and a remount over the API drop the drive without looking at
+// open handles. localFile used to ask the drive for its media byte on
+// every read and write, through a pointer that was null by then.
+
+class OpenFileRemountTest : public DriveInstallTest {
+protected:
+	fs::path scratch_dir = {};
+
+	void SetUp() override
+	{
+		DriveInstallTest::SetUp();
+		std::random_device rd = {};
+		scratch_dir = fs::temp_directory_path() /
+		              ("drive_open_file_" + std::to_string(rd()));
+		ASSERT_TRUE(fs::create_directory(scratch_dir));
+		std::ofstream(scratch_dir / "DATA.TXT", std::ios::binary)
+		        << "0123456789";
+	}
+
+	void TearDown() override
+	{
+		DriveInstallTest::TearDown();
+		std::error_code ec = {};
+		fs::remove_all(scratch_dir, ec);
+	}
+
+	std::shared_ptr<localDrive> MakeScratchDrive() const
+	{
+		const auto base = scratch_dir.string() + CROSS_FILESPLIT;
+		return std::make_shared<localDrive>(
+		        base.c_str(), 512, 32, 32765, 16000, MediaId::HardDisk, false);
+	}
+
+	std::string ReadHostFile() const
+	{
+		std::ifstream file(scratch_dir / "DATA.TXT", std::ios::binary);
+		return {std::istreambuf_iterator<char>(file), {}};
+	}
+};
+
+TEST_F(OpenFileRemountTest, OpenFileKeepsWorkingAfterItsDriveIsReplaced)
+{
+	auto drive                                  = MakeScratchDrive();
+	const std::weak_ptr<localDrive> drive_watch = drive;
+	ASSERT_EQ(InstallDrive(TestDriveIndex, drive), DriveInstallResult::Ok);
+
+	auto file = drive->FileOpen("DATA.TXT", OPEN_READWRITE);
+	ASSERT_NE(file, nullptr);
+
+	drive.reset();
+	ASSERT_EQ(InstallDrive(TestDriveIndex, MakeLocalDrive()),
+	          DriveInstallResult::Ok);
+	ASSERT_TRUE(drive_watch.expired());
+
+	std::array<uint8_t, 4> buffer = {};
+	uint16_t num_bytes            = 4;
+	ASSERT_TRUE(file->Read(buffer.data(), &num_bytes));
+	EXPECT_EQ(num_bytes, 4);
+	EXPECT_EQ(std::string(buffer.begin(), buffer.end()), "0123");
+
+	std::array<uint8_t, 2> patch = {'x', 'y'};
+	num_bytes                    = 2;
+	ASSERT_TRUE(file->Write(patch.data(), &num_bytes));
+	EXPECT_EQ(num_bytes, 2);
+
+	uint32_t position = 0;
+	ASSERT_TRUE(file->Seek(&position, DOS_SEEK_END));
+	EXPECT_EQ(position, 10u);
+
+	file->Close();
+	file.reset();
+	EXPECT_EQ(ReadHostFile(), "0123xy6789");
+}
+
+TEST_F(OpenFileRemountTest, OpenFileKeepsWorkingAfterItsDriveIsUnmounted)
+{
+	auto drive = MakeScratchDrive();
+	ASSERT_EQ(InstallDrive(TestDriveIndex, drive), DriveInstallResult::Ok);
+	auto file = drive->FileOpen("DATA.TXT", OPEN_READ);
+	ASSERT_NE(file, nullptr);
+
+	const std::weak_ptr<localDrive> drive_watch = drive;
+	drive.reset();
+	ASSERT_EQ(DriveManager::UnmountDrive(TestDriveIndex), 0);
+	ASSERT_TRUE(drive_watch.expired());
+
+	std::array<uint8_t, 16> buffer = {};
+	uint16_t num_bytes             = 16;
+	ASSERT_TRUE(file->Read(buffer.data(), &num_bytes));
+	EXPECT_EQ(num_bytes, 10);
+	file->Close();
+}
+
 TEST_F(DriveInstallTest, ProbeReportsAMissingImageAsUnreadable)
 {
 	auto is_readonly = true;
@@ -1460,6 +1669,34 @@ TEST_F(DriveInstallPagingTest, RefusesWhileLowMemoryIsNotMappedAndChangesNothing
 	EXPECT_EQ(DriveManager::GetFilesystemImages(TestDriveIndex).size(), 1u);
 	EXPECT_EQ(MediaByteInPhysicalMemory(TestDriveIndex), media_before);
 	EXPECT_EQ(paging.cr2, Cr2Sentinel);
+}
+
+// Opening a floppy image updates the BIOS equipment word. That used to
+// happen before InstallDrive opened its access scope, with ring 3's
+// rights on a page ring 3 may not touch.
+TEST_F(DriveInstallPagingTest, FloppyImageIsOpenedUnderTheAccessScope)
+{
+	const auto blank_floppy = WriteImage("drive_install_paging_blank.img",
+	                                     2880,
+	                                     {});
+	ASSERT_FALSE(blank_floppy.empty());
+
+	EnablePaging(Present);
+	cpu.cpl                     = 3;
+	cpu.mpl                     = 3;
+	const auto equipment_before = phys_readw(BIOS_CONFIGURATION);
+
+	constexpr uint32_t Cr2Sentinel = 0xcafe0000;
+	paging.cr2                     = Cr2Sentinel;
+
+	EXPECT_EQ(InstallFatImage(TestDriveIndex, blank_floppy, true),
+	          DriveInstallResult::ImageRejected);
+
+	EXPECT_EQ(paging.cr2, Cr2Sentinel);
+	EXPECT_EQ(phys_readw(BIOS_CONFIGURATION), equipment_before);
+	EXPECT_EQ(Drives.at(TestDriveIndex), nullptr);
+	EXPECT_EQ(cpu.cpl, Bitu{3});
+	EXPECT_EQ(cpu.mpl, Bitu{3});
 }
 
 TEST_F(DriveInstallPagingTest, FatImageIsRefusedBeforeItIsOpened)

@@ -612,20 +612,21 @@ bool MOUNT::ParseGeometry(MountParameters& params)
 		params.mediaid = MediaId::Floppy1_44MB;
 
 	} else if (params.type == "dir" || params.type == "overlay") {
-		// 512*32*32765==~500MB total size
-		// 512*32*16000==~250MB total free size
-		str_size = "512,32,32765,16000";
+		const auto& geometry = DefaultLocalDriveGeometry;
+		str_size             = format_str("%d,%d,%d,%d",
+		                                  geometry.bytes_sector,
+		                                  geometry.sectors_cluster,
+		                                  geometry.total_clusters,
+		                                  geometry.free_clusters);
 
 		// If drive mounted to A or B, set mediaid to floppy
 		// This is preferable to using type because floppies can
 		// be auto-mounted as type "dir"
 		std::string command_arg;
 		cmd->FindCommand(1, command_arg);
-		if (!command_arg.empty()) {
-			const int i_drive = std::toupper(command_arg[0]);
-			if (i_drive == 'A' || i_drive == 'B') {
-				params.mediaid = MediaId::Floppy1_44MB;
-			}
+		if (!command_arg.empty() && DefaultLocalDriveMediaId(command_arg[0]) ==
+		                                    MediaId::Floppy1_44MB) {
+			params.mediaid = MediaId::Floppy1_44MB;
 		}
 	} else if (params.type == "iso") {
 		str_size = "2048,1,65535,0";

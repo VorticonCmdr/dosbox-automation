@@ -12,6 +12,8 @@
 #include "dos/drives.h"
 #include "dos/programs/mount.h"
 #include "dos/programs/mount_policy.h"
+#include "hardware/memory.h"
+#include "ints/bios.h"
 #include "ints/bios_disk.h"
 #include "misc/cross.h"
 #include "misc/support.h"
@@ -31,6 +33,10 @@
 
 using json = nlohmann::json;
 using httplib::Request, httplib::Response;
+
+// Defined in ints/bios.cpp, which has no header entry for it; bios_disk.cpp
+// declares it the same way.
+void BIOS_SetEquipment(uint16_t equipment);
 
 namespace Webserver {
 
@@ -276,7 +282,7 @@ bool IsInsideAllowedRoots(const std::string& raw_path,
 
 bool FitsLocalDrivePath(const std::string_view host_path)
 {
-	return host_path.size() < CROSS_LEN;
+	return host_path.size() <= MaxLocalDrivePathBytes;
 }
 
 bool IsCdRomImage(const std::filesystem::path& image_path)
@@ -373,6 +379,18 @@ DriveInstallResult InstallFatImage(const int drive_index,
 		return geometry.result;
 	}
 
+	// Opening the image already touches the guest: imageDisk counts a
+	// floppy image into the BIOS equipment word (incrementFDD), and the
+	// first fatDrive ever made allocates its DTA from DOS memory, all
+	// with the plain accessors. InstallDrive opens the same scope
+	// again further down, they nest.
+	const GuestMemory::AccessScope low_memory(0, GuestMemory::RealModeAreaBytes);
+
+	// A drive that does not get installed must not stay counted. The
+	// BIOS has no call to take a floppy out again, so the word is put
+	// back as it was.
+	const auto equipment_before = mem_readw(BIOS_CONFIGURATION);
+
 	const auto new_drive = std::make_shared<fatDrive>(
 	        image_path.c_str(),
 	        512,
@@ -382,12 +400,13 @@ DriveInstallResult InstallFatImage(const int drive_index,
 	        is_floppy ? MediaId::Floppy1_44MB : MediaId::HardDisk,
 	        true);
 
-	if (!new_drive->created_successfully) {
-		return DriveInstallResult::ImageRejected;
-	}
-
-	const auto result = InstallDrive(drive_index, new_drive);
+	const auto result = new_drive->created_successfully
+	                          ? InstallDrive(drive_index, new_drive)
+	                          : DriveInstallResult::ImageRejected;
 	if (result != DriveInstallResult::Ok) {
+		if (mem_readw(BIOS_CONFIGURATION) != equipment_before) {
+			BIOS_SetEquipment(equipment_before);
+		}
 		return result;
 	}
 
@@ -644,28 +663,34 @@ void DriveMountCommand::Execute()
 		path_too_long = true;
 		error = "Path is too long to mount: the resolved directory "
 		        "can be at most " +
-		        std::to_string(CROSS_LEN - 1) + " bytes";
+		        std::to_string(MaxLocalDrivePathBytes) + " bytes";
 		return;
 	}
 
-	// Geometry left at the engine's own defaults (0,0,0,0 = autodetect
-	// from the host filesystem), same as a bare `MOUNT <drive> <path>`
-	// with no `-size` override. Read-only files under `allow_write_
-	// protected_files` mirror MOUNT.COM's own handling of that setting.
-	const auto section = get_section("dosbox");
-	auto new_drive     = std::make_shared<localDrive>(
+	// The disk size and free space a bare `MOUNT <drive> <path>` reports,
+	// and its media byte. localDrive hands these to the guest as they
+	// are (INT 21h AH=36h), it does not look at the host filesystem:
+	// zeros here would be a disk with no room on it. Read-only files
+	// under `allow_write_protected_files` mirror MOUNT.COM's own
+	// handling of that setting.
+	const auto& geometry = DefaultLocalDriveGeometry;
+	const auto section   = get_section("dosbox");
+	auto new_drive       = std::make_shared<localDrive>(
 	        final_path.c_str(),
-	        0,
-	        0,
-	        0,
-	        0,
-	        MediaId::HardDisk,
+	        geometry.bytes_sector,
+	        geometry.sectors_cluster,
+	        geometry.total_clusters,
+	        geometry.free_clusters,
+	        DefaultLocalDriveMediaId(drive_letter),
 	        readonly,
 	        section->GetBool("allow_write_protected_files"));
 
 	// MOUNT.COM refuses an occupied letter (PROGRAM_MOUNT_ALREADY_MOUNTED).
 	// API clients remount in one call instead, so InstallDrive unmounts
 	// the old drive the way MOUNT -u would before putting this one in.
+	// Like MOUNT -u it does not look at open files: a handle the guest
+	// still has on the old drive keeps working on its host file (see
+	// localFile in drive_local.cpp).
 	install_result = InstallDrive(drv_idx, new_drive);
 	if (install_result != DriveInstallResult::Ok) {
 		error = DescribeInstallFailure(install_result).message;
@@ -1073,11 +1098,13 @@ DirListing ScanDirectory(const std::filesystem::path& path, size_t cap,
 
 void MountHandlers::GetDirectories(const Request& req, Response& res)
 {
-	if (!req.has_param("path") || req.get_param_value("path").empty()) {
+	if (!req.has_param("path")) {
 		// No path: the top-level view is the configured allowed_bases
 		// themselves, not an arbitrary filesystem root - there is
 		// nothing to canonicalize or validate here, they are already
-		// trusted, read-only-after-startup config.
+		// trusted, read-only-after-startup config. Only a missing
+		// parameter means this. An empty value is a path like any
+		// other and, being under no base, gets the 403 below.
 		json entries = json::array();
 		for (const auto& base : MountPolicy::AllowedBases()) {
 			json e;
